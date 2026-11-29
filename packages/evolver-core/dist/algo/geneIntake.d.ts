@@ -16,6 +16,7 @@ export declare function isDistilledGeneId(id: string | undefined | null): boolea
 export declare function geneGenerationSource(gene: Record<string, unknown> | null | undefined, geneId?: string | null): GenerationSource | null;
 export interface GeneCandidate {
     id?: string;
+    parent?: string;
     category?: string;
     signals_match?: readonly string[];
     strategy?: readonly string[];

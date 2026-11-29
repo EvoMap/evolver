@@ -26,6 +26,10 @@ export function mapV1Asset(kind, v1) {
     // annotations; do not reuse it here or a future schema promotion can re-enable raw-copy leakage.
     const geneNormalizedFields = kind === 'Gene' ? GENE_RAW_NORMALIZED_FIELDS : null;
     for (const [k, val] of Object.entries(v1)) {
+        if (k === 'parent' && kind !== 'EvolutionEvent' && !wire.isAssetParent(val)) {
+            dropped[k] = val;
+            continue;
+        }
         // Normalized Gene fields are owned EXCLUSIVELY by the block below — never copied raw. This must hold even
         // after a future gep-sdk bump adds them to schemaProperties (allowed): otherwise `allowed.has(k)` would
         // copy the RAW v1 field into record, and the normalize-overwrite below only fires when normalize returns

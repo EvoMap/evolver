@@ -82,7 +82,10 @@ function isBoundHere(gene, capsules, fingerprint) {
 }
 /** Quarantined drafts that may be tried once: every other gate still applies, and two failures end the trial. */
 function trialPool(genes, capsules, eligibility) {
-    const onTrial = genes.filter((gene) => eligibility.review.get(gene.asset_id)?.state === 'quarantined');
+    const onTrial = genes.filter((gene) => {
+        const rec = eligibility.review.get(gene.asset_id);
+        return rec?.state === 'quarantined' && !(typeof rec.reason === 'string' && rec.reason.startsWith('reuse-prune:'));
+    });
     if (onTrial.length === 0)
         return [];
     const review = new Map(eligibility.review);

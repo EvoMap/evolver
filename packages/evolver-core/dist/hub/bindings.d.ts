@@ -31,10 +31,4 @@ export interface HubBindingsOptions {
 export interface PublishDispatchResult extends PublishReceipt {
     submittedAssetIds?: string[];
 }
-/**
- * 把 HubCapability 接到 core 两 seam(M6-1):
- * - asProxyHandler: Dispatcher.handlers.proxy — 按 envelope.type 路由到 hub. 抛错→store.fail()重试;
- *   但 publish 终态(reject/quarantine/402)抛 PublishRejectedError{terminal:true}, 调用方据此不重试(money-safety).
- * - asAssetTransport: assetstore RemoteTransport — 落库前 core normalizeForPut, 不信任远端 asset_id.
- */
 export declare function makeHubBindings(cap: HubCapability, options?: HubBindingsOptions): HubBindings;

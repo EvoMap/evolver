@@ -17,6 +17,22 @@ const SCHEMA_BY_TYPE = {
 function loadSchema(type) {
     return SCHEMA_BY_TYPE[type];
 }
+function matchesParentSchema(value, type) {
+    const schema = loadSchema(type)?.properties?.['parent'];
+    return schema?.type === 'string'
+        && value.length >= (schema.minLength ?? 0) && value.length <= (schema.maxLength ?? Infinity)
+        && schema.pattern !== undefined && new RegExp(schema.pattern).test(value);
+}
+/**
+ * Read the parent contract from the SDK SSOT, including its exact-length bound. Without a type the value
+ * must satisfy both the Gene and the Capsule contract, so a kind-agnostic caller never accepts a parent
+ * that one of the two asset kinds would reject.
+ */
+export function isAssetParent(value, type) {
+    if (typeof value !== 'string')
+        return false;
+    return type ? matchesParentSchema(value, type) : matchesParentSchema(value, 'Gene') && matchesParentSchema(value, 'Capsule');
+}
 function validateObjectShape(value, schema, path, errors) {
     if (!schema.properties && schema.additionalProperties !== false)
         return;
@@ -99,6 +115,9 @@ export function validateWire(asset) {
     const schema = loadSchema(type);
     if (!schema)
         return { ok: false, errors: [`未知资产类型: ${type}`] };
+    if ((type === 'Gene' || type === 'Capsule') && asset['parent'] !== undefined && !isAssetParent(asset['parent'], type)) {
+        errors.push('invalid_asset_parent');
+    }
     validateObjectShape(asset, schema, type, errors);
     return { ok: errors.length === 0, errors };
 }

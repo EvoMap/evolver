@@ -116,6 +116,10 @@ CLI/Proxy 的 npm launcher 在 Node 与应用参数之间加入 `--`，使 `--en
 
 若 `evox-product` 已是用户自有entry，不带force的legacy安装会继续保留它，但 `both` 的预览、验证和lifecycle计划不会把它当成受管理的产品桥。需要接管时，由操作者明确使用legacy `--force`；后续卸载会恢复接管前entry。不要以安装命令exit0代替所选组件的只读验证。
 
+Codex 的受管理 `evox-product` entry 配置 `tool_timeout_sec` 至少为140秒，避免默认60秒的caller预算提前结束Desktop的120秒确认窗口。重装会保留更大的合法数值（支持小数秒；必须为正、有限且小于 `2^64` 秒，符合Codex的Duration范围）；异常managed值会报错且不覆盖原配置。用户自有entry仍遵循上述force/备份/恢复规则；Claude entry不生成此Codex专用字段。参见[官方Codex配置说明](https://developers.openai.com/codex/config-reference/#mcp_serversidtool_timeout_sec)；本次配置解析验证使用Codex CLI 0.152.0。
+
+shim对 `tools/call` 使用130秒HTTP socket inactivity timeout，其他method及客户端响应保持30秒；没有ID的 `tools/call` 仍按method选择130秒，但不会生成JSON-RPC响应。socket有活动时inactivity计时可能重置，因此130秒不是整体执行deadline。caller预算不延长grant、授权或Desktop确认窗口，也不替代实际Codex/Claude与Desktop的approve/deny/expiry/cancel验收。
+
 | 入口 | V2边界 |
 | --- | --- |
 | Claude Code / Codex | MCP及受支持的SessionStart、UserPromptSubmit hook；仍受runtime的信任与hook审核约束。 |

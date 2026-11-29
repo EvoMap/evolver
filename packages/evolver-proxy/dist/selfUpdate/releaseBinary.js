@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve, win32 } from 'node:path';
 import { createGunzip } from 'node:zlib';
 import { ops } from '@evomap/evolver-core';
 import { SELF_UPDATE_FAILURE_CODES, SelfUpdateFailureError, selfUpdateFailure } from './failureCodes.js';
+import { releaseFetchFor } from './releaseFetch.js';
 const DEFAULT_RELEASES_URL = 'https://github.com/EvoMap/evolver/releases';
 const SIGNED_MANIFEST_ASSET = 'evolver-update-manifest.json';
 const RELEASE_DOWNLOAD_TIMEOUT_MS = 60_000;
@@ -61,10 +62,10 @@ export async function resolveGithubReleaseManifest(directive, opts = {}) {
     const version = requiredVersionForRelease(directive.required_version);
     const assetName = releaseAssetName(opts.platform, opts.arch);
     if (opts.requireSignedManifest) {
-        return fetchSignedReleaseManifest(directive.release_url, version, assetName, opts.fetchFn);
+        return fetchSignedReleaseManifest(directive.release_url, version, assetName, releaseFetchOf(opts));
     }
     const sumsUrl = releaseDownloadUrl(directive.release_url, version, 'SHA256SUMS.txt');
-    const text = await fetchText(sumsUrl, opts.fetchFn);
+    const text = await fetchText(sumsUrl, releaseFetchOf(opts));
     const sha256 = shaForAsset(text, assetName);
     return { version, artifacts: [{ path: assetName, sha256 }] };
 }
@@ -89,7 +90,7 @@ export async function downloadGithubReleaseArtifact(targetVersion, directive, op
 }
 async function downloadBinaryAsset(version, assetName, directive, opts) {
     const assetUrl = releaseDownloadUrl(directive.release_url, version, assetName);
-    const bytes = Buffer.from(await fetchBytes(assetUrl, opts.fetchFn, resolvedPrimaryBinaryLimit(opts.maxPrimaryBinaryBytes)));
+    const bytes = Buffer.from(await fetchBytes(assetUrl, releaseFetchOf(opts), resolvedPrimaryBinaryLimit(opts.maxPrimaryBinaryBytes)));
     if (bytes.byteLength === 0) {
         throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `empty release asset:${assetName}`);
     }
@@ -117,7 +118,7 @@ export async function downloadGithubReleaseTarball(version, assetName, directive
     const tarballUrl = releaseDownloadUrl(directive.release_url, version, tarballName);
     let tarballBytes;
     try {
-        const arr = await fetchBytes(tarballUrl, opts.fetchFn, MAX_TARBALL_BYTES);
+        const arr = await fetchBytes(tarballUrl, releaseFetchOf(opts), MAX_TARBALL_BYTES);
         tarballBytes = Buffer.from(arr);
     }
     catch (err) {
@@ -308,6 +309,9 @@ async function fetchSignedReleaseManifest(releaseUrl, version, assetName, fetchF
         throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `signed_manifest_asset_missing:${assetName}`);
     }
     return manifest;
+}
+function releaseFetchOf(opts) {
+    return opts.fetchFn ?? releaseFetchFor(opts.env ?? process.env);
 }
 async function fetchText(url, fetchFn) {
     const fetched = await fetchWith(url, fetchFn);

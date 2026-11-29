@@ -1,7 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, releaseLock } from '../util/fileLock.js';
-import { computeAssetId, validateWire, verifyAssetId } from '../wire/index.js';
+import { computeAssetId, stripGeneHints, validateWire, verifyAssetId } from '../wire/index.js';
 import { LOCAL_ASSET_FILES } from './assetStoreLayout.js';
 import { assertNoExperienceTransaction, assertOptionalRegularFile, isReliableAssetStoreLockRelease, readUtf8Regular, UnsafeAssetStorePathError, } from './assetStoreStorage.js';
 import { isActiveUnverifiedProvenance } from './provenance.js';
@@ -155,7 +155,8 @@ function inspectFile(baseDir, kind, file, maxFileBytes, unverifiedContentIds) {
                     else
                         hashMismatchRows += 1;
                 }
-                const schemaValid = kind === 'AntiGene' || validateWire(record).ok;
+                const schemaView = kind === 'Gene' ? stripGeneHints(record) : record;
+                const schemaValid = kind === 'AntiGene' || validateWire(schemaView).ok;
                 if (!schemaValid) {
                     schemaInvalidRows += 1;
                 }

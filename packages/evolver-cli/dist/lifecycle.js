@@ -9,7 +9,7 @@ import { bootstrap as coreBootstrap, events as coreEvents, util as coreUtil } fr
 import { activateAutoexecCompanion, autoexecCompanionActions, } from './lifecycleAutoexecCompanion.js';
 import { protectedAuditInstallReport, } from './protectedAuditStatus.js';
 import { expandHomePath, loadEnvFile, loadEnvFileFromEnv, parseEnvFile } from '@evomap/evolver-mcp';
-import { acquireBootstrapOwnerLock, acquireBootstrapReadinessLock, adoptLegacyBootstrapMarker, applyBootstrapCanonicalQuarantine, assertTrustedArtifactParent, assertActiveBootstrapRegistrationIntentToken, assertPlannedArtifactsAbsent, assertBootstrapTransactionClaimsAbsent, bootstrapArtifactClaimPath, bootstrapArtifactContentIdentityForFile, bootstrapArtifactIdentityForBytes, bootstrapJournalPath, bootstrapJournalFromMarker, bootstrapJournalManagerArtifactPath, bootstrapMarkerPath, bootstrapReadinessPath, captureBootstrapArtifactIdentities, createLegacyBootstrapRemovalJournal, createBootstrapJournal, ensureBootstrapManualTransition, finalizeBootstrapCanonicalQuarantine, planBootstrapCanonicalQuarantine, readBootstrapJournal, readBootstrapArtifactFile, readLegacyBootstrapMarker, readBootstrapManualTransition, readBootstrapMarker, readBootstrapReadiness, recordPublishedBootstrapArtifact, removeBootstrapJournal, removeBootstrapManualTransition, removeBootstrapReadiness, removeDurableFile, removeOwnedBootstrapArtifacts, restoreBootstrapCanonicalQuarantine, updateBootstrapJournal, writeBootstrapJournal, writeDurableBytesExclusive, writeDurableJsonExclusive, writeDurableTextExclusive, LEGACY_BOOTSTRAP_REMOVAL_OPERATION, } from './lifecycleBootstrapTransaction.js';
+import { acquireBootstrapOwnerLock, acquireBootstrapReadinessLock, adoptLegacyBootstrapMarker, applyBootstrapCanonicalQuarantine, assertTrustedArtifactParent, assertActiveBootstrapRegistrationIntentToken, assertPlannedArtifactsAbsent, assertBootstrapTransactionClaimsAbsent, bootstrapArtifactClaimPath, bootstrapArtifactContentIdentityForFile, bootstrapArtifactIdentityForBytes, bootstrapJournalPath, bootstrapJournalFromMarker, bootstrapJournalManagerArtifactPath, bootstrapMarkerPath, bootstrapReadinessPath, captureBootstrapArtifactIdentities, createLegacyBootstrapRemovalJournal, createBootstrapJournal, ensureBootstrapManualTransition, finalizeBootstrapCanonicalQuarantine, planBootstrapCanonicalQuarantine, readBootstrapJournal, readBootstrapArtifactFile, readLegacyBootstrapMarker, readBootstrapManualTransition, readBootstrapMarker, readBootstrapReadiness, recordPublishedBootstrapArtifact, removeBootstrapJournal, removeBootstrapManualTransition, removeBootstrapReadiness, removeDurableFile, removeOwnedBootstrapArtifacts, restoreBootstrapCanonicalQuarantine, sameDurableFile, updateBootstrapJournal, writeBootstrapJournal, writeDurableBytesExclusive, writeDurableJsonExclusive, writeDurableTextExclusive, LEGACY_BOOTSTRAP_REMOVAL_OPERATION, } from './lifecycleBootstrapTransaction.js';
 import { cleanupLegacyWindowsDaemonTasks, legacyTaskProbeSkipped, restoreLegacyTaskPreimage, sweepLegacyWindowsDaemonTasksAfterBootstrap, LEGACY_TASK_SKIP_ENV, } from './windowsLegacyTaskCleanup.js';
 const requireFromHere = createRequire(import.meta.url);
 const DEFAULT_DAEMON_NAME = 'evolver-proxy';
@@ -1543,8 +1543,7 @@ function exactMarkerArtifactReceipt(artifacts, path, target) {
     const actual = readBootstrapArtifactFile(canonical, undefined, { role: 'owned' }).identity;
     if (actual.size !== expected.size
         || actual.sha256 !== expected.sha256
-        || actual.device !== expected.device
-        || actual.inode !== expected.inode) {
+        || !sameDurableFile(expected, actual)) {
         throw new Error('committed lifecycle recovery controller changed after its receipt');
     }
 }
@@ -2249,7 +2248,7 @@ async function adoptLegacyBootstrapService(input) {
                 assertTrustedArtifactParent(preserved.path, target === 'windows' ? 'win32' : target === 'launchd' ? 'darwin' : 'linux', uid);
                 const current = readBootstrapArtifactFile(preserved.path, undefined, { role: 'preserved' }).identity;
                 if (current.size !== preserved.size || current.sha256 !== preserved.sha256
-                    || current.device !== preserved.device || current.inode !== preserved.inode) {
+                    || !sameDurableFile(preserved, current)) {
                     throw new Error('legacy preserved companion changed before durable adoption');
                 }
             }
@@ -2265,7 +2264,7 @@ async function adoptLegacyBootstrapService(input) {
                 assertTrustedArtifactParent(preserved.path, target === 'windows' ? 'win32' : target === 'launchd' ? 'darwin' : 'linux', uid);
                 const current = readBootstrapArtifactFile(preserved.path, undefined, { role: 'preserved' }).identity;
                 if (current.size !== preserved.size || current.sha256 !== preserved.sha256
-                    || current.device !== preserved.device || current.inode !== preserved.inode) {
+                    || !sameDurableFile(preserved, current)) {
                     throw new Error('legacy preserved companion changed after final health verification');
                 }
             }
@@ -2324,7 +2323,7 @@ async function removeLegacyBootstrapService(input) {
         assertTrustedArtifactParent(preserved.path, target === 'windows' ? 'win32' : target === 'launchd' ? 'darwin' : 'linux', uid);
         const current = readBootstrapArtifactFile(preserved.path, undefined, { role: 'preserved' }).identity;
         if (current.size !== preserved.size || current.sha256 !== preserved.sha256
-            || current.device !== preserved.device || current.inode !== preserved.inode) {
+            || !sameDurableFile(preserved, current)) {
             throw new Error('legacy preserved companion changed before durable removal');
         }
     }
@@ -3292,8 +3291,7 @@ function assertLegacyMarkerStateRootBinding(marker, stateDir, uid) {
         const current = legacyV907EnvFileStateRootProof(proof.envFilePath, stateDir, target, uid).receipt;
         if (current.size !== expectedReceipt.size
             || current.sha256 !== expectedReceipt.sha256
-            || current.device !== expectedReceipt.device
-            || current.inode !== expectedReceipt.inode) {
+            || !sameDurableFile(expectedReceipt, current)) {
             throw new Error('legacy bootstrap env-file state-root attestation changed after adoption');
         }
         return;
@@ -3898,8 +3896,7 @@ function assertBootstrapMarkerMatchesJournal(marker, journal) {
             || resolvePath(receipt.path) !== artifact.path
             || receipt.size !== artifact.identity.size
             || receipt.sha256 !== artifact.identity.sha256
-            || receipt.device !== artifact.identity.device
-            || receipt.inode !== artifact.identity.inode) {
+            || !sameDurableFile(receipt, artifact.identity)) {
             throw new Error('bootstrap recovery found a success marker inconsistent with its journal');
         }
     }
@@ -3929,7 +3926,6 @@ function readVerifiedBootstrapManagerArtifact(journal) {
     try {
         const opened = fstatSync(descriptor, { bigint: true });
         if (!opened.isFile()
-            || String(opened.dev) !== identity.device
             || String(opened.ino) !== identity.inode
             || opened.size !== BigInt(identity.size)) {
             throw new Error('bootstrap manager artifact changed while opening');

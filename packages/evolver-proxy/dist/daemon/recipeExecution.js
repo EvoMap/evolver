@@ -8,7 +8,7 @@ export function recipeIpcScope(capability) {
         return null;
     }
 }
-export async function invokeRecipeIpc(capability, governance, operation, raw, hubMode) {
+export async function invokeRecipeIpc(capability, getGovernance, operation, raw, hubMode) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw))
         return { status: 400, body: { error: 'invalid_recipe_input' } };
     const { expected_hub_mode: expected, expected_recipe_scope: expectedScope, ...input } = raw;
@@ -20,7 +20,9 @@ export async function invokeRecipeIpc(capability, governance, operation, raw, hu
         const parsed = hub.parseRecipeExecutionInput(operation, input);
         if (expectedScope !== undefined && (typeof expectedScope !== 'string' || !expectedScope || expectedScope !== recipeIpcScope(capability?.execution)))
             throw new hub.RecipeExecutionError('recipe_identity_scope_mismatch', 409);
-        const result = await governance.invoke(capability?.execution, operation, parsed);
+        const execution = hub.requireRecipeExecution(capability?.execution);
+        const governance = typeof getGovernance === 'function' ? getGovernance() : getGovernance;
+        const result = await governance.invoke(execution, operation, parsed, operation === 'express' ? { isPublic: hubMode !== 'private' } : undefined);
         return { status: 200, body: result };
     }
     catch (error) {

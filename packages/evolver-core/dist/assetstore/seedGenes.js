@@ -1,4 +1,4 @@
-import { computeAssetId, SCHEMA_VERSION } from '../wire/index.js';
+import { computeAssetId } from '../wire/index.js';
 const HARNESS_SEED_GENE_DRAFTS = [
     {
         id: 'gene_seed_publish_feishu_doc',
@@ -122,7 +122,8 @@ const HARNESS_SEED_GENE_DRAFTS = [
 function materializeSeedGene(draft) {
     const gene = {
         type: 'Gene',
-        schema_version: SCHEMA_VERSION,
+        // Static published seeds keep their original content identities across SDK upgrades.
+        schema_version: '1.14.0',
         ...draft,
         asset_id: '',
     };

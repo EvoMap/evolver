@@ -1,4 +1,4 @@
-import { assetstore, type hub as hubNs, type verify } from '@evomap/evolver-core';
+import { algo, assetstore, ops, type hub as hubNs, type verify } from '@evomap/evolver-core';
 import { type VerificationContextStore } from './observedEvidence.js';
 export declare const CURATION_INTERVAL_MS: number;
 export declare const CURATION_IDLE_MS: number;
@@ -10,7 +10,7 @@ export interface CuratedPublication {
     envelopeId?: string;
     assetIds?: string[];
 }
-export type CuratedMailboxCommit = (send: () => boolean) => 'stored' | 'not_stored' | 'review_not_approved' | 'verification_plan_changed' | 'publish_policy_manual';
+export type CuratedMailboxCommit = (send: () => boolean) => 'stored' | 'not_stored' | 'review_not_approved' | 'verification_plan_changed' | 'publish_policy_manual' | 'reuse_quarantine_pending';
 /** Where each check runs inside the copy, and which project lends the copy its installed dependencies. */
 export interface VerificationPlan {
     checks: readonly verify.ObservedCheck[];
@@ -28,16 +28,28 @@ export interface CurationDeps {
     scratchDir?: string;
     /** The node's publish policy, reread every pass; `manual` keeps promotion but never enqueues a publish. */
     publishMode?: () => assetstore.PublishMode;
+    /** Complete reuse-outcome rollup used to establish eligibility for the tick. */
+    readReuseSummary: () => Promise<ops.ReuseOutcomeSummary> | ops.ReuseOutcomeSummary;
+    hasSuccessfulReuse?: (assetId: string) => boolean;
+    hasPendingReuseHold?: (assetId: string) => boolean;
+    supersededAuditReason?: NonNullable<algo.AutoQuarantineOptions['supersededAuditReason']>;
+    onQuarantineFailed?: (assetId: string, attempt: algo.ReuseQuarantineAttempt) => void;
+    onQuarantineObservationFailed?: (assetId: string) => void;
+    onQuarantineSettled?: NonNullable<algo.AutoQuarantineOptions['onQuarantineSettled']>;
+    onQuarantined?: (assetId: string) => void;
+    onSuccessfulReuse?: (assetId: string) => void;
 }
 export interface CurationReport {
     promoted: string[];
+    quarantined?: string[];
+    quarantineIncomplete?: true;
     attempted?: {
         geneAssetId: string;
         result: string;
     };
 }
 /**
- * One idle pass: promote probation drafts that earned it, then verify and publish at most one promoted Gene.
+ * One idle pass: resolve reuse holds, then promote earned drafts and publish at most one verified Gene.
  * Every refusal leaves the Gene local and is retried on a later pass.
  */
 export declare function runCurationTick(deps: CurationDeps): Promise<CurationReport>;

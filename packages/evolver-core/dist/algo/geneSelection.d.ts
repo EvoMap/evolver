@@ -7,6 +7,8 @@ import { type ExplorationInput } from './exploration.js';
 import type { GenerationSource } from '../wire/index.js';
 import type { MemoryGraphGeneEvidence } from './memoryGraph.js';
 import { UCB1_REWARD_POLICY_VERSION, UCB1_SELECTION_POLICY_VERSION, type SelectionPolicy, type Ucb1Choice, type Ucb1FallbackReason } from './ucb1.js';
+import { type RecipeCandidateInput, type RecipeCandidateStep, type SelectedRecipeDecision, type SelectedRecipeStep } from './recipeSelection.js';
+export type { RecipeCandidateInput, RecipeCandidateStep, SelectedRecipeDecision, SelectedRecipeStep, };
 /** 一个候选 gene 的选择期素材. */
 export interface GeneCandidateInput {
     geneId: string;
@@ -103,6 +105,8 @@ export interface SelectionInput {
     antiWarnings?: readonly AntiWarning[];
     /** Structured, scoped outcome evidence selected upstream. Contains no raw memory text or instructions. */
     memoryEvidence?: readonly MemoryGraphGeneEvidence[];
+    /** Optional candidate Recipes (ordered multi-Gene/Capsule DNA sequences) for compound-signal matching. */
+    recipes?: readonly RecipeCandidateInput[];
 }
 export interface ScoredCandidate {
     geneId: string;
@@ -144,6 +148,8 @@ export interface GeneDecision {
     selectionPolicy?: SelectionPolicyTrace;
     /** Versioned relevance guard trace; omitted only for explicit legacy rollback. */
     selectionGuard?: SelectionGuardTrace;
+    /** Selected multi-step Recipe when compound signals match a DNA sequence. */
+    selectedRecipe?: SelectedRecipeDecision;
 }
 export interface SelectionPolicyTrace {
     requested: Exclude<SelectionPolicy, 'engine-health'>;
@@ -251,4 +257,3 @@ export declare const signalMatchSelection: Strategy<SelectionInput, GeneDecision
 export declare function agentLedSelection(pick: (scored: ScoredCandidate[], input: SelectionInput) => string | null): Strategy<SelectionInput, GeneDecision>;
 /** 选 gene StrategyPoint: 默认 engine-health, 备选 signal-match(+ 可注册 agent-led). */
 export declare function makeGeneSelectionPoint(): StrategyPoint<SelectionInput, GeneDecision>;
-export {};

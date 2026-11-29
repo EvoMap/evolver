@@ -72,8 +72,9 @@ export async function runRecipeCommand(argv, deps = {}) {
             return runRecipeReuseDryRun(parsed.value, { log });
         }
         const governance = new recipeExecution.RecipeExecutionGovernance(recipeExecution.recipeStateDirectory(env));
+        const isPublicHub = (env['EVOLVER_HUB_MODE']?.trim().toLowerCase() ?? 'public') !== 'private';
         if (parsed.value.sub === 'reuse')
-            governance.assertSpendAllowed(parsed.value.maxCredits);
+            governance.assertSpendAllowed(parsed.value.maxCredits, { isPublic: isPublicHub });
         const hub = deps.hub ?? createRecipeHubFromEnv(env, deps.connectHub ?? connectPublicHub);
         await recipeIdentityBootstraps.get(hub)?.();
         if (!hub.recipes) {
@@ -86,7 +87,7 @@ export async function runRecipeCommand(argv, deps = {}) {
             return await runRecipeFromSkills(parsed.value, hub, deps, { log, err }, false);
         if (parsed.value.sub === 'search')
             return await runRecipeSearch(parsed.value, hub, { log, err });
-        return await runRecipeReuse(parsed.value, hub, { log, err }, governance);
+        return await runRecipeReuse(parsed.value, hub, { log, err }, governance, isPublicHub);
     }
     catch (e) {
         err(recipeErrorMessage(e));
@@ -515,9 +516,9 @@ async function runRecipeFromSkills(opts, hub, deps, io, dryRun) {
     }
     return 0;
 }
-async function runRecipeReuse(opts, hub, io, governance) {
+async function runRecipeReuse(opts, hub, io, governance, isPublicHub = true) {
     const { sub: _sub, jsonOut: _jsonOut, ...input } = opts;
-    const receipt = await governance.invoke(hub.recipes?.execution, 'express', input);
+    const receipt = await governance.invoke(hub.recipes?.execution, 'express', input, { isPublic: isPublicHub });
     io.log(`[recipe reuse] Accepted run ${terminalSafeText(receipt.organism.id)}; not completed. Preserve request key ${terminalSafeText(opts.requestKey)} for retries. Use private lifecycle tools for authorized host execution.`);
     if (opts.jsonOut)
         io.log(terminalSafeJson(receipt, 2));

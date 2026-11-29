@@ -1,3 +1,4 @@
+export { forgivenReusePruneReason } from './reviewRecordResolution.js';
 export type ReviewState = 'quarantined' | 'approved' | 'rejected';
 export interface ReviewRecord {
     assetId: string;
@@ -11,13 +12,10 @@ export interface ReviewRecord {
 /** The record in force per asset_id for an append-ordered history, with the same precedence the ledger applies. */
 export declare function resolveReviewHistory(history: readonly ReviewRecord[]): Map<string, ReviewRecord>;
 /**
- * Append-only JSONL sidecar at <baseDir>/review.jsonl. Default for an asset with NO record = approved (eligible):
- * only auto-distilled drafts are quarantined here; everything else is eligible by default.
+ * Append-only JSONL sidecar at <baseDir>/review.jsonl. An asset with no record is eligible by default.
  *
- * Resolution is precedence-based, NOT pure last-write-wins: a HUMAN decision (approved/rejected) always beats an
- * auto `quarantined` record regardless of append order; later beats earlier only WITHIN the same class. This is
- * the race guard — `ingest --distill` (quarantine) and `evolver review --approve` (human) run as separate
- * processes, so a quarantine line appended AFTER an approval must not silently withhold the approved gene.
+ * Human decisions outrank auto-distill quarantines regardless of append order. A reuse-prune quarantine
+ * with new evidence can supersede approval, but not rejection or approval that forgave the same evidence.
  */
 export declare class ReviewLedger {
     private readonly now;
@@ -42,15 +40,20 @@ export declare class ReviewLedger {
     /**
      * Quarantine ONLY if the asset has no record yet — the atomic, reload-aware form `ingest --distill` uses so a
      * re-distill never re-quarantines a gene a human already approved/rejected. The check + append happen here as
-     * one operation (reloads first to see any external decision), closing the caller-side get→quarantine gap; and
-     * because `keepReviewRecord()` lets a human decision win regardless of order, a quarantine that still races in behind an
-     * approval is inert. Returns the surviving record (the existing decision, or the new quarantine).
+     * one operation. Review resolution also lets approval outrank a later auto-distill quarantine.
+     * Returns the surviving record (the existing decision, or the new quarantine).
      */
     quarantineIfAbsent(assetId: string, reason?: string): ReviewRecord;
     /** Human mutation with an atomic review/provenance fence; stale UI confirmations never override a later decision. */
     markIfCurrent(rec: Omit<ReviewRecord, 'at'>, expected: ReviewRecord | null, provenanceRevision: string): ReviewRecord;
     /** Explicit, audited approval (who/why) — flips a draft to eligible. */
     approve(assetId: string, by: string, reason: string): ReviewRecord;
+    /** Auto-promotion must never supersede a later review decision or a reuse-prune hold. */
+    approveProbationIfCurrent(expected: ReviewRecord, by: string, reason: string): boolean;
+    /** Write an automatic reuse decision only for the current review observation. */
+    quarantineReuseIfCurrent(assetId: string, expected: ReviewRecord | null, reason: string): ReviewRecord | null;
+    /** Release only the unchanged automatic reuse quarantine presented to the operator. */
+    approveReuseQuarantine(expected: ReviewRecord, by: string, reason: string): ReviewRecord;
     /** Explicit, audited rejection (who/why) — a reviewed terminal state that stays out of runs. */
     reject(assetId: string, by: string, reason: string): ReviewRecord;
     get(assetId: string): ReviewRecord | null;
@@ -66,6 +69,8 @@ export declare class ReviewLedger {
     snapshot(): ReadonlyMap<string, ReviewRecord>;
     /** Fresh prompt-time eligibility; a busy writer fails closed instead of blocking the event loop. */
     snapshotNow(): ReadonlyMap<string, ReviewRecord>;
+    /** Check availability before external work. A later asset decision still requires a fresh snapshot. */
+    assertReadableNow(): void;
     /** No record → approved (default eligible); a record → approved only when its state is 'approved'. */
     isApproved(assetId: string): boolean;
     /**

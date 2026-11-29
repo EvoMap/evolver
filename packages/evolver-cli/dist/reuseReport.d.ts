@@ -7,6 +7,7 @@ export interface ReuseReportDeps {
     /** Review ledger to quarantine into or read from. Structural so fakes are trivial. */
     review?: {
         quarantine(assetId: string, reason?: string): unknown;
+        approve?(assetId: string, by: string, reason: string): assetstore.ReviewRecord | undefined | Promise<assetstore.ReviewRecord | undefined>;
         get?(assetId: string): assetstore.ReviewRecord | null;
         records?(): assetstore.ReviewRecord[];
     };

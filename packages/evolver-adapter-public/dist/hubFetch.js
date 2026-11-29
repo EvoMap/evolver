@@ -1,6 +1,9 @@
 import { Agent, buildConnector, request as undiciRequest } from 'undici';
 import { Buffer } from 'node:buffer';
+import { pipeline } from 'node:stream';
+import { json as streamJson, text as streamText } from 'node:stream/consumers';
 import { TextDecoder } from 'node:util';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { LegacyAuthShim } from './auth/legacyShim.js';
 import { OAuthAuthenticationPreflightError } from './auth/oauthDeviceToken.js';
 export const HUB_ERROR_TEXT_MAX_BYTES = 8 * 1024;
@@ -225,7 +228,11 @@ export class HubFetch {
         this.operationTimeouts = resolveHubOperationTimeouts(deps.env ?? process.env, deps.operationTimeouts);
         this.deadlineScheduler = deps.deadlineScheduler ?? DEFAULT_DEADLINE_SCHEDULER;
     }
-    async call(method, path, bodyObj, query, requestHeaders, options) {
+    async call(...args) {
+        const response = await this.callWithStatus(...args);
+        return response.body;
+    }
+    async callWithStatus(method, path, bodyObj, query, requestHeaders, options) {
         const operation = hubOperationForRequest(path, bodyObj);
         const signed = await authenticateHubRequest({ auth: this.deps.auth, authTimeoutMs: this.deps.authTimeoutMs, deadlineScheduler: this.deadlineScheduler }, method, path, bodyObj);
         const timeoutMs = options?.timeoutMs ?? this.operationTimeouts[HUB_OPERATION_TIMEOUT_KEYS[operation]];
@@ -281,6 +288,7 @@ export class HubFetch {
             }
             let res;
             try {
+                options?.onDispatch?.();
                 res = await awaitWithAbort(this.deps.fetchFn(url, {
                     method,
                     headers,
@@ -325,7 +333,7 @@ export class HubFetch {
             }
             if (res.status >= 500)
                 throw new Error(`hub ${res.status}`);
-            return parsed.body;
+            return { status: res.status, body: parsed.body };
         }
         finally {
             deadline.dispose();
@@ -821,7 +829,7 @@ export function _configureHubSocketForTest(socket) {
 const undiciRequestFetch = async (url, init) => {
     const { method, headers, body, signal, dispatcher } = init;
     try {
-        return hubResponseOf(await undiciRequest(url, { method: method, headers, body, signal, dispatcher }));
+        return hubResponseOf(await undiciRequest(url, { method: method, headers: withGzipAccepted(headers), body, signal, dispatcher }));
     }
     catch (error) {
         if (signal?.aborted)
@@ -830,17 +838,38 @@ const undiciRequestFetch = async (url, init) => {
         throw new TypeError('fetch failed', { cause: error });
     }
 };
+// Unlike fetch(), request() neither asks for a compressed body nor decodes one. Hub JSON gzips to about a third, and on
+// a slow link (the IPv4 route measured 10–40 KB/s) that is the difference between a recall in time and one cut off.
+function withGzipAccepted(headers) {
+    const given = headers ?? {};
+    return requestHeaderName(given, 'accept-encoding') === undefined ? { ...given, 'accept-encoding': 'gzip' } : given;
+}
+const BODY_DECODERS = { gzip: createGunzip, 'x-gzip': createGunzip, deflate: createInflate, br: createBrotliDecompress };
+// The byte caps in readHubResponseText count what this yields, so they bound the decoded size, not the download.
+function decodedBody(body, contentEncoding) {
+    const decoder = BODY_DECODERS[(contentEncoding ?? '').trim().toLowerCase()];
+    if (!decoder)
+        return body;
+    const decoding = decoder();
+    pipeline(body, decoding, () => { });
+    return decoding;
+}
 function hubResponseOf({ statusCode, headers, body }) {
-    const chunks = body[Symbol.asyncIterator]();
+    const decoded = decodedBody(body, joinedHeader(headers['content-encoding']));
+    const chunks = decoded[Symbol.asyncIterator]();
     // Destroying an unread undici body emits RequestAbortedError; with no listener that is an uncaught 'error' that
     // kills the Proxy. undici guards its own aborts the same way (api-request.js: res.on('error', nop) before destroy).
-    const cancel = () => { body.on('error', () => { }).destroy(); };
+    const cancel = () => {
+        body.on('error', () => { }).destroy();
+        if (decoded !== body)
+            decoded.destroy();
+    };
     return {
         status: statusCode,
         headers: { get: (name) => joinedHeader(headers[name.toLowerCase()]) },
         body: { getReader: () => ({ read: () => chunks.next(), cancel }), cancel },
-        json: () => body.json(),
-        text: () => body.text(),
+        json: () => streamJson(decoded),
+        text: () => streamText(decoded),
     };
 }
 function joinedHeader(value) {

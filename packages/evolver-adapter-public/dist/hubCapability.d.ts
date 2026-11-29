@@ -208,6 +208,11 @@ export declare class PublicHubCapability implements hub.HubCapability {
      * durable caller can prove that no reuse-result POST began.
      */
     recordReuseResult(report: hub.ReuseResultReport): Promise<hub.ReuseResultReceipt>;
+    submitAssetReview(assetId: string, review: {
+        sender_id?: string;
+        rating: number;
+        content: string;
+    }): Promise<hub.ReviewSubmissionResult>;
     listLearningAssets(options?: hub.LearningAssetListOptions): Promise<hub.LearningAssetListResult>;
     recordLearningAssetUsage(report: hub.LearningAssetUsageReport): Promise<hub.LearningAssetUsageReceipt>;
     /**

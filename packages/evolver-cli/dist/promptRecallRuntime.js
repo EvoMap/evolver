@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { deliverContextOutput, waitContextDelivery } from './contextDelivery.js';
 import { writeProtectedAuditSessionNotice, protectedAuditNoticeStatePath } from './protectedAuditStatus.js';
+import { assemblePromptRecipeContext, lineageRecipesFromApproved, readLocalRecipesBounded, selectPromptRecipe, } from './promptRecallRecipes.js';
 import { MAX_PROMPT_RECALL_STDIN_BYTES, MAX_PROMPT_RECALL_LOCAL_FILE_BYTES, MAX_PROMPT_RECALL_LOCAL_TOTAL_BYTES, promptRecallMode, wrapGeneContext, writeHookStdout, writeContextReadDiagnostic } from './promptRecallShared.js';
 const PROMPT_RECALL_STDIN_TIMEOUT_MS = 250;
 const PROMPT_RECALL_SELECTION_TIMEOUT_MS = 750;
@@ -255,28 +256,11 @@ function selectionExpired(budget) {
 function yieldToEventLoop() {
     return new Promise((resolve) => setImmediate(resolve));
 }
-async function selectPromptGenes(prompt, snapshot, maxGenes, budget, benchmark) {
-    const tokenSegments = promptTokenSegments(prompt);
-    const promptTokens = tokenSegments.flat();
-    const literalSegments = promptLiteralSegments(prompt);
-    if (promptTokens.length === 0 && literalSegments.length === 0)
-        return [];
-    const promptIndex = buildPromptSequenceIndex(tokenSegments);
-    const boundedPrompt = promptTokens.join(' ');
-    const receipts = new Map();
-    const approved = recall.approvedGenesFromSnapshot(snapshot, PROMPT_RECALL_SCAN_LIMIT, {
-        recent: true,
-        signal: budget.signal, deadlineAt: budget.deadlineAt,
-        ...(benchmark ? { benchmark } : {}),
-        onQualification: (values) => { for (const receipt of values)
-            receipts.set(receipt.assetId, receipt); },
-    });
-    if (selectionExpired(budget))
-        return [];
+async function rankPromptGenes(approved, receipts, promptIndex, literalSegments, promptTokens, boundedPrompt, budget) {
     const ranked = [];
     for (let index = 0; index < approved.length; index += 1) {
         if (selectionExpired(budget))
-            return [];
+            return null;
         const gene = approved[index];
         const signalsMatch = boundedSignalPatterns(gene);
         const literalHits = literalSignalHits(promptIndex, signalsMatch, literalSegments);
@@ -298,15 +282,53 @@ async function selectPromptGenes(prompt, snapshot, maxGenes, budget, benchmark) 
         if ((index + 1) % PROMPT_RECALL_YIELD_EVERY_GENES === 0) {
             await yieldToEventLoop();
             if (selectionExpired(budget))
-                return [];
+                return null;
         }
     }
+    return ranked.sort((left, right) => (right.literalHits - left.literalHits || right.semanticScore - left.semanticScore || left.assetKey.localeCompare(right.assetKey)));
+}
+async function selectPromptMemories(prompt, snapshot, maxGenes, budget, store, env, explicitRecipes, benchmark) {
+    const tokenSegments = promptTokenSegments(prompt);
+    const promptTokens = tokenSegments.flat();
+    const literalSegments = promptLiteralSegments(prompt);
+    if (promptTokens.length === 0 && literalSegments.length === 0)
+        return { genes: [] };
+    const promptIndex = buildPromptSequenceIndex(tokenSegments);
+    const boundedPrompt = promptTokens.join(' ');
+    const receipts = new Map();
+    const approved = recall.approvedGenesFromSnapshot(snapshot, PROMPT_RECALL_SCAN_LIMIT, {
+        recent: true,
+        signal: budget.signal, deadlineAt: budget.deadlineAt,
+        ...(benchmark ? { benchmark } : {}),
+        onQualification: (values) => { for (const receipt of values)
+            receipts.set(receipt.assetId, receipt); },
+    });
+    const ranked = selectionExpired(budget)
+        ? null
+        : await rankPromptGenes(approved, receipts, promptIndex, literalSegments, promptTokens, boundedPrompt, budget);
+    if (!ranked || selectionExpired(budget))
+        return { genes: [] };
+    const storedRecipes = explicitRecipes !== undefined
+        ? [...explicitRecipes]
+        : await readLocalRecipesBounded(store, env, budget.signal, () => selectionExpired(budget));
     if (selectionExpired(budget))
-        return [];
-    ranked.sort((left, right) => (right.literalHits - left.literalHits
-        || right.semanticScore - left.semanticScore
-        || left.assetKey.localeCompare(right.assetKey)));
-    return ranked.slice(0, benchmark ? Math.min(maxGenes, 8) : maxGenes);
+        return { genes: [] };
+    const recipe = selectPromptRecipe([...storedRecipes, ...lineageRecipesFromApproved(approved)], {
+        approved,
+        receipts,
+        bestSingleGeneHits: ranked[0]?.literalHits ?? 0,
+        countHits: (patterns) => literalSignalHits(promptIndex, patterns, literalSegments),
+        genePatterns: boundedSignalPatterns,
+        scoreGene: (gene, patterns) => recall.tagOverlapScore(promptTokens, {
+            signalsMatch: patterns,
+            geneId: boundedGeneField(gene['id']),
+            category: boundedGeneField(gene['category']),
+            summary: boundedGeneField(gene['summary']),
+        }) + recall.bagCosine(boundedPrompt, geneText(gene, patterns)),
+    });
+    if (recipe)
+        return { genes: recipe.genes, recipe };
+    return { genes: ranked.slice(0, benchmark ? Math.min(maxGenes, 8) : maxGenes) };
 }
 function renderGeneLine(gene) {
     // Every metadata field belongs to this single bullet, including line breaks
@@ -359,35 +381,40 @@ function safeAuditIdentity(value) {
         return undefined;
     return bounded;
 }
-async function logPromptRecallSelections(genes, mode, sessionId, env, deadlineAt, injectedLog) {
+function buildPromptRecallCallEntry(ranked, mode, runId, safeRecipeId) {
+    const sourceNodeId = safeAuditIdentity(ranked.gene['source_node_id'] ?? ranked.gene['author_node_id']);
+    const chainId = safeAuditIdentity(ranked.gene['chain_id']);
+    return {
+        ...(runId ? { run_id: runId } : {}),
+        action: mode === 'enforce' ? 'asset_inject' : 'asset_inject_shadow',
+        asset_id: ranked.assetKey,
+        asset_type: 'Gene',
+        ...(sourceNodeId ? { source_node_id: sourceNodeId } : {}),
+        ...(chainId ? { chain_id: chainId } : {}),
+        score: ranked.semanticScore,
+        reason: safeRecipeId ? 'local_recipe_compound_hit' : 'local_gene_pattern_hit',
+        extra: {
+            via: 'prompt_recall',
+            attribution: 'correlational_local',
+            origin: 'local',
+            literal_hits: ranked.literalHits,
+            ...(safeRecipeId ? { recipe_id: safeRecipeId } : {}),
+            ...(ranked.sourceQualification ? recall.compactQualificationReceipts([ranked.sourceQualification]) : {}),
+        },
+    };
+}
+async function logPromptRecallSelections(genes, mode, sessionId, env, deadlineAt, injectedLog, recipeId) {
     if (genes.length === 0)
         return;
     const callLog = injectedLog ?? new recall.AssetCallLog(recall.assetCallLogPath(env));
     const safeSessionId = safeAuditIdentity(sessionId);
     const runId = safeSessionId ? `recall:${safeSessionId}` : boundedAuditString(sessionId) ? undefined : 'recall:unknown';
+    const safeRecipeId = safeAuditIdentity(recipeId);
     for (const ranked of genes) {
-        const sourceNodeId = safeAuditIdentity(ranked.gene['source_node_id'] ?? ranked.gene['author_node_id']);
-        const chainId = safeAuditIdentity(ranked.gene['chain_id']);
         try {
             if (Date.now() >= deadlineAt)
                 return;
-            const entry = {
-                ...(runId ? { run_id: runId } : {}),
-                action: mode === 'enforce' ? 'asset_inject' : 'asset_inject_shadow',
-                asset_id: ranked.assetKey,
-                asset_type: 'Gene',
-                ...(sourceNodeId ? { source_node_id: sourceNodeId } : {}),
-                ...(chainId ? { chain_id: chainId } : {}),
-                score: ranked.semanticScore,
-                reason: 'local_gene_pattern_hit',
-                extra: {
-                    via: 'prompt_recall',
-                    attribution: 'correlational_local',
-                    origin: 'local',
-                    literal_hits: ranked.literalHits,
-                    ...(ranked.sourceQualification ? recall.compactQualificationReceipts([ranked.sourceQualification]) : {}),
-                },
-            };
+            const entry = buildPromptRecallCallEntry(ranked, mode, runId, safeRecipeId);
             if (callLog.appendBounded)
                 await callLog.appendBounded(entry, { deadlineAt });
             else
@@ -484,8 +511,14 @@ function promptRecallContentMode(env = process.env) {
     return mode === 'summary' || mode === 'strategy' ? mode : 'context';
 }
 const digestText = (text) => `sha256:${createHash('sha256').update(text).digest('hex')}`;
-async function assemblePromptContext(ranked, store, snapshot, env, deadlineAt, taskText) {
+async function assemblePromptContext(selection, store, snapshot, env, deadlineAt, taskText) {
     const contentMode = promptRecallContentMode(env);
+    if (selection.recipe) {
+        const recipeContext = assemblePromptRecipeContext(selection.recipe, contentMode);
+        if (recipeContext.text)
+            return recipeContext;
+    }
+    const ranked = selection.genes;
     if (contentMode === 'summary') {
         const rendered = renderPromptRecallContext(ranked);
         let cursor = 0;
@@ -569,7 +602,7 @@ async function runPromptRecallHookOwned(argv, deps) {
         const timeoutMs = deps.selectionTimeoutMs ?? PROMPT_RECALL_SELECTION_TIMEOUT_MS;
         const outerDeadline = performance.now() + Math.max(0, Number.isFinite(timeoutMs) ? timeoutMs : PROMPT_RECALL_SELECTION_TIMEOUT_MS);
         let snapshot;
-        const ranked = await recall.measureContextReadStage('prompt_selection', () => withSelectionBudget(timeoutMs, [], async (budget) => {
+        const selection = await recall.measureContextReadStage('prompt_selection', () => withSelectionBudget(timeoutMs, { genes: [] }, async (budget) => {
             {
                 snapshot = await ownPromptRead(budget, store, () => {
                     if (!recall.isBuiltInPromptProvider(store))
@@ -581,7 +614,7 @@ async function runPromptRecallHookOwned(argv, deps) {
                     });
                 });
                 if (selectionExpired(budget))
-                    return [];
+                    return { genes: [] };
                 // Explicit dependencies remain authoritative for embedders/tests. Production
                 // never constructs these synchronous ledger APIs on the prompt path.
                 if (deps.review)
@@ -589,14 +622,21 @@ async function runPromptRecallHookOwned(argv, deps) {
                 if (deps.provenance)
                     snapshot = { ...snapshot, provenance: deps.provenance.snapshot() };
             }
-            return selectPromptGenes(prompt, snapshot, promptRecallMaxGenes(env), budget, recall.benchmarkContext(env['EVOLVER_BENCHMARK_ID']));
+            return selectPromptMemories(prompt, snapshot, promptRecallMaxGenes(env), budget, store, env, deps.recipes, recall.benchmarkContext(env['EVOLVER_BENCHMARK_ID']));
         }));
         try {
-            if (ranked.length > 0 && snapshot) {
+            if (selection.genes.length > 0 && snapshot) {
                 // Convert the remaining monotonic budget to core's epoch deadline; never mix the two clocks.
-                const context = await recall.measureContextReadStage('prompt_assembly', () => assemblePromptContext(ranked, store, snapshot, env, Date.now() + Math.max(0, outerDeadline - performance.now()), prompt));
-                if (context.text)
-                    pending = { context, genes: ranked.filter(({ gene }) => context.geneAssetIds.includes(gene.asset_id)), sessionId: input.session_id, referenceScope: snapshot.referenceScope };
+                const context = await recall.measureContextReadStage('prompt_assembly', () => assemblePromptContext(selection, store, snapshot, env, Date.now() + Math.max(0, outerDeadline - performance.now()), prompt));
+                if (context.text) {
+                    pending = {
+                        context,
+                        genes: selection.genes.filter(({ gene }) => context.geneAssetIds.includes(gene.asset_id)),
+                        ...(selection.recipe ? { recipeId: selection.recipe.recipeId } : {}),
+                        sessionId: input.session_id,
+                        referenceScope: snapshot.referenceScope,
+                    };
+                }
                 if (mode === 'enforce' && context.text) {
                     output = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: context.text } };
                 }
@@ -644,7 +684,7 @@ async function runPromptRecallHookOwned(argv, deps) {
             return 0;
         }
         if (result === 'written')
-            await logPromptRecallSelections(selected.genes, mode, selected.sessionId, env, Date.now() + 150, deps.callLog);
+            await logPromptRecallSelections(selected.genes, mode, selected.sessionId, env, Date.now() + 150, deps.callLog, selected.recipeId);
         return 0;
     }
     try {
@@ -659,7 +699,7 @@ async function runPromptRecallHookOwned(argv, deps) {
     catch { /* An observer cannot invalidate confirmed stdout. */ }
     if (pending) {
         // Shadow is an advisory would-render event, never a prepared stdout-written receipt.
-        await logPromptRecallSelections(pending.genes, mode, pending.sessionId, env, Date.now() + 150, deps.callLog);
+        await logPromptRecallSelections(pending.genes, mode, pending.sessionId, env, Date.now() + 150, deps.callLog, pending.recipeId);
         try {
             const sessionId = safeAuditIdentity(pending.sessionId);
             const event = { type: recall.GENE_CONTEXT_DELIVERY_EVENT,

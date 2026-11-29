@@ -1,10 +1,14 @@
 import * as recall from '@evomap/evolver-core/prompt-recall';
 import { type ProtectedAuditSessionNoticeOptions } from './protectedAuditStatus.js';
+import { type PromptRecallRecipeInput, type PromptRecallRecipeStepInput } from './promptRecallRecipes.js';
+export type { PromptRecallRecipeInput, PromptRecallRecipeStepInput };
 type HookInputReader = (signal?: AbortSignal) => string | undefined | Promise<string | undefined>;
 export interface PromptRecallHookDeps {
     store?: recall.AssetStoreProvider;
     review?: recall.ReviewLedger;
     provenance?: recall.ProvenanceStore;
+    /** Optional local Recipe definitions for compound-signal matching and ordered expansion. */
+    recipes?: readonly PromptRecallRecipeInput[];
     callLog?: Pick<recall.AssetCallLog, 'append'> & Partial<Pick<recall.AssetCallLog, 'appendBounded'>>;
     env?: NodeJS.ProcessEnv;
     /** Cooperative input reader; late results are discarded after the same 250ms stdin budget. */
@@ -24,4 +28,3 @@ export interface PromptRecallHookDeps {
  * query, no transcript read, no prompt persistence, and exactly one JSON object on stdout for every outcome.
  */
 export declare function runPromptRecallHook(argv: readonly string[], deps?: PromptRecallHookDeps): Promise<number>;
-export {};

@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { LOCAL_ASSET_FILES } from './assetStoreLayout.js';
+import { resolveReviewRecord } from './reviewRecordResolution.js';
 import { parseProvenanceRecord, parseReviewRecord } from './assetSidecarRecords.js';
 import { decodeReferencePair } from '../reference/decoder.js';
 import { brandScanRawObject, isExecutionEligible } from '../reference/guard.js';
@@ -781,10 +782,7 @@ async function readLocalSnapshotOwned(baseDir, query, capsules, signal, beforeRe
             for (const row of reviewed) {
                 if (++mapped % 64 === 0)
                     await reader.yield();
-                const old = review.get(row.assetId);
-                // Exact ReviewLedger.keep precedence: human decisions beat subsequent auto quarantine.
-                if (!old || row.state !== 'quarantined' || old.state === 'quarantined')
-                    review.set(row.assetId, row);
+                review.set(row.assetId, resolveReviewRecord(review.get(row.assetId), row));
             }
             const trust = new Map();
             for (const row of provenance) {

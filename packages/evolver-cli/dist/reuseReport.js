@@ -16,29 +16,31 @@
 // `--anti-gene` is the read-only operator view for #326: it surfaces local AntiGene assets, review state, shadow
 // observations, and whether approved warnings have actually appeared in selection decisions.
 import { events, ops, assetstore, algo } from '@evomap/evolver-core';
-import { formatAntiGeneEvidenceAction, formatAntiGeneEvidenceSummary, summarizeAntiGeneEvidence } from './antiGeneEvidence.js';
+import { formatAntiGeneEvidenceAction, formatAntiGeneEvidenceSummary, summarizeAntiGeneEvidence, } from './antiGeneEvidence.js';
+const NUMERIC_FLAG_KEYS = {
+    '--min-negative': 'minNegative',
+    '--min-stale': 'minStale',
+    '--min-unsafe': 'minUnsafe',
+};
 function parseFlags(argv) {
-    let quarantine = false, promote = false, antiGene = false, minNegative = 3, minUnsafe = 1;
+    const flags = { quarantine: false, promote: false, antiGene: false, minNegative: 3, minStale: 2, minUnsafe: 1 };
     for (let i = 0; i < argv.length; i++) {
-        const a = argv[i];
+        const a = argv[i] ?? '';
         if (a === '--quarantine')
-            quarantine = true;
+            flags.quarantine = true;
         else if (a === '--promote')
-            promote = true;
+            flags.promote = true;
         else if (a === '--anti-gene')
-            antiGene = true;
-        else if (a === '--min-negative') {
+            flags.antiGene = true;
+        else if (a === '--unquarantine')
+            flags.unquarantine = argv[++i]?.trim() ?? '';
+        else if (NUMERIC_FLAG_KEYS[a]) {
             const n = Number(argv[++i]);
             if (Number.isFinite(n) && n >= 1)
-                minNegative = n;
-        }
-        else if (a === '--min-unsafe') {
-            const n = Number(argv[++i]);
-            if (Number.isFinite(n) && n >= 1)
-                minUnsafe = n;
+                flags[NUMERIC_FLAG_KEYS[a]] = n;
         }
     }
-    return { quarantine, promote, antiGene, minNegative, minUnsafe };
+    return flags;
 }
 /**
  * `--promote`: read-only visibility into the PROBATION pool (#306). Lists every quarantined gene with its cycle
@@ -118,6 +120,35 @@ function antiWarningIdsFromDecision(event) {
         : '')
         .filter(Boolean);
 }
+function antiGeneNextStep(id, state, injected, strength) {
+    if (state === 'unreviewed' && injected > 0) {
+        return `observed historically in ${injected} decision(s); explicit approval required`;
+    }
+    if (state === 'quarantined' || state === 'unreviewed') {
+        return strength === 'weak'
+            ? `reject/defer, or approve with evolver review --approve ${id} --allow-weak-evidence before warning injection`
+            : 'approve with evolver review --approve before warning injection';
+    }
+    if (state === 'approved') {
+        return injected > 0 ? `observed in ${injected} decision(s)` : 'approved; waiting for matching selection';
+    }
+    return 'rejected; withheld from warning injection';
+}
+function formatAntiGeneRow(asset, review, injectedCounts) {
+    const assetId = String(asset.asset_id);
+    const id = typeof asset['id'] === 'string' ? String(asset['id']) : assetId;
+    const record = reviewRecord(review, assetId);
+    const state = record?.state ?? 'unreviewed';
+    const severity = optionalString(asset['severity']) ?? '-';
+    const trigger = stringArray(asset['trigger']).slice(0, 6).join(',');
+    const avoid = stringArray(asset['avoid']).slice(0, 2).join(' | ');
+    const audit = reviewAuditLabel(record);
+    const injected = (injectedCounts.get(id) ?? 0) + (id === assetId ? 0 : injectedCounts.get(assetId) ?? 0);
+    const evidenceSummary = summarizeAntiGeneEvidence(asset, injected);
+    const evidence = `${formatAntiGeneEvidenceSummary(evidenceSummary)} ${formatAntiGeneEvidenceAction(evidenceSummary, state)}`;
+    const next = antiGeneNextStep(id, state, injected, evidenceSummary.strength);
+    return `  ${id}  {${state}} severity=${severity} trigger=${trigger || '-'} avoid=${avoid || '-'} ${evidence}${audit ? ` ${audit}` : ''}  ${next}`;
+}
 /**
  * `--anti-gene`: read-only visibility for the negative-memory side of #326. It intentionally does not approve,
  * reject, promote, quarantine, or alter selection. It only answers: what did shadow/enforce distill produce, what
@@ -145,29 +176,8 @@ async function reportAntiGenes(deps, log) {
     for (const asset of assets)
         counts[reviewState(review, String(asset.asset_id))] += 1;
     log(`anti-gene: ${assets.length} stored asset(s); review approved=${counts.approved} quarantined=${counts.quarantined} rejected=${counts.rejected} unreviewed=${counts.unreviewed}; shadow candidate=${shadowCandidates.length} declined=${shadowDeclines.length}`);
-    for (const asset of assets) {
-        const assetId = String(asset.asset_id);
-        const id = typeof asset['id'] === 'string' ? String(asset['id']) : assetId;
-        const record = reviewRecord(review, assetId);
-        const state = record?.state ?? 'unreviewed';
-        const severity = optionalString(asset['severity']) ?? '-';
-        const trigger = stringArray(asset['trigger']).slice(0, 6).join(',');
-        const avoid = stringArray(asset['avoid']).slice(0, 2).join(' | ');
-        const audit = reviewAuditLabel(record);
-        const injected = (injectedCounts.get(id) ?? 0) + (id === assetId ? 0 : injectedCounts.get(assetId) ?? 0);
-        const evidenceSummary = summarizeAntiGeneEvidence(asset, injected);
-        const evidence = `${formatAntiGeneEvidenceSummary(evidenceSummary)} ${formatAntiGeneEvidenceAction(evidenceSummary, state)}`;
-        const next = state === 'unreviewed' && injected > 0
-            ? `observed historically in ${injected} decision(s); explicit approval required`
-            : state === 'quarantined' || state === 'unreviewed'
-                ? evidenceSummary.strength === 'weak'
-                    ? `reject/defer, or approve with evolver review --approve ${id} --allow-weak-evidence before warning injection`
-                    : 'approve with evolver review --approve before warning injection'
-                : state === 'approved'
-                    ? (injected > 0 ? `observed in ${injected} decision(s)` : 'approved; waiting for matching selection')
-                    : 'rejected; withheld from warning injection';
-        log(`  ${id}  {${state}} severity=${severity} trigger=${trigger || '-'} avoid=${avoid || '-'} ${evidence}${audit ? ` ${audit}` : ''}  ${next}`);
-    }
+    for (const asset of assets)
+        log(formatAntiGeneRow(asset, review, injectedCounts));
     if (shadowCandidates.length > 0 || shadowDeclines.length > 0) {
         log(`shadow observations: candidate=${shadowCandidates.length} declined=${shadowDeclines.length} (shadow mode stores no AntiGene assets).`);
     }
@@ -180,22 +190,78 @@ async function resolveGeneAssetId(store, id) {
     let g = id.startsWith('sha256:') ? await store.get(id) : null;
     if (g && g.type !== 'Gene')
         g = null;
+    if (!g && typeof store.findByLogicalId === 'function') {
+        g = (await store.findByLogicalId(id, 1, 'Gene'))[0] ?? null;
+    }
     if (!g) {
-        const genes = await store.list('Gene', 1000);
+        const genes = await store.list('Gene', Number.MAX_SAFE_INTEGER);
         g = genes.find((x) => String(x['id']) === id || String(x.asset_id) === id) ?? null;
     }
     return g ? String(g.asset_id) : null;
+}
+async function resolveUnquarantineTarget(store, review, targetId) {
+    const localId = await resolveGeneAssetId(store, targetId);
+    const assetId = localId ?? targetId;
+    const previous = review.get?.(assetId);
+    if (previous?.assetId !== assetId || previous.state !== 'quarantined'
+        || typeof previous.reason !== 'string' || !previous.reason.startsWith('reuse-prune:'))
+        return null;
+    // A remote-only target needs a content address; a known local asset that is not a Gene remains ineligible.
+    if (!localId && (!/^sha256:[0-9a-f]{64}$/.test(assetId) || await store.get(assetId)))
+        return null;
+    return { previous, priorPrune: previous.reason };
+}
+async function runUnquarantine(targetId, deps, log, err) {
+    const store = deps.store ?? new assetstore.LocalJsonlProvider(events.assetsDir());
+    const reviewDir = store instanceof assetstore.LocalJsonlProvider ? store.baseDir : events.assetsDir();
+    const review = deps.review ?? new assetstore.ReviewLedger(reviewDir);
+    if (typeof review.approve !== 'function') {
+        err('unquarantine: review approval unavailable');
+        return 1;
+    }
+    const target = await resolveUnquarantineTarget(store, review, targetId);
+    if (!target) {
+        err(`unquarantine: no active reuse quarantine for gene: ${targetId}`);
+        return 1;
+    }
+    const { previous, priorPrune } = target;
+    const resolved = previous.assetId;
+    const reason = `unquarantined via reuse-report --unquarantine [forgiven ${priorPrune}]`;
+    try {
+        const approval = review instanceof assetstore.ReviewLedger
+            ? review.approveReuseQuarantine(previous, 'operator', reason)
+            : await review.approve(resolved, 'operator', reason);
+        if (approval?.assetId !== resolved || approval.state !== 'approved') {
+            err(`unquarantine: approval not confirmed for ${resolved}`);
+            return 1;
+        }
+    }
+    catch {
+        err(`unquarantine: approval failed for ${resolved}`);
+        return 1;
+    }
+    log(`unquarantined ${resolved}`);
+    return 0;
 }
 export async function runReuseReport(argv, deps = {}) {
     const log = deps.log ?? ((s) => process.stdout.write(`${s}\n`));
     const err = (s) => { process.stderr.write(`${s}\n`); };
     const flags = parseFlags(argv);
+    if (flags.unquarantine !== undefined && (!flags.unquarantine || flags.unquarantine.startsWith('--'))) {
+        err('usage: evolver reuse-report --unquarantine <gene-id>');
+        return 1;
+    }
     // `--promote` is a standalone, read-only probation view (review-ledger + cycle evidence), not derived from the
     // reuse-outcome rollup below — handle it first and return.
     if (flags.promote)
         return reportProbation(deps, log);
     if (flags.antiGene)
         return reportAntiGenes(deps, log);
+    if (flags.unquarantine)
+        return runUnquarantine(flags.unquarantine, deps, log, err);
+    return reportReuseOutcomes(flags, deps, log, err);
+}
+async function reportReuseOutcomes(flags, deps, log, err) {
     const evts = (deps.readEvents ?? events.readEvents)();
     const sum = ops.summarizeReuseOutcomes(evts);
     if (sum.total === 0) {
@@ -214,41 +280,21 @@ export async function runReuseReport(argv, deps = {}) {
         return 0;
     const store = deps.store ?? new assetstore.LocalJsonlProvider(events.assetsDir());
     const review = deps.review ?? new assetstore.ReviewLedger(events.assetsDir());
-    const meetsMargin = (c) => c.success === 0 && (c.negative >= flags.minNegative || c.unsafe >= flags.minUnsafe);
-    // COMBINE counts per RESOLVED gene before applying the margin (#273 Bugbot): a gene's events can split across
-    // its logical id and content asset_id, so judging each summary entry alone would quarantine a gene that actually
-    // succeeded under its other id. Resolve every summary id to the Gene's asset_id, group + sum, THEN decide.
-    const byGene = new Map();
-    for (const g of sum.perGene) {
-        const assetId = await resolveGeneAssetId(store, g.assetId);
-        if (!assetId) {
-            // Only warn for an id that WOULD have been a candidate on its own, so a real prune target isn't lost silently.
-            if (meetsMargin({ success: g.success, negative: g.negative, unsafe: g.byOutcome.unsafe })) {
-                err(`quarantine: gene not found in local store, skipped: ${g.assetId}`);
-            }
-            continue;
-        }
-        const agg = byGene.get(assetId) ?? { success: 0, negative: 0, unsafe: 0, ids: [] };
-        agg.success += g.success;
-        agg.negative += g.negative;
-        agg.unsafe += g.byOutcome.unsafe;
-        agg.ids.push(g.assetId);
-        byGene.set(assetId, agg);
-    }
-    // Pha 2 v1 (operator-gated): quarantine genes with a STRONG, PERSISTENT negative signal — never on a single
-    // failure. `success === 0` AND (negative >= minNegative OR unsafe >= minUnsafe); `unsafe` fires on a lower bar
-    // because one unsafe reuse is a stronger signal than several plain failures.
-    let quarantined = 0;
-    for (const [assetId, c] of byGene) {
-        if (!meetsMargin(c))
-            continue;
-        review.quarantine(assetId, `reuse-prune: 0 success / ${c.negative} negative (unsafe=${c.unsafe})`);
-        quarantined += 1;
-        log(`quarantined ${assetId} (from ${c.ids.join(', ')})`);
-    }
+    const quarantinedList = await algo.autoQuarantineNegativeGenes(store, review, sum, {
+        minNegative: flags.minNegative,
+        minStale: flags.minStale,
+        minUnsafe: flags.minUnsafe,
+        onUnresolvedCandidate: (assetId) => {
+            err(`quarantine: gene not found in local store, skipped: ${assetId}`);
+        },
+        onQuarantined: (assetId, c) => {
+            log(`quarantined ${assetId} (from ${c.ids.join(', ')})`);
+        },
+    });
+    const quarantined = quarantinedList.length;
     log(quarantined > 0
-        ? `quarantine: ${quarantined} gene(s) sent to review (reversible via 'evolver review --approve').`
-        : `quarantine: no gene meets the threshold (success=0 AND negative>=${flags.minNegative} OR unsafe>=${flags.minUnsafe}).`);
+        ? `quarantine: ${quarantined} gene(s) sent to review (reversible via 'evolver reuse-report --unquarantine <id>' or 'evolver review --approve').`
+        : `quarantine: no gene meets the threshold (success=0 AND negative>=${flags.minNegative} OR stale>=${flags.minStale} OR unsafe>=${flags.minUnsafe}).`);
     return 0;
 }
 /** Registry-shaped handler (argv -> exit code). */

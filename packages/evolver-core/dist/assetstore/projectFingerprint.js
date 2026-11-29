@@ -39,9 +39,11 @@ export async function projectFingerprint(dir) {
     const canonical = existingDir(dir.trim());
     if (!canonical)
         return undefined;
-    const root = await git(canonical, ['rev-parse', '--show-toplevel']);
-    // Only the repository's own config names its origin; a global or system one would name every checkout alike.
-    const origin = root ? await git(root, ['config', '--local', '--includes', '--get', 'remote.origin.url']) : '';
+    const [root, origin] = await Promise.all([
+        git(canonical, ['rev-parse', '--show-toplevel']),
+        // Ask Git for the current local origin because common config and includes can change outside this checkout.
+        git(canonical, ['config', '--local', '--includes', '--get', 'remote.origin.url']),
+    ]);
     if (!root || !origin)
         return undefined;
     return `project:${createHash('sha256').update(`${existingDir(root) ?? root}\n${origin}`).digest('hex').slice(0, 32)}`;

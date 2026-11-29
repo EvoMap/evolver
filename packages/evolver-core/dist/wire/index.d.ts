@@ -19,6 +19,7 @@ export interface Gene {
     type: 'Gene';
     schema_version: string;
     id: string;
+    parent?: string;
     category: GepCategory;
     signals_match: string[];
     preconditions?: string[];
@@ -48,6 +49,7 @@ export interface Capsule {
     type: 'Capsule';
     schema_version: string;
     id: string;
+    parent?: string;
     trigger: string[];
     gene: string;
     summary: string;
@@ -105,5 +107,5 @@ export interface Mutation {
     expected_effect: string;
     risk_level: RiskLevel;
 }
-export { validateWire, validateWireDeep, wireSchemaIssues, schemaProperties, type WireValidation, type WireSchemaIssue, } from './schemaGate.js';
+export { isAssetParent, validateWire, validateWireDeep, wireSchemaIssues, schemaProperties, type WireValidation, type WireSchemaIssue, } from './schemaGate.js';
 export { ROUTING_TIERS, REASONING_LEVELS, TOOL_POLICY_SEVERITIES, GENERATION_SOURCES, CLAIM_KINDS, ENV_CLASSES, VERIFIER_DECISIONS, GENE_HINT_FIELDS, normalizeRoutingHint, normalizeToolPolicy, normalizeGenerationMeta, normalizeReusedAssetIds, normalizeClaims, normalizeGeneScope, normalizeRuntimeProfile, normalizeVerifierProfile, stripGeneHints, type RoutingTier, type ReasoningLevel, type ToolPolicySeverity, type GenerationSource, type ClaimKind, type EnvClass, type VerifierDecision, type GeneRoutingHint, type GeneToolPolicy, type GeneGenerationHeuristics, type GenerationMeta, type GeneClaim, type GeneScope, type GeneRuntimeProfile, type GeneVerifierProfile, } from './geneHints.js';

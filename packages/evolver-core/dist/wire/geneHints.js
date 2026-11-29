@@ -263,10 +263,8 @@ export function normalizeVerifierProfile(raw) {
 }
 /** Strip only local-only Gene annotations before validating against the gep-sdk schema. */
 export function stripGeneHints(gene) {
-    const hidden = GENE_HINT_FIELDS;
-    const out = {};
-    for (const [k, v] of Object.entries(gene))
-        if (!hidden.includes(k))
-            out[k] = v;
+    const out = { ...gene };
+    for (const field of GENE_HINT_FIELDS)
+        delete out[field];
     return out;
 }

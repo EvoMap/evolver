@@ -6,38 +6,30 @@
 // axis: provenance = trustworthy origin (anti-poisoning); review-state = vetted draft quality. The embed gate
 // (#45 requireTrustedGene) only injects a gene's strategy when it is BOTH trusted-origin AND review-approved.
 //
-// Default (no record) = approved/eligible: the only writer of quarantine records is `--distill`; cycle-self-
-// produced and v1-migrated genes are never quarantined, so the explore→prove loop is untouched for them.
+// Default (no record) = approved/eligible. Auto-distilled drafts and assets with qualifying negative reuse
+// evidence receive explicit quarantine records.
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { acquireLock } from '../util/fileLock.js';
+import { isProbationQuarantine, isReusePruneQuarantine, resolveReviewRecord } from './reviewRecordResolution.js';
 import { appendUtf8Durable, assertAssetStoreDirectory, ensureAssetStoreDirectory, readUtf8Regular, regularFileFingerprint, withAssetStoreLock, } from './assetStoreStorage.js';
 import { assertTrustSidecarHealthy, parseReviewRecord, parseSidecarJsonl, } from './assetSidecarRecords.js';
+export { forgivenReusePruneReason } from './reviewRecordResolution.js';
 function immutableRecord(record) {
     return Object.freeze({ ...record });
-}
-const isHumanDecision = (state) => state === 'approved' || state === 'rejected';
-/** Which record wins for an asset_id: a human decision beats a quarantine; otherwise the later one wins. */
-function keepReviewRecord(existing, next) {
-    if (!existing || isHumanDecision(next.state))
-        return next;
-    return isHumanDecision(existing.state) ? existing : next;
 }
 /** The record in force per asset_id for an append-ordered history, with the same precedence the ledger applies. */
 export function resolveReviewHistory(history) {
     const resolved = new Map();
     for (const record of history)
-        resolved.set(record.assetId, keepReviewRecord(resolved.get(record.assetId), record));
+        resolved.set(record.assetId, resolveReviewRecord(resolved.get(record.assetId), record));
     return resolved;
 }
 /**
- * Append-only JSONL sidecar at <baseDir>/review.jsonl. Default for an asset with NO record = approved (eligible):
- * only auto-distilled drafts are quarantined here; everything else is eligible by default.
+ * Append-only JSONL sidecar at <baseDir>/review.jsonl. An asset with no record is eligible by default.
  *
- * Resolution is precedence-based, NOT pure last-write-wins: a HUMAN decision (approved/rejected) always beats an
- * auto `quarantined` record regardless of append order; later beats earlier only WITHIN the same class. This is
- * the race guard — `ingest --distill` (quarantine) and `evolver review --approve` (human) run as separate
- * processes, so a quarantine line appended AFTER an approval must not silently withhold the approved gene.
+ * Human decisions outrank auto-distill quarantines regardless of append order. A reuse-prune quarantine
+ * with new evidence can supersede approval, but not rejection or approval that forgave the same evidence.
  */
 export class ReviewLedger {
     now;
@@ -86,7 +78,7 @@ export class ReviewLedger {
     appendUnderLock(full) {
         appendUtf8Durable(this.path, `${JSON.stringify(full)}\n`);
         const frozen = immutableRecord(full);
-        this.index.set(full.assetId, keepReviewRecord(this.index.get(full.assetId), frozen));
+        this.index.set(full.assetId, resolveReviewRecord(this.index.get(full.assetId), frozen));
         this.fileState = regularFileFingerprint(this.path);
         return this.index.get(full.assetId);
     }
@@ -107,9 +99,8 @@ export class ReviewLedger {
     /**
      * Quarantine ONLY if the asset has no record yet — the atomic, reload-aware form `ingest --distill` uses so a
      * re-distill never re-quarantines a gene a human already approved/rejected. The check + append happen here as
-     * one operation (reloads first to see any external decision), closing the caller-side get→quarantine gap; and
-     * because `keepReviewRecord()` lets a human decision win regardless of order, a quarantine that still races in behind an
-     * approval is inert. Returns the surviving record (the existing decision, or the new quarantine).
+     * one operation. Review resolution also lets approval outrank a later auto-distill quarantine.
+     * Returns the surviving record (the existing decision, or the new quarantine).
      */
     quarantineIfAbsent(assetId, reason = 'auto-distilled — review before use') {
         assertAssetStoreDirectory(dirname(this.path));
@@ -143,6 +134,40 @@ export class ReviewLedger {
     approve(assetId, by, reason) {
         return this.mark({ assetId, state: 'approved', by, reason });
     }
+    /** Auto-promotion must never supersede a later review decision or a reuse-prune hold. */
+    approveProbationIfCurrent(expected, by, reason) {
+        return this.withFreshRead((index) => {
+            if (!isProbationQuarantine(expected) || !isDeepStrictEqual(index.get(expected.assetId), expected))
+                return false;
+            this.appendUnderLock({ assetId: expected.assetId, state: 'approved', at: new Date(this.now()).toISOString(), by, reason });
+            return true;
+        });
+    }
+    /** Write an automatic reuse decision only for the current review observation. */
+    quarantineReuseIfCurrent(assetId, expected, reason) {
+        assertAssetStoreDirectory(dirname(this.path));
+        return withAssetStoreLock(this.lockPath, () => {
+            this.refreshUnderLock();
+            const current = this.index.get(assetId) ?? null;
+            if (!isDeepStrictEqual(current, expected))
+                return null;
+            if (current?.state === 'rejected' || (current?.state === 'quarantined' && current.reason === reason))
+                return current;
+            return this.appendUnderLock({ assetId, state: 'quarantined', at: new Date(this.now()).toISOString(), reason });
+        });
+    }
+    /** Release only the unchanged automatic reuse quarantine presented to the operator. */
+    approveReuseQuarantine(expected, by, reason) {
+        assertAssetStoreDirectory(dirname(this.path));
+        return withAssetStoreLock(this.lockPath, () => {
+            this.refreshUnderLock();
+            const current = this.index.get(expected.assetId);
+            if (!current || !isReusePruneQuarantine(current) || !isDeepStrictEqual(current, expected)) {
+                throw new Error('reuse_quarantine_changed');
+            }
+            return this.appendUnderLock({ assetId: expected.assetId, state: 'approved', at: new Date(this.now()).toISOString(), by, reason });
+        });
+    }
     /** Explicit, audited rejection (who/why) — a reviewed terminal state that stays out of runs. */
     reject(assetId, by, reason) {
         return this.mark({ assetId, state: 'rejected', by, reason });
@@ -171,6 +196,10 @@ export class ReviewLedger {
     /** Fresh prompt-time eligibility; a busy writer fails closed instead of blocking the event loop. */
     snapshotNow() {
         return this.withFreshRead((index) => new Map(index), false);
+    }
+    /** Check availability before external work. A later asset decision still requires a fresh snapshot. */
+    assertReadableNow() {
+        this.withFreshRead(() => undefined, false);
     }
     /** No record → approved (default eligible); a record → approved only when its state is 'approved'. */
     isApproved(assetId) {

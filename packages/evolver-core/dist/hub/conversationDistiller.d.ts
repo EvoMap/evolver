@@ -7,6 +7,7 @@ import { type GepCategory } from '../wire/index.js';
 import type { ClientIdentity } from './clientIdentity.js';
 import { EXECUTION_REDACTION_POLICY_VERSION, type ExecutionRedactionReason } from '../verify/executionRedaction.js';
 export interface ConversationDistillInput {
+    parent?: unknown;
     title?: unknown;
     name?: unknown;
     summary?: unknown;
@@ -67,6 +68,7 @@ interface NormalizedExecution {
     redactionReasons: ExecutionRedactionReason[];
 }
 interface NormalizedConversation {
+    parent?: string;
     text: string;
     summary: string;
     userPrompt: string;

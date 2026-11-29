@@ -209,6 +209,18 @@ export declare function bootstrapArtifactIdentityForFile(path: string): Bootstra
     device: string;
     inode: string;
 };
+/**
+ * Durable identities outlive reboots, and APFS does not keep st_dev stable across one (#1653).
+ * Only for a persisted record against a live file: each is pinned to a fixed path, so the inode
+ * tells a replaced file apart. Two live reads must still match on sameFileId.
+ */
+export declare function sameDurableFile(recorded: {
+    device?: string;
+    inode?: string;
+}, current: {
+    device?: string;
+    inode?: string;
+}): boolean;
 export declare function planBootstrapCanonicalQuarantine(stateDir: string, journal: BootstrapTransactionJournal, kinds: readonly BootstrapCanonicalStateKind[]): BootstrapTransactionJournal;
 export declare function applyBootstrapCanonicalQuarantine(stateDir: string, journal: BootstrapTransactionJournal, beforeMutation?: () => void): void;
 export declare function restoreBootstrapCanonicalQuarantine(stateDir: string, journal: BootstrapTransactionJournal, hooks?: {

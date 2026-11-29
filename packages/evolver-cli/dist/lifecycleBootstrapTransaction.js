@@ -1454,8 +1454,7 @@ export async function adoptLegacyBootstrapMarker(stateDir, expectedLegacy, marke
                 || artifact.path !== resolve(receipt.path)
                 || artifact.identity.size !== receipt.size
                 || artifact.identity.sha256 !== receipt.sha256
-                || artifact.identity.device !== receipt.device
-                || artifact.identity.inode !== receipt.inode;
+                || !sameDurableFile(receipt, artifact.identity);
         })) {
         throw new Error('legacy bootstrap adoption journal does not bind the adopted receipt');
     }
@@ -1741,18 +1740,26 @@ function sameFileId(left, right) {
     return left.device !== undefined && left.inode !== undefined
         && left.device === right.device && left.inode === right.inode;
 }
+/**
+ * Durable identities outlive reboots, and APFS does not keep st_dev stable across one (#1653).
+ * Only for a persisted record against a live file: each is pinned to a fixed path, so the inode
+ * tells a replaced file apart. Two live reads must still match on sameFileId.
+ */
+export function sameDurableFile(recorded, current) {
+    return recorded.device !== undefined && recorded.inode !== undefined && recorded.inode === current.inode;
+}
 function assertExpectedArtifactIdentity(expected, actual, path) {
     if (actual.size !== expected.size || actual.sha256 !== expected.sha256) {
         throw new Error(`bootstrap artifact content does not match its durable plan: ${path}`);
     }
-    if (expected.device !== undefined && !sameFileId(expected, actual)) {
+    if (expected.device !== undefined && !sameDurableFile(expected, actual)) {
         throw new Error(`bootstrap artifact file identity changed: ${path}`);
     }
 }
 function assertCanonicalQuarantineIdentity(path, expected) {
     const actual = identityFor(path);
     assertExpectedArtifactIdentity(expected, actual, path);
-    if (!sameFileId(expected, actual)) {
+    if (!sameDurableFile(expected, actual)) {
         throw new Error(`bootstrap canonical quarantine file identity changed: ${path}`);
     }
 }
@@ -1959,8 +1966,7 @@ function identityFromClaim(artifact) {
         }
     }
     if (artifact.claimOwnership?.phase === 'created'
-        && (artifact.claimOwnership.device !== finalIdentity.device
-            || artifact.claimOwnership.inode !== finalIdentity.inode)) {
+        && !sameDurableFile(artifact.claimOwnership, finalIdentity)) {
         throw new Error(`bootstrap artifact claim ownership changed before publication: ${artifact.path}`);
     }
     if (!artifact.identity)
@@ -2018,8 +2024,7 @@ export function recordPublishedBootstrapArtifact(journal, path, claimPath, persi
                 },
             };
         }
-        if (artifact.claimOwnership.device !== claimIdentity.device
-            || artifact.claimOwnership.inode !== claimIdentity.inode) {
+        if (!sameDurableFile(artifact.claimOwnership, claimIdentity)) {
             throw new Error(`bootstrap artifact claim ownership changed before publication: ${path}`);
         }
         return artifact;
@@ -2132,15 +2137,15 @@ export function removeOwnedBootstrapArtifacts(journal, hooks = {}) {
                 device: artifact.claimOwnership.device,
                 inode: artifact.claimOwnership.inode,
             };
-            if (claimIdentity && !sameFileId(claimIdentity, durableOwnership)) {
+            if (claimIdentity && !sameDurableFile(claimIdentity, durableOwnership)) {
                 throw new Error(`bootstrap artifact claim file identity changed: ${artifact.claimPath}`);
             }
-            if (receiptIdentity && !sameFileId(receiptIdentity, durableOwnership)) {
+            if (receiptIdentity && !sameDurableFile(receiptIdentity, durableOwnership)) {
                 throw new Error(`bootstrap artifact ownership receipt file identity changed: ${artifact.rollbackPath}`);
             }
             if (filesystemEntryPresent(artifact.path)) {
                 const finalIdentity = identityFor(artifact.path);
-                if (!sameFileId(finalIdentity, durableOwnership)) {
+                if (!sameDurableFile(finalIdentity, durableOwnership)) {
                     throw new Error(`bootstrap artifact file identity changed: ${artifact.path}`);
                 }
             }
@@ -2174,7 +2179,7 @@ export function removeOwnedBootstrapArtifacts(journal, hooks = {}) {
                     assertExpectedArtifactIdentity(expectedIdentity, identity, artifact.path);
                     return;
                 }
-                if (!sameFileId(identity, durableOwnership)) {
+                if (!sameDurableFile(identity, durableOwnership)) {
                     throw new Error(`bootstrap rollback claim does not bind the owned artifact: ${artifact.path}`);
                 }
                 if (artifact.claimOwnership?.phase === 'armed') {

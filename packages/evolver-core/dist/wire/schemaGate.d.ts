@@ -1,3 +1,9 @@
+/**
+ * Read the parent contract from the SDK SSOT, including its exact-length bound. Without a type the value
+ * must satisfy both the Gene and the Capsule contract, so a kind-agnostic caller never accepts a parent
+ * that one of the two asset kinds would reject.
+ */
+export declare function isAssetParent(value: unknown, type?: 'Gene' | 'Capsule'): value is string;
 export interface WireValidation {
     ok: boolean;
     errors: string[];

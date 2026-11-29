@@ -1,6 +1,6 @@
 {
   "name": "@evomap/evolver-proxy",
-  "version": "2.0.56",
+  "version": "2.0.57",
   "private": false,
   "type": "module",
   "engines": {
@@ -29,8 +29,9 @@
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.1053.0",
-    "@evomap/evolver-adapter-public": "2.0.56",
-    "@evomap/evolver-core": "2.0.56"
+    "@evomap/evolver-adapter-public": "2.0.57",
+    "@evomap/evolver-core": "2.0.57",
+    "undici": "^6.29.1"
   },
   "repository": {
     "type": "git",

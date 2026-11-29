@@ -19,6 +19,7 @@ const GENE_WIRE_KEYS = new Set([
     'type',
     'schema_version',
     'id',
+    'parent',
     'category',
     'signals_match',
     'preconditions',

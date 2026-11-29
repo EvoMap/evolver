@@ -143,6 +143,14 @@ export interface ReuseStats {
     success: number;
     successRate: number;
 }
+export interface ReviewSubmissionResult {
+    ok: boolean;
+    status?: number;
+    error?: string;
+    id?: string;
+    /** Whether a failed submission can safely release its local delivery intent. */
+    delivery?: 'not_sent' | 'rejected' | 'unknown';
+}
 export interface ReuseResultReceipt {
     recorded: boolean;
     reason?: string;
@@ -249,6 +257,12 @@ export interface RecipeStep {
     assetId: string;
     assetType: RecipeAssetType;
     position?: number;
+    /** Optional handoff condition connecting this step to prior step(s) in a multi-Gene DNA sequence. */
+    condition?: string;
+    /** Whether this step may be skipped if unavailable at expansion/execution time. */
+    optional?: boolean;
+    /** Structured step metadata (e.g. Capsule strategy/summary projection for recall consumers). */
+    parameters?: Record<string, unknown>;
 }
 /** Create a draft recipe; publishing is a separate explicit action. */
 export interface RecipeCreateRequest {
@@ -423,6 +437,12 @@ export interface HubCapability {
     fetchAssetById?(assetId: string, options?: FetchAssetByIdOptions): Promise<AssetRecord | null>;
     /** 可选: 报告某个资产被复用后的结果. PHub/enterprise adapter 实现; 不支持时 runtime 应明确降级. */
     recordReuseResult?(report: ReuseResultReport): Promise<ReuseResultReceipt>;
+    /** 可选: 对已拉取并复用的外部资产提交 1-5 星客观评价(POST /a2a/assets/:assetId/reviews). */
+    submitAssetReview?(assetId: string, review: {
+        sender_id?: string;
+        rating: number;
+        content: string;
+    }): Promise<ReviewSubmissionResult>;
     /** 可选: 列出 hub 端 runtime learning assets. Missing means the adapter does not support this MVP surface. */
     listLearningAssets?(options?: LearningAssetListOptions): Promise<LearningAssetListResult>;
     /** 可选: 上报 learning asset 使用结果. Best-effort; failures must never break solve paths. */

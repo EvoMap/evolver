@@ -10,6 +10,7 @@ export interface FailureEvidenceIdentityInput {
 }
 export interface SolidifyInput {
     geneId: string;
+    parent?: string;
     trigger: readonly string[];
     summary: string;
     /** Optional method from the selected Gene. A plan, never a claim that these steps ran. */

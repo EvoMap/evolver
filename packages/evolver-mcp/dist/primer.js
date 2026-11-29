@@ -7,7 +7,7 @@
  * wired capabilities so it never tells the agent to call a tool that is not present (reuse-result / validate are
  * proxy-only). Deterministic given its options.
  */
-const SKILL_INSTALL_STEP = '   - when a fetched or recalled Gene has a precondition that starts with skill:git+, call evolver_skill_install with its asset_id and read the returned SKILL.md before applying the strategy;';
+const SKILL_INSTALL_STEP = '   - when a fetched or recalled Gene has a precondition that starts with skill:git+, call evolver_skill_install with its asset_id and read the returned SKILL.md before applying the strategy. For branch skills, pass lease: true and call evolver_skill_release with each lease_id only after finishing all reads of that skill;';
 export function buildEvolverPrimer(opts = {}) {
     const proxy = opts.proxy === true;
     const searchWhere = proxy ? 'shared experience on the hub' : 'your local experience store';

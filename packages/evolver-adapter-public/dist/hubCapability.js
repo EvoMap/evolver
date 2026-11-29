@@ -39,6 +39,67 @@ export function gepEnvelope(messageType, payload, options = {}) {
         timestamp: new Date().toISOString(), payload,
     };
 }
+function validateReviewSubmission(assetId, review, configuredSender) {
+    const trimmedAssetId = assetId.trim();
+    if (!trimmedAssetId)
+        return { error: 'asset_id_required' };
+    const sender = configuredSender?.trim();
+    if (!sender)
+        return { error: 'sender_id_required' };
+    const requestedSender = review.sender_id?.trim();
+    if (requestedSender && requestedSender !== sender)
+        return { error: 'sender_id_mismatch' };
+    if (!Number.isInteger(review.rating) || review.rating < 1 || review.rating > 5)
+        return { error: 'invalid_rating' };
+    const content = typeof review.content === 'string' ? review.content.trim().slice(0, 2000) : '';
+    if (content.length < 2)
+        return { error: 'content_too_short' };
+    return { assetId: trimmedAssetId, sender, content };
+}
+function permitsReviewSuccess(body, assetId, sender) {
+    const expected = {
+        ok: true, success: true, recorded: true, accepted: true, terminal: false, pending: false,
+        error: null, code: null, reason: null, asset_id: assetId, reviewer_node_id: sender,
+    };
+    if (!Object.entries(expected).every(([field, value]) => body[field] === undefined || body[field] === value))
+        return false;
+    // Without a persisted moderation status, accept only the known ID receipt or its envelope.
+    if (body['status'] === undefined) {
+        return Object.keys(body).every((field) => field === 'id' || field === 'payload' || Object.hasOwn(expected, field));
+    }
+    return body['status'] === 'approved' || body['status'] === 'hidden';
+}
+function reviewReceiptId(response, assetId, sender) {
+    if (response.status !== 200 && response.status !== 201)
+        return undefined;
+    const body = asRecord(response.body);
+    if (!body || !permitsReviewSuccess(body, assetId, sender))
+        return undefined;
+    const payload = body['payload'] === undefined ? body : asRecord(body['payload']);
+    if (!payload || !permitsReviewSuccess(payload, assetId, sender))
+        return undefined;
+    const id = stringField(payload, 'id');
+    return id?.trim() ? id : undefined;
+}
+const REVIEW_REJECTION_CODES = new Map([[409, 'already_reviewed'], [422, 'review_not_eligible']]);
+function mapReviewError(e, dispatched) {
+    if (e instanceof HubClientError) {
+        const bodyRec = asRecord(e.body) ?? {};
+        const payload = asRecord(bodyRec['payload']) ?? {};
+        const receivedCode = stringField(bodyRec, 'error') ?? stringField(bodyRec, 'code')
+            ?? stringField(payload, 'error') ?? stringField(payload, 'code');
+        const error = receivedCode ?? (e.status === 409 ? 'already_reviewed' : `http_${e.status}`);
+        const rejected = receivedCode !== undefined && receivedCode === REVIEW_REJECTION_CODES.get(e.status);
+        return { ok: false, status: e.status, error, delivery: reviewFailureDelivery(dispatched, rejected) };
+    }
+    const rejected = e instanceof AuthError && (e.status === 401 || e.status === 403) && e.errorCode === 'node_secret_invalid';
+    return { ok: false, error: e instanceof Error ? e.message : String(e), delivery: reviewFailureDelivery(dispatched, rejected) };
+}
+function reviewFailureDelivery(dispatched, rejected) {
+    if (!dispatched)
+        return 'not_sent';
+    return rejected ? 'rejected' : 'unknown';
+}
 function stablePublishMessageId(idempotencyKey) {
     const digest = createHash('sha256')
         .update(idempotencyKey.trim())
@@ -117,7 +178,10 @@ export class PublicHubCapability {
     constructor(opts) {
         this.opts = opts;
         this.auth = opts.auth;
-        this.http = new HubFetch({ baseUrl: opts.baseUrl, auth: opts.auth, fetchFn: opts.fetchFn, senderId: opts.senderId });
+        this.http = new HubFetch({
+            baseUrl: opts.baseUrl, auth: opts.auth, fetchFn: opts.fetchFn, senderId: opts.senderId,
+            authTimeoutMs: opts.authTimeoutMs, deadlineScheduler: opts.deadlineScheduler,
+        });
         this.recipes.execution = createRecipeExecution(opts);
         this.triggerFeedback = createTriggerFeedbackCapability(async (method, path, body) => {
             if (!this.opts.senderId()?.trim())
@@ -644,6 +708,24 @@ export class PublicHubCapability {
             return { recorded: false, reason: reason === 'duplicate_report' ? 'reuse_receipt_unconfirmed' : reason };
         }
     }
+    async submitAssetReview(assetId, review) {
+        let dispatched = false;
+        try {
+            if (!reference.isExecutionEligible(assetId, this.referenceScope)
+                || !reference.isExecutionEligible(review, this.referenceScope)) {
+                return { ok: false, error: 'reference_not_execution_evidence', delivery: 'not_sent' };
+            }
+            const validated = validateReviewSubmission(assetId, review, this.opts.senderId());
+            if ('error' in validated)
+                return { ok: false, error: validated.error, delivery: 'not_sent' };
+            const response = await this.http.callWithStatus('POST', `/a2a/assets/${encodeURIComponent(validated.assetId)}/reviews`, { sender_id: validated.sender, rating: review.rating, content: validated.content }, undefined, undefined, { onDispatch: () => { dispatched = true; } });
+            const id = reviewReceiptId(response, validated.assetId, validated.sender);
+            return id ? { ok: true, id } : { ok: false, error: 'review_receipt_unconfirmed', delivery: 'unknown' };
+        }
+        catch (e) {
+            return mapReviewError(e, dispatched);
+        }
+    }
     async listLearningAssets(options = {}) {
         const limit = normalizeLearningAssetLimit(options.limit);
         if (!this.opts.senderId()?.trim())
@@ -1023,6 +1105,9 @@ function recipeStepToWire(step) {
         asset_id: step.assetId,
         asset_type: step.assetType,
         ...(step.position !== undefined ? { position: step.position } : {}),
+        ...(step.condition !== undefined ? { condition: step.condition } : {}),
+        ...(step.optional !== undefined ? { optional: step.optional } : {}),
+        ...(step.parameters !== undefined ? { parameters: step.parameters } : {}),
     };
 }
 function recipePayload(body) {

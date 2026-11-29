@@ -3,7 +3,7 @@ import type { ProvenanceStore } from '../assetstore/provenance.js';
 import type { ReviewLedger } from '../assetstore/reviewLedger.js';
 import type { GepCategory } from '../wire/index.js';
 import type { ProblemPattern } from '../schema/problem.js';
-import type { GeneCandidateInput, SelectionGuardMode } from './geneSelection.js';
+import type { GeneCandidateInput, RecipeCandidateInput, SelectionGuardMode } from './geneSelection.js';
 import { CycleEngine, type CycleInput, type CycleResult, type SolidifyPermitGate } from './cycleEngine.js';
 import { type PendingSignalsContext } from '../assetstore/pendingSignals.js';
 import { type ReuseOutcomeSummary, type ReuseOutcomeEvent } from '../ops/reuseOutcomes.js';
@@ -78,6 +78,8 @@ export interface RunCycleOptions {
     memoryGraphAdvice?: MemoryGraphAdvice;
     /** Exact model compatibility evidence; quarantine decisions are removed before forced selection. */
     compatibility?: CompatibilityEvidenceIndex;
+    /** Optional candidate Recipes for compound-signal selection in CycleEngine. */
+    recipes?: readonly RecipeCandidateInput[];
 }
 /** Drive one full evolution cycle end-to-end: assemble candidates from the store, then run the cycle. */
 export declare function runEvolutionCycle(engine: CycleEngine, store: AssetStoreProvider, opts: RunCycleOptions): Promise<CycleResult>;

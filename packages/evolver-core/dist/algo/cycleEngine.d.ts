@@ -5,7 +5,7 @@ import type { GepCategory, Mutation, Capsule, EvolutionEvent } from '../wire/ind
 import type { AssetStoreProvider } from '../assetstore/provider.js';
 import type { StrategyPoint } from '../strategy/strategyPoint.js';
 import { type CycleStage } from '../cycle/stateMachine.js';
-import { type GeneDecision, type SelectionInput, type GeneCandidateInput, type AntiWarning, type SelectionGuardMode } from './geneSelection.js';
+import { type GeneDecision, type SelectionInput, type GeneCandidateInput, type RecipeCandidateInput, type SelectedRecipeDecision, type AntiWarning, type SelectionGuardMode } from './geneSelection.js';
 import { type EnvFingerprint } from '../bootstrap/envFingerprint.js';
 import type { PersonalityStore } from '../personality/store.js';
 import { type FailureEvidenceIdentityInput, type ResolutionStatus } from './solidify.js';
@@ -164,6 +164,8 @@ export interface CycleInput {
     antiWarnings?: readonly AntiWarning[];
     /** Bounded structured outcome evidence for explainability and prompt enrichment. */
     memoryEvidence?: readonly MemoryGraphGeneEvidence[];
+    /** Optional candidate Recipes (ordered multi-Gene/Capsule DNA sequences) for compound-signal matching. */
+    recipes?: readonly RecipeCandidateInput[];
     /**
      * Optional triage context for the cycle.failed event (PORT v1 #279 issue-reporter half). When the caller can
      * supply a session transcript or a list of recent failed cycles, classifyCycleFailure runs and the resulting
@@ -194,6 +196,7 @@ export interface CycleResult {
     /** Real CycleEngine returns this on every path; optional keeps injected legacy engines source-compatible. */
     producedValue?: boolean;
     decision?: GeneDecision;
+    selectedRecipe?: SelectedRecipeDecision;
     mutation?: Mutation;
     capsule?: Capsule;
     event?: EvolutionEvent;

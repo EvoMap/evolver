@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { algo, assetstore, wire } from '@evomap/evolver-core';
+import { algo, assetstore, ops, wire } from '@evomap/evolver-core';
 import { createRecordedCheckout, RecordedTreeMismatch } from './curationGit.js';
 import { hasVerificationPlan } from './observedEvidence.js';
 export const CURATION_INTERVAL_MS = 10 * 60_000;
@@ -49,6 +49,8 @@ async function pendingCandidate(deps) {
         .filter(awaitsVerification)
         .sort((a, b) => (a.lastAttempt?.at ?? '').localeCompare(b.lastAttempt?.at ?? ''));
     for (const context of queue) {
+        if (deps.hasPendingReuseHold?.(context.geneAssetId))
+            continue;
         if (deps.review.get(context.geneAssetId)?.state !== 'approved')
             continue;
         const gene = await deps.store.get(context.geneAssetId);
@@ -88,6 +90,8 @@ async function enqueueCurrentVerification(deps, context, body, verified, geneBef
             return 'verification_plan_changed';
         if (deps.publishMode?.() === 'manual')
             return 'publish_policy_manual';
+        if (deps.hasPendingReuseHold?.(context.geneAssetId))
+            return 'reuse_quarantine_pending';
         if (!send())
             return 'not_stored';
         saveCurrentObservation(deps.contexts, context, { published: { at, envelopeId: '', assetIds: [] } });
@@ -102,11 +106,21 @@ async function enqueueCurrentVerification(deps, context, body, verified, geneBef
     }
     return 'published';
 }
+function verificationBlockReason(deps, assetId) {
+    if (deps.hasPendingReuseHold?.(assetId))
+        return 'reuse_quarantine_pending';
+    if (!deps.review.isExplicitlyApproved(assetId))
+        return 'review_not_approved';
+    return undefined;
+}
 async function curateOne(deps, context, gene) {
     if (!hasVerificationPlan(context))
         return 'verification_plan_unavailable';
     const verifierForRoot = deps.verifierForRoot;
     const history = await assetstore.aggregateLearningHistory(deps.store, context.geneId);
+    const beforeVerification = verificationBlockReason(deps, context.geneAssetId);
+    if (beforeVerification)
+        return beforeVerification;
     if (context.failedAtVerification !== undefined && history.failed !== context.failedAtVerification)
         return 'new_failures';
     const before = geneDigest(gene);
@@ -122,8 +136,9 @@ async function curateOne(deps, context, gene) {
         return 'verification_failed';
     if (!isCurrentPlan(deps.contexts, context))
         return 'verification_plan_changed';
-    if (!deps.review.isExplicitlyApproved(context.geneAssetId))
-        return 'review_not_approved';
+    const afterVerification = verificationBlockReason(deps, context.geneAssetId);
+    if (afterVerification)
+        return afterVerification;
     await deps.store.put(verifiedCapsule(context, gene, verified.trace.length));
     if (!saveCurrentObservation(deps.contexts, context, {
         verifiedAt: deps.now().toISOString(), failedAtVerification: history.failed,
@@ -132,19 +147,64 @@ async function curateOne(deps, context, gene) {
     return enqueueCurrentVerification(deps, context, body, verified, before);
 }
 /**
- * One idle pass: promote probation drafts that earned it, then verify and publish at most one promoted Gene.
+ * One idle pass: resolve reuse holds, then promote earned drafts and publish at most one verified Gene.
  * Every refusal leaves the Gene local and is retried on a later pass.
  */
 export async function runCurationTick(deps) {
-    const promoted = await algo.autoPromoteProbationGenes(deps.store, deps.review, { by: 'proxy-auto-promote' });
+    const base = { promoted: [] };
+    const held = new Set();
+    const persisted = [];
+    let summaryComplete = true;
+    const markSummaryIncomplete = () => {
+        summaryComplete = false;
+        base.quarantineIncomplete = true;
+    };
+    const markQuarantineIncomplete = (assetId) => {
+        held.add(assetId);
+        base.quarantineIncomplete = true;
+    };
+    try {
+        base.quarantined = await algo.autoQuarantineNegativeGenes(deps.store, deps.review, await deps.readReuseSummary(), {
+            allowRemoteSha256: true,
+            skipAlreadyWithheld: true,
+            ...(deps.hasSuccessfulReuse ? { hasSuccessfulReuse: deps.hasSuccessfulReuse } : {}),
+            ...(deps.supersededAuditReason ? { supersededAuditReason: deps.supersededAuditReason } : {}),
+            ...(deps.onSuccessfulReuse ? { onSuccessfulReuse: deps.onSuccessfulReuse } : {}),
+            ...(deps.onQuarantineSettled ? { onQuarantineSettled: deps.onQuarantineSettled } : {}),
+            onUnresolvedCandidate: markSummaryIncomplete,
+            onCandidate: (assetId) => { held.add(assetId); },
+            onQuarantineFailed: (assetId, attempt) => {
+                markQuarantineIncomplete(assetId);
+                if (attempt)
+                    deps.onQuarantineFailed?.(assetId, attempt);
+            },
+            onQuarantineObservationFailed: (assetId) => {
+                markQuarantineIncomplete(assetId);
+                deps.onQuarantineObservationFailed?.(assetId);
+            },
+            onQuarantined: (assetId) => {
+                persisted.push(assetId);
+                deps.onQuarantined?.(assetId);
+            },
+        });
+    }
+    catch {
+        markSummaryIncomplete();
+        if (persisted.length > 0)
+            base.quarantined = persisted;
+    }
+    const mayCurate = (assetId) => !deps.hasPendingReuseHold?.(assetId) && !held.has(assetId)
+        && (summaryComplete || deps.hasSuccessfulReuse?.(assetId) === true);
+    const currentDeps = { ...deps, hasPendingReuseHold: (assetId) => !mayCurate(assetId) };
+    base.promoted = await algo.autoPromoteProbationGenes(deps.store, deps.review, { by: 'proxy-auto-promote', mayPromote: mayCurate });
     if (!deps.verifierForRoot || deps.publishMode?.() === 'manual')
-        return { promoted };
-    const candidate = await pendingCandidate(deps);
+        return base;
+    const candidate = await pendingCandidate(currentDeps);
     if (!candidate)
-        return { promoted };
-    const result = await curateOne(deps, candidate.context, candidate.gene);
+        return base;
+    const result = await curateOne(currentDeps, candidate.context, candidate.gene);
     saveCurrentObservation(deps.contexts, candidate.context, { lastAttempt: { at: deps.now().toISOString(), result } });
-    return { promoted, attempted: { geneAssetId: candidate.context.geneAssetId, result } };
+    return { ...base, attempted: { geneAssetId: candidate.context.geneAssetId, result } };
 }
 /** Why promoted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
 export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto') {

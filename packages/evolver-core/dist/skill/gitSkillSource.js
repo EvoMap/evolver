@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { devNull, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { checkSkillTree } from './requiredSkills.js';
@@ -83,7 +83,8 @@ export async function forwardedGitConfig(cwd) {
 }
 const execFileAsync = promisify(execFile);
 function git(cwd, args, config = {}) {
-    return run(cwd, ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', ...args], { ...userEnv(), ...config, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' });
+    // Git for Windows understands /dev/null, while Node's device path is rejected by Git.
+    return run(cwd, ['-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always', ...args], { ...userEnv(), ...config, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
 }
 // A caller's GIT_* variables are dropped (a hook that exports GIT_DIR must not redirect these commands); no prompts.
 function userEnv() {

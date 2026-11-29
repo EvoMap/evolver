@@ -5,6 +5,7 @@
 // managed evox-product entry.
 import { existsSync, lstatSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { dirname, join } from 'node:path';
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { util } from '@evomap/evolver-core';
@@ -15,6 +16,12 @@ export const PRODUCT_BRIDGE_PREVIOUS_KEY = '_evox_product_previous';
 export const PRODUCT_BRIDGE_GRANT_SCHEMA = 'evox.product_bridge.grant.v1';
 const CONFIG_WRITE_RETRIES = 5;
 const CONFIG_MODE = 0o600;
+// Caller budget exceeds Desktop's 120s confirmation window and the shim's 130s
+// socket inactivity timeout. This option belongs to Codex, not Claude.
+const CODEX_PRODUCT_TOOL_TIMEOUT_SEC = 140;
+// Codex converts numeric seconds to Rust Duration (u64 seconds). The first
+// unrepresentable f64 value is 2^64; fractional seconds below it are supported.
+const CODEX_DURATION_SECONDS_LIMIT = 2 ** 64;
 const isObj = (v) => typeof v === 'object' && v !== null && !Array.isArray(v);
 /** Resolve only a compiled JavaScript shim. Source TypeScript is never written into runtime config. */
 export function productBridgeShimPath() {
@@ -78,6 +85,16 @@ export function withClaudeProductBridge(data, force = false, nodePath) {
         return { changed: false, data };
     return { changed: true, data: { ...data, mcpServers: { ...servers, [PRODUCT_BRIDGE_SERVER_ID]: next } } };
 }
+function codexProductToolTimeout(existing) {
+    if (!isObj(existing) || !isOwnedProductBridge(existing) || !Object.prototype.hasOwnProperty.call(existing, 'tool_timeout_sec')) {
+        return CODEX_PRODUCT_TOOL_TIMEOUT_SEC;
+    }
+    const value = existing['tool_timeout_sec'];
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value >= CODEX_DURATION_SECONDS_LIMIT) {
+        throw new Error('[setup-hooks] refusing to overwrite managed evox-product configuration: tool_timeout_sec must be a positive finite number below 2^64 seconds.');
+    }
+    return Math.max(CODEX_PRODUCT_TOOL_TIMEOUT_SEC, value);
+}
 /** Merge a managed evox-product table into parsed Codex TOML. */
 export function withCodexProductBridge(data, force = false, nodePath) {
     if (Object.prototype.hasOwnProperty.call(data, 'mcp_servers') && !isObj(data['mcp_servers'])) {
@@ -89,9 +106,12 @@ export function withCodexProductBridge(data, force = false, nodePath) {
     if (hasExisting && !isOwnedProductBridge(existing) && !force) {
         return { changed: false, skipped: true, data };
     }
+    const toolTimeoutSec = codexProductToolTimeout(existing);
     const previous = previousEntryForForce(existing, hasExisting);
-    const next = productBridgeServerEntry(nodePath, previous);
-    if (JSON.stringify(existing) === JSON.stringify(next))
+    const next = { ...productBridgeServerEntry(nodePath, previous), tool_timeout_sec: toolTimeoutSec };
+    // TOML emits scalar options before nested backup tables, changing key order.
+    // Parsed tables have a null prototype; compare their fields without changing backups.
+    if (isObj(existing) && isDeepStrictEqual({ ...existing }, next))
         return { changed: false, data };
     return { changed: true, data: { ...data, mcp_servers: { ...servers, [PRODUCT_BRIDGE_SERVER_ID]: next } } };
 }

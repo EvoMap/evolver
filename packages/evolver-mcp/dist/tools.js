@@ -19,7 +19,7 @@ const LOCAL_WRITE = Object.freeze({ readOnlyHint: false, destructiveHint: true, 
 const REMOTE_WRITE = Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
 function recipeExecutionTools(proxy) {
     const descriptions = {
-        express: ['evolver_recipe_express', 'Start a paid Recipe run with explicit requestKey, maxCredits and executionMode. Trusted host Recipe spend consent is required separately. Accepted is not completed; retry the SAME key and payload after uncertainty.'],
+        express: ['evolver_recipe_express', 'Start a Recipe run with explicit requestKey, maxCredits and executionMode. Free public Recipes (maxCredits: 0) run without paid consent; paid Recipes (maxCredits > 0) require separate trusted host spend consent. Accepted is not completed; retry the SAME key and payload after uncertainty.'],
         get: ['evolver_recipe_expression_get', 'Read a participant-private run, immutable manifest and checkpoints.'],
         list: ['evolver_recipe_expression_list', 'Recover private runs for this authenticated node; paginate using next_cursor.'],
         task: ['evolver_recipe_task_lookup', 'Look up the prepaid task Recipe without a second express fee. Recipe completion does not settle ATP proof.'],
@@ -42,8 +42,11 @@ function recipeExecutionTools(proxy) {
         },
     }));
 }
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
 function record(value) {
-    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return isPlainObject(value) ? value : {};
 }
 function resultArray(value) {
     const r = record(value);
@@ -111,7 +114,7 @@ function requiredSkillsField(gene) {
         if (item.state === 'invalid')
             return { name: item.name, status: item.state, next: `do not apply this Gene's skill steps: ${item.message}` };
         if (item.state === 'follows_branch') {
-            return { name: item.name, status: item.state, branch: item.branch, next: `call evolver_skill_install with this asset_id to get the latest ${item.branch}, then read the returned skill_md` };
+            return { name: item.name, status: item.state, branch: item.branch, next: `call evolver_skill_install with assetId set to this asset_id and lease: true to get the latest ${item.branch}, then read the returned skill_md. After finishing all reads, call evolver_skill_release with its lease_id.` };
         }
         return { name: item.name, status: item.state, next: 'call evolver_skill_install with this asset_id, then read the returned skill_md' };
     });
@@ -128,6 +131,23 @@ const HUB_TASK_ID_MAX_LENGTH = HUB_TASK_ID_BASE_MAX_LENGTH + Math.max(...HUB_TAS
 const HUB_TASK_ID_SUFFIX_ALTERNATION = `(?:${HUB_TASK_ID_FOLLOW_UP_SUFFIXES.join('|')})`;
 const HUB_TASK_ID_PATTERN = `^(?!${HUB_TASK_ID_SUFFIX_ALTERNATION}$)[\\s\\S]{1,${HUB_TASK_ID_BASE_MAX_LENGTH}}${HUB_TASK_ID_SUFFIX_ALTERNATION}?$`;
 const HUB_TASK_ID_REGEXP = new RegExp(HUB_TASK_ID_PATTERN);
+const LINEAGE_TASK_SCHEMA = { type: 'string', minLength: 1, maxLength: HUB_TASK_ID_MAX_LENGTH, pattern: HUB_TASK_ID_PATTERN,
+    description: 'Explicit task correlation for lineage; use the same value on fetch, applied reuse result and new asset creation.' };
+const PARENT_INPUT_SCHEMA = { type: ['string', 'null'], minLength: 71, maxLength: 71, pattern: '^sha256:[a-f0-9]{64}$',
+    description: 'Direct source asset content ID; explicit null creates a root without inheriting task lineage. Fetch alone does not establish derivation.' };
+const LINEAGE_TASK_LIMIT = 64;
+const isIdleLineage = (state) => state.applied.size === 0 && !state.overflow;
+const hasLineageCapacity = (tasks) => tasks.size < LINEAGE_TASK_LIMIT || [...tasks.values()].some(isIdleLineage);
+// Only a task with no applied declaration is evicted: it cannot yield a parent, so dropping it loses no ancestry.
+function reclaimLineageSlot(tasks) {
+    if (tasks.size < LINEAGE_TASK_LIMIT)
+        return true;
+    for (const [key, state] of tasks) {
+        if (isIdleLineage(state))
+            return tasks.delete(key);
+    }
+    return false;
+}
 function taskIdBase(taskId) {
     const suffix = HUB_TASK_ID_FOLLOW_UP_SUFFIXES.find((s) => taskId.endsWith(s));
     return suffix ? taskId.slice(0, -suffix.length) : taskId;
@@ -248,6 +268,103 @@ export function buildEvolverTools(deps) {
     // per-toolset random id. A literal 'mcp' fallback here would make two independent sessions that share an
     // asset/taskId/outcome emit the SAME key, and one Hub reporter would merge two genuine reuses into one.
     const sessionTaskId = deps.cycleId ?? `mcp-${randomUUID()}`;
+    const lineageByTask = new Map();
+    let lostAppliedSource = false;
+    const lineageState = (taskId, create = false) => {
+        const key = taskIdBase(taskId);
+        const known = lineageByTask.get(key);
+        if (known) {
+            lineageByTask.delete(key);
+            lineageByTask.set(key, known);
+            return known;
+        }
+        if (!create || lostAppliedSource || !reclaimLineageSlot(lineageByTask))
+            return undefined;
+        const state = { fetched: new Set(), applied: new Set(), overflow: false };
+        lineageByTask.set(key, state);
+        return state;
+    };
+    const lineageTaskId = (args) => {
+        const taskId = optionalTaskIdArg(args);
+        if (args['taskId'] !== undefined && !taskId)
+            throw new TypeError('invalid_task_id');
+        return taskId;
+    };
+    const parentForNewAsset = (args) => {
+        if (args['parent'] !== undefined) {
+            if (args['parent'] === null)
+                return undefined;
+            if (!wire.isAssetParent(args['parent']))
+                throw new TypeError('invalid_asset_parent');
+            return args['parent'];
+        }
+        const taskId = lineageTaskId(args);
+        if (!taskId)
+            return undefined;
+        const state = lineageState(taskId);
+        if (!state && (lostAppliedSource || !hasLineageCapacity(lineageByTask)))
+            throw new Error('asset_parent_context_limit');
+        if (!state)
+            return undefined;
+        const [parent] = state.applied;
+        if (state.overflow || state.applied.size > 1 || (parent !== undefined && !state.fetched.has(parent))) {
+            throw new Error('asset_parent_ambiguous');
+        }
+        return parent;
+    };
+    const bindNewAssetParent = (asset, a) => {
+        if (asset['type'] !== 'Gene' && asset['type'] !== 'Capsule') {
+            if (a['parent'] !== undefined)
+                throw new TypeError('asset_parent_type_unsupported');
+            return;
+        }
+        if (a['parent'] !== undefined)
+            delete asset['parent'];
+        else if (asset['parent'] !== undefined && !wire.isAssetParent(asset['parent']))
+            throw new TypeError('invalid_asset_parent');
+        else if (wire.verifyAssetId(asset))
+            return;
+        const parent = parentForNewAsset(a);
+        if (parent !== undefined)
+            asset['parent'] = parent;
+        else if (asset['parent'] !== undefined)
+            throw new Error('asset_parent_requires_explicit_source');
+        if (asset['parent'] !== undefined && !wire.verifyAssetId(asset))
+            asset['schema_version'] = wire.SCHEMA_VERSION;
+    };
+    const declareAppliedSource = (taskId, assetId, applied) => {
+        if (!taskId || typeof applied !== 'boolean')
+            return;
+        const state = lineageState(taskId, applied);
+        if (!state) {
+            // A later free slot cannot reconstruct the source of this accepted declaration.
+            if (applied)
+                lostAppliedSource = true;
+            return;
+        }
+        const key = wire.isAssetParent(assetId) ? assetId : `unbound:${createHash('sha256').update(assetId).digest('hex')}`;
+        if (!applied)
+            state.applied.delete(key);
+        else if (state.applied.size >= 32 && !state.applied.has(key))
+            state.overflow = true;
+        else
+            state.applied.add(key);
+    };
+    const rememberFetched = (taskId, result) => {
+        const asset = record(record(result)['asset'] ?? result);
+        if (taskId && ['Gene', 'Capsule'].includes(str(asset['type']))
+            && wire.isAssetParent(asset['asset_id']) && wire.verifyAssetId(asset)
+            && wire.validateWireDeep(asset['type'] === 'Gene' ? wire.stripGeneHints(asset) : asset).ok) {
+            const state = lineageState(taskId, true);
+            if (state) {
+                if (state.fetched.size >= 32 && !state.fetched.has(asset['asset_id']))
+                    state.overflow = true;
+                else
+                    state.fetched.add(asset['asset_id']);
+            }
+        }
+        return result;
+    };
     // Best-effort + never throws: reuse-feedback is an optimization, so an ingest failure can never break the tool
     // the agent is calling (mirrors the autoexec reuse seam contract). Returns whether the event was recorded
     // (emitted now OR already recorded via idempotency; false = no ingestor, or the ingest threw).
@@ -598,49 +715,67 @@ export function buildEvolverTools(deps) {
         {
             name: 'evolver_asset_fetch',
             description: deps.proxy ? '通过本机 evolver-proxy 按 asset_id 从 PHub 拉 full asset, 供当前 Agent 直接复用.' : '按 asset_id 取单个资产.',
-            inputSchema: { type: 'object', required: ['assetId'], properties: { assetId: { type: 'string' } } },
+            inputSchema: { type: 'object', required: ['assetId'], properties: { assetId: { type: 'string' }, taskId: LINEAGE_TASK_SCHEMA } },
             annotations: deps.proxy ? REMOTE_READ_ONLY : LOCAL_READ_ONLY,
             handler: async (a) => {
                 const assetId = str(a['assetId']);
+                const taskId = lineageTaskId(a);
                 if (deps.proxy) {
                     const local = await deps.store.get(assetId);
-                    if (local?.type === 'AntiGene')
+                    if (local?.type === 'AntiGene' && local.asset_id === assetId)
                         return local;
-                    return proxyFetchResult(await deps.proxy.fetchAsset({ assetId }), assetId);
+                    return rememberFetched(taskId, proxyFetchResult(await deps.proxy.fetchAsset({ assetId }), assetId));
                 }
-                return deps.store.get(assetId);
+                return rememberFetched(taskId, requestedAsset({ asset: await deps.store.get(assetId) }, assetId));
             },
         },
         {
             name: 'evolver_skill_install',
-            description: '安装 Gene 在 preconditions 里用 skill:git+https://…@<commit>#sha256=… 钉住、或用 skill:git+https://…@<分支>#path=… 跟随分支的 skill（SKILL.md 与素材文件）到本机 evolver 目录，返回每个 SKILL.md 的路径和实际安装的 commit 与内容摘要；钉住的校验摘要，跟随分支的每次取该分支最新提交。只写文件，不执行。取到带这种前置条件的 Gene 后、按其 strategy 动手前调用，再读返回的 SKILL.md。',
-            inputSchema: { type: 'object', required: ['assetId'], properties: { assetId: { type: 'string' } } },
+            description: '安装 Gene 在 preconditions 里用 skill:git+https://…@<commit>#sha256=… 钉住、或用 skill:git+https://…@<分支>#path=… 跟随分支的 skill（SKILL.md 与素材文件）到本机 evolver 目录，返回每个 SKILL.md 的路径和实际安装的 commit 与内容摘要；钉住的校验摘要，跟随分支的每次取该分支最新提交。只写文件，不执行。传 lease=true 可登记分支读取，使用完所有文件后用 lease_id 调用 evolver_skill_release。',
+            inputSchema: { type: 'object', required: ['assetId'], properties: { assetId: { type: 'string' }, lease: { type: 'boolean' } } },
             annotations: REMOTE_WRITE,
             handler: async (a) => {
+                if (a['lease'] !== undefined && typeof a['lease'] !== 'boolean')
+                    throw new Error('invalid_skill_lease_option');
                 const assetId = str(a['assetId']);
                 const gene = record(await deps.store.get(assetId)
                     ?? (deps.proxy ? requestedAsset(await deps.proxy.fetchAsset({ assetId }), assetId) : null));
                 if (gene['type'] !== 'Gene')
                     throw new Error('gene_not_found');
-                const installed = await skill.installRequiredSkills(gene, skill.managedSkillsRoot());
+                const installed = await skill.installRequiredSkills(gene, skill.managedSkillsRoot(), undefined, { leaseBranches: a['lease'] === true });
                 if (!installed.ok)
                     throw new Error(installed.message);
                 return {
                     asset_id: assetId, count: installed.value.length,
                     skills: installed.value.map((item) => ({ name: item.name, skill_md: item.skillMd, dir: item.dir, files: item.files, repo: item.repo,
-                        ...(item.branch ? { branch: item.branch } : {}), commit: item.commit, sha256: item.sha256 })),
+                        ...(item.branch ? { branch: item.branch } : {}), ...(item.leaseId ? { lease_id: item.leaseId } : {}),
+                        ...(item.cleanupPending ? { cleanup_pending: true } : {}), commit: item.commit, sha256: item.sha256 })),
                     note: installed.value.length === 0 ? 'this Gene pins no skill' : 'read each skill_md before applying the Gene strategy; bundled files are in dir',
                 };
             },
         },
         {
+            name: 'evolver_skill_release',
+            description: '读完且不再使用该 skill 的任何文件后，释放 evolver_skill_install 返回的 lease_id。lease_id 是释放权限，请勿共享。可清理已被替代满 30 天且没有任何读取租约的受管分支副本。',
+            inputSchema: { type: 'object', required: ['lease_id'], properties: { lease_id: { type: 'string' } } },
+            annotations: LOCAL_WRITE,
+            handler: async (a) => {
+                const result = skill.releaseSkillLease(skill.managedSkillsRoot(), str(a['lease_id']));
+                return { released: result.released, ...(result.cleanupPending ? { cleanup_pending: true } : {}) };
+            },
+        },
+        {
             name: 'evolver_gep_build',
             description: '由字段构造资产并计算 asset_id(content-addressed). 不落库; 返回带 asset_id 的资产 + 校验结果. 用于发布前确认.',
-            inputSchema: { type: 'object', required: ['asset'], properties: { asset: { type: 'object' } } },
+            inputSchema: { type: 'object', required: ['asset'], properties: { asset: { type: 'object' }, parent: PARENT_INPUT_SCHEMA, taskId: LINEAGE_TASK_SCHEMA } },
             annotations: LOCAL_READ_ONLY,
             handler: async (a) => {
-                const asset = a['asset'];
+                if (!isPlainObject(a['asset']))
+                    throw new TypeError('invalid_asset');
+                const asset = { ...a['asset'] };
+                bindNewAssetParent(asset, a);
                 const assetId = wire.computeAssetId(asset);
+                asset['asset_id'] = assetId;
                 const validation = wire.validateWire(asset);
                 return { asset: { ...asset, asset_id: assetId }, asset_id: assetId, wire_valid: validation.ok, wire_errors: validation.errors };
             },
@@ -651,6 +786,10 @@ export function buildEvolverTools(deps) {
             inputSchema: { type: 'object', required: ['asset'], properties: { asset: { type: 'object' } } },
             annotations: deps.proxy ? REMOTE_WRITE : LOCAL_WRITE,
             handler: async (a) => {
+                const asset = record(a['asset']);
+                if ((asset['type'] === 'Gene' || asset['type'] === 'Capsule')
+                    && asset['parent'] !== undefined && !wire.isAssetParent(asset['parent']))
+                    throw new TypeError('invalid_asset_parent');
                 if (deps.proxy)
                     return deps.proxy.submitAsset(a['asset']);
                 const stored = await deps.store.put(a['asset']);
@@ -670,6 +809,8 @@ export function buildEvolverTools(deps) {
                 type: 'object',
                 required: ['summary'],
                 properties: {
+                    parent: PARENT_INPUT_SCHEMA,
+                    taskId: LINEAGE_TASK_SCHEMA,
                     title: { type: 'string' },
                     summary: { type: 'string' },
                     platform: { type: 'string' },
@@ -691,6 +832,10 @@ export function buildEvolverTools(deps) {
             },
             handler: async (a) => {
                 const input = { ...agentReportedExecution(a), platform: a['platform'] || 'mcp', model: bootstrap.detectModelName() };
+                delete input.parent;
+                const parent = parentForNewAsset(a);
+                if (parent !== undefined)
+                    input.parent = parent;
                 if (deps.proxy)
                     return deps.proxy.distillConversation(input);
                 return hub.distillConversation(input, { persist: a['persist'] === true, store: deps.store });
@@ -730,6 +875,8 @@ export function buildEvolverTools(deps) {
                 return { recorded: false, reason: 'reference_not_execution_evidence' };
             const outcome = reuseOutcome(a['outcome']);
             const taskId = optionalTaskIdArg(a);
+            // Ancestry is the caller's current declaration, ordered before asynchronous feedback ACKs.
+            declareAppliedSource(taskId, assetId, evidence?.['applied']);
             // A stable Hub-side idempotency key may only be minted by the layer that KNOWS the logical
             // identity of the reuse. An explicit taskId is exactly that handle: the same
             // (session, asset, task, outcome) report is one logical reuse, so a network retry of it must
