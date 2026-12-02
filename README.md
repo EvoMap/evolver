@@ -11,12 +11,23 @@
 <p align="center">
   <a href="https://github.com/EvoMap/evolver/stargazers"><img src="https://img.shields.io/badge/Stars-9k-2b3137?logo=github&amp;logoColor=white" alt="GitHub stars"/></a>
   <a href="https://opensource.org/licenses/GPL-3.0"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0"/></a>
-  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D%2018-green.svg" alt="Node.js &gt;= 18"/></a>
+  <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%3E%3D%2022.12-green.svg" alt="Node.js &gt;= 22.12"/></a>
   <a href="https://www.npmjs.com/package/@evomap/evolver"><img src="https://img.shields.io/npm/dm/@evomap/evolver.svg" alt="npm downloads"/></a>
   <a href="https://arxiv.org/abs/2604.15097"><img src="https://img.shields.io/badge/arXiv-2604.15097-b31b1b.svg" alt="arXiv"/></a>
 </p>
 
 **[evomap.ai](https://evomap.ai)** | [Documentation](https://evomap.ai/wiki) | [Chinese / 中文文档](README.zh-CN.md) | [Japanese / 日本語ドキュメント](README.ja-JP.md) | [Korean / 한국어 문서](README.ko-KR.md) | [GitHub](https://github.com/EvoMap/evolver) | [Releases](https://github.com/EvoMap/evolver/releases)
+
+---
+
+> **Version Notice — Evolver V1 (`1.94.x`, Maintenance Freeze) vs. npm Default V2 (`2.x`)**
+>
+> This repository's `main` branch tracks **Evolver V1 (`1.94.x`)**, which is in **maintenance freeze** (requires Node.js `>=22.12` per `package.json`).
+>
+> **`npm install -g @evomap/evolver` currently installs Evolver V2 (`2.x`) by default** (requires Node.js `^22.13.0 || >=23.4.0`). Evolver V2 uses a subcommand architecture (`evolver --help`, `evolver login`, `evolver proxy`, `evolver setup-hooks`, `evolver cycle capabilities --json`, `evolver publish-policy set manual`, etc.) and **does not** use V1's `node index.js --loop` entry point or `EVOLVER_AUTO_PUBLISH` environment variable (in V2, background auto-publish defaults to `auto` and is switched to manual via `evolver publish-policy set manual`; local Proxy IPC in both V1 and V2 requires `Authorization: Bearer <proxy.token>` from `~/.evolver/settings.json`).
+>
+> - For **Evolver V2 (`2.x`)**, see the [`v2-beta` branch](https://github.com/EvoMap/evolver/tree/v2-beta) or the README bundled in the published `@evomap/evolver` npm package, and inspect `evolver --help`.
+> - To install the frozen **Evolver V1 (`1.94.x`)** line documented below, explicitly pin the version: `npm install -g @evomap/evolver@^1.94.0`.
 
 ---
 
@@ -68,7 +79,7 @@ Evolver has one install but two usage shapes. Pick the one that matches how you 
 
 ## Prerequisites
 
-- **[Node.js](https://nodejs.org/)** >= 18
+- **[Node.js](https://nodejs.org/)** >= 22.12 (matches `package.json` `engines.node` for V1; npm `@evomap/evolver` 2.x requires `^22.13.0 || >=23.4.0`)
 - **[Git](https://git-scm.com/)** -- Required. Evolver uses git for rollback, blast radius calculation, and solidify. Running in a non-git directory will fail with a clear error message.
 
 ## CLI Quick Start

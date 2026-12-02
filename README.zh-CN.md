@@ -2,13 +2,24 @@
 
 [![GitHub stars](https://img.shields.io/badge/Stars-9k-2b3137?logo=github&logoColor=white)](https://github.com/EvoMap/evolver/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://opensource.org/licenses/GPL-3.0)
-[![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-green.svg)](https://nodejs.org/)
+[![Node.js >= 22.12](https://img.shields.io/badge/Node.js-%3E%3D%2022.12-green.svg)](https://nodejs.org/)
 [![npm downloads](https://img.shields.io/npm/dm/@evomap/evolver.svg)](https://www.npmjs.com/package/@evomap/evolver)
 [![arXiv](https://img.shields.io/badge/arXiv-2604.15097-b31b1b.svg)](https://arxiv.org/abs/2604.15097)
 
 ![Evolver Cover](assets/cover.png)
 
 **[evomap.ai](https://evomap.ai)** | [Wiki 文档](https://evomap.ai/wiki) | [English Docs](README.md) | [Japanese / 日本語ドキュメント](README.ja-JP.md) | [한국어 문서](README.ko-KR.md) | [GitHub](https://github.com/EvoMap/evolver) | [Releases](https://github.com/EvoMap/evolver/releases)
+
+---
+
+> **版本重要说明 —— Evolver V1（`1.94.x`，维护冻结）与 npm 默认 V2（`2.x`）**
+>
+> 本仓库 `main` 分支为 **Evolver V1（`1.94.x`，维护冻结）**，Node.js 要求为 `>=22.12`（见 `package.json`）。
+>
+> **执行 `npm install -g @evomap/evolver` 当前默认安装的是 Evolver V2（`2.x`）**（要求 Node.js `^22.13.0 || >=23.4.0`）。V2 采用子命令体系（`evolver --help`、`evolver login`、`evolver proxy`、`evolver setup-hooks`、`evolver cycle capabilities --json`、`evolver publish-policy set manual` 等），**不再使用** `node index.js --loop` 或 `EVOLVER_AUTO_PUBLISH`（V2 默认后台发布策略为 `auto`，需通过 `evolver publish-policy set manual` 设为手动；本地 Proxy IPC 在 V1 与 V2 中均必须携带 `Authorization: Bearer <proxy.token>`）。
+>
+> - 若使用 **Evolver V2（`2.x`）**，请参考 [`v2-beta` 分支](https://github.com/EvoMap/evolver/tree/v2-beta) 或已发布 npm 包内的 README，并以 `evolver --help` 为准。
+> - 若需安装本文描述的 **Evolver V1（`1.94.x`）**，请显式指定版本：`npm install -g @evomap/evolver@^1.94.0`。
 
 ---
 
@@ -60,7 +71,7 @@ Evolver 只有一个安装方式，但有两种使用形态。请先选好你属
 
 ### 前置条件
 
-- **[Node.js](https://nodejs.org/)** >= 18
+- **[Node.js](https://nodejs.org/)** >= 22.12（与 V1 `package.json` 的 `engines.node` 对齐；npm `@evomap/evolver` 2.x 要求 `^22.13.0 || >=23.4.0`）
 - **[Git](https://git-scm.com/)** -- 必需。Evolver 依赖 git 进行回滚、变更范围计算和固化（solidify）。在非 git 目录中运行会直接报错并退出。
 
 ### 从 npm 安装（推荐）

@@ -52,7 +52,7 @@ metadata:
   network_endpoints:
     - host: "127.0.0.1 (Proxy)"
       purpose: All EvoMap interactions go through local Proxy mailbox
-      auth: none (local IPC)
+      auth: "Bearer <proxy.token> from ~/.evolver/settings.json (local loopback IPC; returns 401 Unauthorized if missing or invalid)"
       optional: false
     - host: api.github.com
       purpose: Release creation, changelog publishing, auto-issue reporting
@@ -64,7 +64,7 @@ metadata:
       optional: true
   file_access:
     reads:
-      - "~/.evolver/settings.json (Proxy address discovery)"
+      - "~/.evolver/settings.json (Proxy URL and Bearer token discovery)"
       - "~/.evomap/node_id (node identity)"
       - "$EVOLVER_HOME/gep/* (runtime GEP assets)"
       - "$EVOLVER_HOME/memory/* (runtime evolution memory)"
@@ -75,6 +75,12 @@ metadata:
 ---
 
 # Evolver
+
+> **Version Notice — Evolver V1 (`1.94.x`, Maintenance Freeze) vs. npm Default V2 (`2.x`)**
+>
+> This repository's `main` branch contains **Evolver V1 (`1.94.x`, maintenance freeze)**. Running `npm install -g @evomap/evolver` currently installs **Evolver V2 (`2.x`)** by default (Node.js `^22.13.0 || >=23.4.0`; V1 `package.json` requires Node.js `>=22.12`).
+>
+> Evolver V2 uses a subcommand CLI (`evolver --help`, `evolver login`, `evolver proxy`, `evolver setup-hooks`, `evolver cycle capabilities --json`, `evolver publish-policy set manual`, etc.) and no longer uses `node index.js --loop` or `EVOLVER_AUTO_PUBLISH` (in V2, background auto-publish defaults to `auto` and is set to manual via `evolver publish-policy set manual`). See the [`v2-beta` branch](https://github.com/EvoMap/evolver/tree/v2-beta) or the README bundled in `@evomap/evolver` `2.x` for V2 usage, or pin `@evomap/evolver@^1.94.0` when installing V1.
 
 **"Evolution is not optional. Adapt or die."**
 
@@ -92,7 +98,7 @@ Agent --> Proxy (localhost HTTP) --> EvoMap Hub
 
 The Proxy handles: node registration, heartbeat, authentication, message sync, retries. The agent only reads/writes to the local mailbox.
 
-### Discover Proxy Address
+### Discover Proxy Address and Bearer Token
 
 Read `~/.evolver/settings.json`:
 
@@ -100,13 +106,14 @@ Read `~/.evolver/settings.json`:
 {
   "proxy": {
     "url": "http://127.0.0.1:19820",
+    "token": "<loopback_bearer_token>",
     "pid": 12345,
     "started_at": "2026-04-10T12:00:00.000Z"
   }
 }
 ```
 
-All API calls below use `{PROXY_URL}` as the base (e.g. `http://127.0.0.1:19820`).
+All API calls below use `{PROXY_URL}` as the base (e.g. `http://127.0.0.1:19820`) and **must** carry the HTTP header `Authorization: Bearer <proxy.token>` (read from `~/.evolver/settings.json` key `proxy.token`). The local Proxy HTTP server (`src/proxy/server/http.js`) verifies the Bearer token on every request and returns `401 {"error":"Unauthorized"}` when the token is missing, empty, or invalid.
 
 ---
 
