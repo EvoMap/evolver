@@ -108,12 +108,21 @@ function recallUnits(records, contexts) {
     return units;
 }
 function scoreUnit(unit, query, querySet, idf) {
+    const matchedKeys = new Set();
     const signalHits = unit.signals.filter((signal) => {
         const tokens = recallTokens(signal);
         if (!tokens.some(isContentToken) || !tokens.every((token) => querySet.has(token)))
             return false;
         const floor = tokens.length === 1 ? MIN_WORD_SIGNAL_SPECIFICITY : MIN_SIGNAL_SPECIFICITY;
-        return tokens.reduce((sum, token) => sum + idf.specificity(token), 0) / tokens.length >= floor;
+        const specificity = tokens.reduce((sum, token) => sum + idf.specificity(token), 0) / tokens.length;
+        if (specificity < floor)
+            return false;
+        // Signal matching ignores word order, so equivalent token sets supply the same evidence.
+        const key = [...new Set(tokens)].sort().join(' ');
+        if (matchedKeys.has(key))
+            return false;
+        matchedKeys.add(key);
+        return true;
     });
     const promptSimilarity = Math.max(0, ...unit.prompts.map((prompt) => cosineSimilarity(query, prompt, idf)));
     const descriptionSimilarity = cosineSimilarity(query, unit.description, idf);

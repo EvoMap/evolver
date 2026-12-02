@@ -14,6 +14,10 @@
 import { ops } from '@evomap/evolver-core';
 import { SELF_UPDATE_FAILURE_CODES, classifySelfUpdateError, codeForDecisionReject, selfUpdateFailure, } from './failureCodes.js';
 const { decideUpdate, verifySelectedManifestArtifact } = ops;
+export const APPLIED_VIA_SOURCES = ['npm', 'tarball', 'binary'];
+export function isAppliedVia(value) {
+    return APPLIED_VIA_SOURCES.includes(value);
+}
 // Process-level mutex. Module scope is correct: there is one daemon per process, and v1's _forceUpdateInFlight had
 // the same lifetime. Guards against two force_update envelopes (or a heartbeat-driven + mailbox-driven trigger)
 // racing the same upgrade and replacing files twice / double-restarting.

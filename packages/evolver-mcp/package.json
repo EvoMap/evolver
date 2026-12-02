@@ -1,6 +1,6 @@
 {
   "name": "@evomap/evolver-mcp",
-  "version": "2.0.57",
+  "version": "2.0.59",
   "private": false,
   "type": "module",
   "engines": {
@@ -31,7 +31,7 @@
     }
   },
   "dependencies": {
-    "@evomap/evolver-core": "2.0.57",
+    "@evomap/evolver-core": "2.0.59",
     "koffi": "3.2.1",
     "smol-toml": "^1.9.1",
     "yaml": "2.9.0"

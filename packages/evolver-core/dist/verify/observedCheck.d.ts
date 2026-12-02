@@ -11,3 +11,11 @@ export interface ObservedCheck {
  * itself, so its exit code is the check's own rather than the trimming filter's.
  */
 export declare function normalizeObservedCheck(command: string, projectRoot: string): ObservedCheck | undefined;
+/**
+ * The allowed checks a verifier may rerun out of a command a host observed (`cd app && python3 - <<EOF … EOF; npx vitest run src
+ * 2>&1 | grep -E "Tests|FAIL"`): each top-level segment that reduces to a check on its own, output filters dropped, run
+ * in the directory the segments before it changed to. Heredoc bodies and every other segment are left out: their edits
+ * are in the recorded tree the checks rerun on, and nothing else of them is run. The host's exit was the whole line's,
+ * so it proves nothing here; only the rerun is evidence. `normalizeObservedCheck` itself still refuses all of this.
+ */
+export declare function rerunChecksOf(command: string, projectRoot: string): ObservedCheck[];

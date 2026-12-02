@@ -1,6 +1,7 @@
 import type { AssetRecord, AssetKind, SearchQuery, PutResult, RecallContext } from '../assetstore/provider.js';
 import type { Envelope } from '../mailbox/envelope.js';
 import type { AgentDirectoryCapability } from './agentDirectory.js';
+import type { BountyCapability, BountyFallbackHint } from './bountyFallback.js';
 /** publish 投递回执. hub 侧做 gate(经济/治理/RBAC 全在 hub), core 只读 status+reason. */
 export interface PublishReceipt {
     /** hub 返回的回执 id(公版=AgentEvent/decision id; 私有=审计 id). */
@@ -325,7 +326,7 @@ export interface RecipeCapability {
     search(request?: RecipeSearchRequest, options?: HubRequestOptions): Promise<RecipeSearchReceipt>;
     list(request?: RecipeSearchRequest, options?: HubRequestOptions): Promise<RecipeSearchReceipt>;
 }
-export type HubCapabilityName = 'publish' | 'fetch' | 'search' | 'task' | 'mailbox' | 'auth' | 'audit' | 'air_gap' | 'tenant_isolation' | 'marketplace' | 'economy' | 'questions' | 'recipes' | 'agent_directory' | 'learning_assets';
+export type HubCapabilityName = 'publish' | 'fetch' | 'search' | 'task' | 'mailbox' | 'auth' | 'audit' | 'air_gap' | 'tenant_isolation' | 'marketplace' | 'economy' | 'questions' | 'bounties' | 'recipes' | 'agent_directory' | 'learning_assets';
 /** hub 能力清单(可选). core 据此动态适配 UI/行为, "按需耦合". */
 export interface HubManifest {
     capabilities: HubCapabilityName[] | string[];
@@ -412,6 +413,7 @@ export type AssetDeliveryOutcome = {
 export type FetchPage = {
     assets: AssetRecord[];
     confirmRequired: false;
+    bountyFallback?: BountyFallbackHint;
 } | {
     assets: [];
     confirmRequired: true;
@@ -467,6 +469,8 @@ export interface HubCapability {
     questions?: {
         submit(questions: readonly HubQuestion[]): Promise<QuestionSubmitReceipt[]>;
     };
+    /** Optional miss-to-bounty escalation and settled Capsule polling seam. */
+    bounties?: BountyCapability;
     /** Optional recipe/DNA seam. Recipe creation is draft-first; publishing remains explicit. */
     recipes?: RecipeCapability;
     /** Optional agent discovery seam. Missing means the adapter does not support directory/profile discovery. */

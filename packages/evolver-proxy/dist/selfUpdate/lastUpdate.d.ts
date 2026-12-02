@@ -1,5 +1,5 @@
 import { mailbox } from '@evomap/evolver-core';
-import type { ForceUpdateDirective, SelfUpdateResult } from './executor.js';
+import { type AppliedVia, type ForceUpdateDirective, type SelfUpdateResult } from './executor.js';
 import type { SelfUpdateRecoveryResult } from './transaction.js';
 type MailboxStore = mailbox.MailboxStore;
 type LastUpdateStatus = 'success' | 'failed' | 'skipped' | 'pending';
@@ -10,15 +10,7 @@ export interface LastUpdatePayload {
     from_version?: string;
     directive_id?: string;
     error?: string;
-    /**
-     * Which download channel produced the bytes that got applied: `'binary'` is
-     * the precompiled-asset happy path, `'tarball'` means Channel 1b fallback
-     * (release `.tar.gz`) was used. Persisted while confirmation is pending and on success so the hub can see
-     * "primary CDN is degraded — fallback carrying production" without having
-     * to mine telemetry. Absent on non-success or when the executor predates
-     * the appliedVia field.
-     */
-    applied_via?: 'binary' | 'tarball';
+    applied_via?: AppliedVia;
 }
 export interface LastUpdateAck {
     ok?: boolean;

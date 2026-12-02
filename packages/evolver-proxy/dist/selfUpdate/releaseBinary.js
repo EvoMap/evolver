@@ -3,13 +3,13 @@ import { realpathSync } from 'node:fs';
 import { chmod, copyFile, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, win32 } from 'node:path';
-import { createGunzip } from 'node:zlib';
 import { ops } from '@evomap/evolver-core';
 import { SELF_UPDATE_FAILURE_CODES, SelfUpdateFailureError, selfUpdateFailure } from './failureCodes.js';
 import { releaseFetchFor } from './releaseFetch.js';
+import { extractBinaryFromTarball } from './releaseTarball.js';
+import { fetchReleaseBytes, fetchReleaseText } from './releaseTransfer.js';
 const DEFAULT_RELEASES_URL = 'https://github.com/EvoMap/evolver/releases';
 const SIGNED_MANIFEST_ASSET = 'evolver-update-manifest.json';
-const RELEASE_DOWNLOAD_TIMEOUT_MS = 60_000;
 /**
  * Hard ceiling for primary release binaries. The binary is buffered before its
  * manifest hash is verified, so an unbounded response could exhaust memory
@@ -19,12 +19,7 @@ const RELEASE_DOWNLOAD_TIMEOUT_MS = 60_000;
 export const MAX_PRIMARY_BINARY_BYTES = 128 * 1024 * 1024;
 /** Release metadata is untrusted and buffered before parsing or verification. */
 export const MAX_RELEASE_METADATA_BYTES = 256 * 1024;
-/**
- * Hard ceiling for Channel 1b tarball downloads. A compromised/corrupt release
- * could advertise a multi-GB tar.gz and OOM us because tarballBytes is buffered
- * before extraction. 64MB is well above any real single-platform precompiled
- * release tarball today.
- */
+/** The compressed tarball is buffered before extraction, so its size is capped. */
 export const MAX_TARBALL_BYTES = 64 * 1024 * 1024;
 /**
  * Hard ceiling for the decompressed tar stream. This is intentionally larger
@@ -65,87 +60,77 @@ export async function resolveGithubReleaseManifest(directive, opts = {}) {
         return fetchSignedReleaseManifest(directive.release_url, version, assetName, releaseFetchOf(opts));
     }
     const sumsUrl = releaseDownloadUrl(directive.release_url, version, 'SHA256SUMS.txt');
-    const text = await fetchText(sumsUrl, releaseFetchOf(opts));
+    const text = await fetchReleaseText(sumsUrl, releaseFetchOf(opts), MAX_RELEASE_METADATA_BYTES);
     const sha256 = shaForAsset(text, assetName);
     return { version, artifacts: [{ path: assetName, sha256 }] };
 }
-export async function downloadGithubReleaseArtifact(targetVersion, directive, opts = {}) {
-    assertGithubUpdateChannelAvailable(directive);
+const NPM_BINARY_REGISTRIES = Object.freeze([
+    Object.freeze({ label: 'npmjs', baseUrl: 'https://registry.npmjs.org' }),
+    Object.freeze({ label: 'npmmirror', baseUrl: 'https://registry.npmmirror.com' }),
+]);
+export async function downloadReleaseArtifact(targetVersion, directive, opts = {}) {
     const version = requiredVersionForRelease(targetVersion);
     const assetName = releaseAssetName(opts.platform, opts.arch);
-    // Channel 1a: try the precompiled binary asset first (the normal happy path).
-    // Channel 1b: if 1a fails — release rate-limited / asset missing / geo-blocked —
-    // fall through to a same-release `.tar.gz` form and extract the binary out of it.
-    // The signed-manifest sha256 gate (verifyManifest) is unchanged either way: the
-    // staged bytes still have to hash to the manifest's art.sha256 for assetName.
-    // See PORT v1 #282: "force-update: add tarball fallback for self-update".
-    let primaryError;
-    try {
-        return await downloadBinaryAsset(version, assetName, directive, opts);
+    const sources = releaseSources(version, assetName, directive, opts);
+    if (sources.length === 0) {
+        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.ALL_CHANNELS_EXHAUSTED, 'no_supported_update_channel');
     }
-    catch (err) {
-        primaryError = err;
+    const failures = [];
+    let lastError;
+    for (const source of sources) {
+        try {
+            return await source.download();
+        }
+        catch (err) {
+            failures.push(`${source.label}=${failureDetail(err)}`);
+            lastError = err;
+        }
     }
-    return downloadGithubReleaseTarball(version, assetName, directive, opts, primaryError);
+    throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_DOWNLOAD_FAILED, `${assetName}:${failures.join('|')}`, { cause: lastError });
+}
+function releaseSources(version, assetName, directive, opts) {
+    const npm = updateChannelAllowed(directive, 'npm')
+        ? NPM_BINARY_REGISTRIES.map((registry) => ({
+            label: registry.label,
+            download: () => downloadNpmBinaryPackage(npmBinaryPackageUrl(registry.baseUrl, version, assetName), assetName, opts),
+        }))
+        : [];
+    const github = updateChannelAllowed(directive, 'github')
+        ? [
+            { label: 'tarball', download: () => downloadReleaseTarball(version, assetName, directive, opts) },
+            { label: 'binary', download: () => downloadBinaryAsset(version, assetName, directive, opts) },
+        ]
+        : [];
+    return [...npm, ...github];
+}
+export function npmBinaryPackageUrl(registryBaseUrl, version, assetName) {
+    const packageName = `evolver-bin-${assetName.replace(/^evolver-/, '').replace(/\.exe$/, '')}`;
+    return `${registryBaseUrl}/@evomap/${packageName}/-/${packageName}-${version}.tgz`;
+}
+async function downloadNpmBinaryPackage(packageUrl, assetName, opts) {
+    const packageBytes = Buffer.from(await fetchReleaseBytes(packageUrl, releaseFetchOf(opts), MAX_TARBALL_BYTES));
+    const limit = resolvedExtractedTarballLimit(opts.maxExtractedTarballBytes);
+    const releaseTarball = await extractBinaryFromTarball(packageBytes, `${assetName}.tar.gz`, limit);
+    const binaryBytes = await extractBinaryFromTarball(releaseTarball, assetName, limit);
+    return stageStagedBinary(binaryBytes, assetName, opts, 'npm');
+}
+async function downloadReleaseTarball(version, assetName, directive, opts) {
+    const tarballName = `${assetName}.tar.gz`;
+    const tarballUrl = releaseDownloadUrl(directive.release_url, version, tarballName);
+    const tarballBytes = Buffer.from(await fetchReleaseBytes(tarballUrl, releaseFetchOf(opts), MAX_TARBALL_BYTES));
+    if (tarballBytes.byteLength === 0) {
+        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `empty_release_tarball:${tarballName}`);
+    }
+    const binaryBytes = await extractBinaryFromTarball(tarballBytes, assetName, resolvedExtractedTarballLimit(opts.maxExtractedTarballBytes));
+    return stageStagedBinary(binaryBytes, assetName, opts, 'tarball');
 }
 async function downloadBinaryAsset(version, assetName, directive, opts) {
     const assetUrl = releaseDownloadUrl(directive.release_url, version, assetName);
-    const bytes = Buffer.from(await fetchBytes(assetUrl, releaseFetchOf(opts), resolvedPrimaryBinaryLimit(opts.maxPrimaryBinaryBytes)));
+    const bytes = Buffer.from(await fetchReleaseBytes(assetUrl, releaseFetchOf(opts), resolvedPrimaryBinaryLimit(opts.maxPrimaryBinaryBytes)));
     if (bytes.byteLength === 0) {
         throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `empty release asset:${assetName}`);
     }
     return stageStagedBinary(bytes, assetName, opts, 'binary');
-}
-/**
- * Channel 1b: download the same release's `<assetName>.tar.gz` and extract the
- * binary file matching `assetName` (or its basename). The tarball MUST contain
- * an entry that matches the asset name — anything else and we fail closed with
- * `fallback_missing_binary` (no half-extracted state).
- *
- * Note: we do NOT use `codeload.github.com/.../tar.gz` here. Codeload returns
- * the SOURCE tree, which has no compiled binary; V2 ships a single binary, so
- * the fallback only restores the DOWNLOAD leg, not an "install from source"
- * leg. If a deployment wants the source-tree fallback V1 had, that is a
- * separate, signed channel that doesn't exist yet in V2.
- *
- * The returned DownloadResult is shape-compatible with the primary path: same
- * `artifacts[].path` (assetName) and a sha256 over the EXTRACTED binary bytes,
- * so the executor's verifyManifest gate still enforces signature + hash before
- * any atomicReplace.
- */
-export async function downloadGithubReleaseTarball(version, assetName, directive, opts, primaryError) {
-    const tarballName = `${assetName}.tar.gz`;
-    const tarballUrl = releaseDownloadUrl(directive.release_url, version, tarballName);
-    let tarballBytes;
-    try {
-        const arr = await fetchBytes(tarballUrl, releaseFetchOf(opts), MAX_TARBALL_BYTES);
-        tarballBytes = Buffer.from(arr);
-    }
-    catch (err) {
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_DOWNLOAD_FAILED, `${tarballName}:${primaryDetail(primaryError)}|tarball:${errorDetail(err)}`, { cause: err });
-    }
-    if (tarballBytes.byteLength === 0) {
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_DOWNLOAD_FAILED, `${tarballName}:${primaryDetail(primaryError)}|empty_release_tarball`);
-    }
-    // OOM guard: a malicious or corrupt release could advertise a multi-GB tarball
-    // that we'd otherwise buffer entirely in memory before rejecting at extract
-    // time. Cap the body length BEFORE extraction so the worst case is bounded.
-    // 64MB is comfortably above any real precompiled evolver binary (single-binary
-    // build is < 100MB compressed across all platforms today), and small enough
-    // that bin-only nodes don't OOM on it.
-    if (tarballBytes.byteLength > MAX_TARBALL_BYTES) {
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_DOWNLOAD_FAILED, `${tarballName}:${primaryDetail(primaryError)}|tarball_too_large:${tarballBytes.byteLength} > ${MAX_TARBALL_BYTES}`);
-    }
-    let binaryBytes;
-    try {
-        binaryBytes = await extractBinaryFromTarball(tarballBytes, assetName, resolvedExtractedTarballLimit(opts.maxExtractedTarballBytes));
-    }
-    catch (err) {
-        if (err instanceof SelfUpdateFailureError)
-            throw err;
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_EXTRACT_FAILED, `${tarballName}:${primaryDetail(primaryError)}|extract:${errorDetail(err)}`, { cause: err });
-    }
-    return stageStagedBinary(binaryBytes, assetName, opts, 'tarball');
 }
 async function stageStagedBinary(bytes, assetName, opts, appliedVia) {
     const root = join(opts.tmpDir ?? tmpdir(), `evolver-update-${process.pid}-${randomBytes(6).toString('hex')}`);
@@ -159,12 +144,10 @@ async function stageStagedBinary(bytes, assetName, opts, appliedVia) {
         appliedVia,
     };
 }
-function primaryDetail(err) {
-    if (err instanceof SelfUpdateFailureError) {
-        const codePrefix = err.failureCode ? `${err.failureCode}:` : '';
-        return `primary=${codePrefix}${err.message}`;
-    }
-    return `primary=${errorDetail(err)}`;
+function failureDetail(err) {
+    if (err instanceof SelfUpdateFailureError && err.failureCode)
+        return `${err.failureCode}:${err.message}`;
+    return errorDetail(err);
 }
 export async function atomicReplaceExecutable(stagedPath, opts = {}) {
     // The staged download must always be cleaned up, even when target resolution
@@ -279,7 +262,7 @@ function releaseDownloadUrl(releaseUrl, version, assetName) {
 }
 async function fetchSignedReleaseManifest(releaseUrl, version, assetName, fetchFn) {
     const manifestUrl = releaseDownloadUrl(releaseUrl, version, SIGNED_MANIFEST_ASSET);
-    const raw = await fetchText(manifestUrl, fetchFn);
+    const raw = await fetchReleaseText(manifestUrl, fetchFn, MAX_RELEASE_METADATA_BYTES);
     let parsed;
     try {
         parsed = JSON.parse(raw);
@@ -313,118 +296,11 @@ async function fetchSignedReleaseManifest(releaseUrl, version, assetName, fetchF
 function releaseFetchOf(opts) {
     return opts.fetchFn ?? releaseFetchFor(opts.env ?? process.env);
 }
-async function fetchText(url, fetchFn) {
-    const fetched = await fetchWith(url, fetchFn);
-    const bytes = await readBodyWithTimeout(url, 'text', () => readBytesWithLimit(fetched.response, MAX_RELEASE_METADATA_BYTES, fetched.abort), fetched.abort);
-    return Buffer.from(bytes).toString('utf8');
-}
-async function fetchBytes(url, fetchFn, maxBytes) {
-    const fetched = await fetchWith(url, fetchFn);
-    return readBodyWithTimeout(url, 'arrayBuffer', () => readBytesWithLimit(fetched.response, maxBytes, fetched.abort), fetched.abort);
-}
-async function readBytesWithLimit(response, maxBytes, abort) {
-    if (maxBytes === undefined || !response.body) {
-        const arr = await response.arrayBuffer();
-        if (maxBytes !== undefined && arr.byteLength > maxBytes) {
-            throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `release_body_too_large:${arr.byteLength} > ${maxBytes}`);
-        }
-        return arr;
-    }
-    const declaredBytes = parseContentLength(response.headers.get('content-length'));
-    if (declaredBytes !== undefined && declaredBytes > maxBytes) {
-        abort();
-        await response.body.cancel().catch(() => { });
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `release_body_too_large:${declaredBytes} > ${maxBytes}`);
-    }
-    const reader = response.body.getReader();
-    const chunks = [];
-    let totalBytes = 0;
-    try {
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done)
-                break;
-            if (!value)
-                continue;
-            totalBytes += value.byteLength;
-            if (totalBytes > maxBytes) {
-                abort();
-                await reader.cancel().catch(() => { });
-                throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `release_body_too_large:${totalBytes} > ${maxBytes}`);
-            }
-            chunks.push(value);
-        }
-    }
-    finally {
-        reader.releaseLock();
-    }
-    const out = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-        out.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return out.buffer;
-}
-function parseContentLength(raw) {
-    const trimmed = raw?.trim();
-    if (!trimmed || !/^\d+$/.test(trimmed))
-        return undefined;
-    const parsed = Number(trimmed);
-    if (!Number.isSafeInteger(parsed))
-        return Number.POSITIVE_INFINITY;
-    return parsed;
-}
-async function fetchWith(url, fetchFn) {
-    const fn = fetchFn ?? globalThis.fetch;
-    if (!fn)
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_FAILED, 'fetch_unavailable');
-    const controller = new AbortController();
-    const res = await withReleaseDownloadTimeout(() => fn(url, { signal: controller.signal }), `release_fetch_timeout:${url}`, () => controller.abort());
-    if (!res.ok) {
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DEGIT_FAILED, `release_fetch_failed:${res.status}:${url}`);
-    }
-    return { response: res, abort: () => controller.abort() };
-}
-async function readBodyWithTimeout(url, bodyKind, read, abort) {
-    try {
-        return await withReleaseDownloadTimeout(read, `release_body_timeout:${bodyKind}:${url}`, abort);
-    }
-    catch (err) {
-        if (isSelfUpdateFailureCode(err, SELF_UPDATE_FAILURE_CODES.DEGIT_TIMEOUT))
-            throw err;
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DOWNLOAD_INCOMPLETE, `release_body_read_failed:${bodyKind}:${errorDetail(err)}`, { cause: err });
-    }
-}
-async function withReleaseDownloadTimeout(operation, timeoutDetail, onTimeout) {
-    let timeoutId;
-    const timeout = new Promise((_, reject) => {
-        timeoutId = setTimeout(() => {
-            onTimeout?.();
-            reject(selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.DEGIT_TIMEOUT, timeoutDetail));
-        }, RELEASE_DOWNLOAD_TIMEOUT_MS);
-        unrefTimer(timeoutId);
-    });
-    try {
-        return await Promise.race([operation(), timeout]);
-    }
-    finally {
-        clearTimeout(timeoutId);
-    }
-}
-function unrefTimer(timeoutId) {
-    if (timeoutId
-        && typeof timeoutId === 'object'
-        && 'unref' in timeoutId
-        && typeof timeoutId.unref === 'function') {
-        timeoutId.unref();
-    }
-}
-function isSelfUpdateFailureCode(err, failureCode) {
-    return err instanceof SelfUpdateFailureError && err.failureCode === failureCode;
+function updateChannelAllowed(directive, channel) {
+    return !directive.update_channels || directive.update_channels.includes(channel);
 }
 function assertGithubUpdateChannelAvailable(directive) {
-    if (directive.update_channels && !directive.update_channels.includes('github')) {
+    if (!updateChannelAllowed(directive, 'github')) {
         throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.ALL_CHANNELS_EXHAUSTED, 'github_update_channel_unavailable');
     }
 }
@@ -447,102 +323,6 @@ function errorDetail(err) {
         return err.message;
     return String(err);
 }
-/**
- * Extract the binary `assetName` (matched by basename) out of a gzipped tar.
- * Inline parser — V2 has no `tar` dep and inheriting V1 #282's approach keeps
- * the install surface single-binary, no native deps. The parser is intentionally
- * minimal: it reads ustar/POSIX headers, joins prefix+name, and only accepts
- * regular file entries (type '0' / '\0'). Anything weird (symlinks, hard links,
- * device nodes, longlink GNU extensions for the binary name we care about) is
- * skipped — a release that hides the binary behind a symlink is treated the
- * same as one that omitted it, i.e. fallback_missing_binary, fail-closed.
- *
- * Path safety (basename-match is the safety mechanism, not a bug):
- *   We match entries by `basename(name)`, NOT by the full archived path. That
- *   means `./evolver-linux-x64`, `nested/dir/evolver-linux-x64`, AND a hostile
- *   `../../../etc/evolver-linux-x64` all resolve to the same matched entry —
- *   this is intentional. Legitimate goreleaser/release-it tarballs vary in how
- *   they nest the binary, so allowing any path with the right basename keeps
- *   the fallback robust. The hostile `../` case is harmless HERE because we
- *   NEVER use the archive-supplied `name` as a write target: we return the
- *   bytes in memory and `stageStagedBinary` writes them to its OWN tmpdir
- *   under `assetName` (a constant from `releaseAssetName()`), not under any
- *   archive-controlled path. Then the executor's verifyManifest gate hashes
- *   those bytes against the signed manifest before atomicReplace runs.
- *
- *   The V1 "unsafe tar entry" class of bugs comes from extracting EVERY entry
- *   to disk using its declared path. We don't extract to disk and we only ever
- *   touch the one entry whose basename matches — so there is no extraction
- *   tempdir to traverse out of.
- */
-async function extractBinaryFromTarball(archive, assetName, maxExtractedBytes) {
-    const raw = await gunzipWithExtractedLimit(archive, maxExtractedBytes);
-    const targetName = basename(assetName);
-    let offset = 0;
-    while (offset + 512 <= raw.length) {
-        const header = raw.subarray(offset, offset + 512);
-        offset += 512;
-        if (isZeroTarBlock(header))
-            break;
-        let name = readTarString(header, 0, 100);
-        const prefix = readTarString(header, 345, 155);
-        if (prefix)
-            name = `${prefix}/${name}`;
-        const size = readTarOctal(header, 124, 12);
-        const typeFlag = readTarString(header, 156, 1) || '0';
-        if (offset + size > raw.length) {
-            throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_EXTRACT_FAILED, `truncated_tar_entry:${name}`);
-        }
-        const isRegularFile = typeFlag === '0' || typeFlag === '\0';
-        if (isRegularFile && basename(name) === targetName) {
-            return Buffer.from(raw.subarray(offset, offset + size));
-        }
-        // Advance past the entry body, rounded up to a 512-byte boundary.
-        offset += Math.ceil(size / 512) * 512;
-    }
-    throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_MISSING_BINARY, `fallback_missing_binary:${targetName}`);
-}
-function gunzipWithExtractedLimit(archive, maxExtractedBytes) {
-    return new Promise((resolve, reject) => {
-        const gunzip = createGunzip();
-        const chunks = [];
-        let totalBytes = 0;
-        let settled = false;
-        const fail = (err) => {
-            if (settled)
-                return;
-            settled = true;
-            gunzip.destroy();
-            reject(err);
-        };
-        gunzip.on('data', (chunk) => {
-            if (settled)
-                return;
-            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-            totalBytes += bytes.byteLength;
-            if (totalBytes > maxExtractedBytes) {
-                fail(selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_EXTRACT_FAILED, `tarball_extracted_too_large:${totalBytes} > ${maxExtractedBytes}`));
-                return;
-            }
-            chunks.push(bytes);
-        });
-        gunzip.once('error', (err) => {
-            fail(selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_EXTRACT_FAILED, `gunzip:${errorDetail(err)}`, { cause: err }));
-        });
-        gunzip.once('end', () => {
-            if (settled)
-                return;
-            settled = true;
-            resolve(Buffer.concat(chunks, totalBytes));
-        });
-        try {
-            gunzip.end(archive);
-        }
-        catch (err) {
-            fail(selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_EXTRACT_FAILED, `gunzip:${errorDetail(err)}`, { cause: err }));
-        }
-    });
-}
 function resolvedExtractedTarballLimit(requested) {
     if (requested === undefined)
         return MAX_EXTRACTED_TARBALL_BYTES;
@@ -558,28 +338,4 @@ function resolvedPrimaryBinaryLimit(requested) {
     // Tests may lower the cap without providing a production escape hatch that
     // could raise or disable the hard safety boundary.
     return Math.min(Math.floor(requested), MAX_PRIMARY_BINARY_BYTES);
-}
-function readTarString(block, start, length) {
-    let end = start;
-    const max = start + length;
-    while (end < max && block[end] !== 0)
-        end++;
-    return block.toString('utf8', start, end);
-}
-function readTarOctal(block, start, length) {
-    const trimmed = readTarString(block, start, length).trim();
-    if (!trimmed)
-        return 0;
-    const parsed = parseInt(trimmed, 8);
-    if (!Number.isFinite(parsed) || parsed < 0) {
-        throw selfUpdateFailure(SELF_UPDATE_FAILURE_CODES.FALLBACK_EXTRACT_FAILED, `invalid_tar_numeric_field:${trimmed}`);
-    }
-    return parsed;
-}
-function isZeroTarBlock(block) {
-    for (let i = 0; i < block.length; i++) {
-        if (block[i] !== 0)
-            return false;
-    }
-    return true;
 }

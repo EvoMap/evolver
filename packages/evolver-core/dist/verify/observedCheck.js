@@ -1,5 +1,6 @@
 import { realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isValidationCommandAllowed } from './validationCommandPolicy.js';
 import { SHELL_METACHARS, splitValidationInvocation, tokenizeValidationCommand } from './validationSyntax.js';
 const TIMEOUT_DURATION = /^\d+(\.\d+)?[smhd]?$/;
 const TRAILING_STDERR_MERGE = /\s+2>&1$/;
@@ -97,4 +98,75 @@ export function normalizeObservedCheck(command, projectRoot) {
     const envTokens = Object.entries(invocation.env).map(([name, value]) => `${name}=${value}`);
     const normalized = [...envTokens, ...invoked].map(quoteToken).join(' ');
     return cwd ? { command: normalized, cwd } : { command: normalized };
+}
+const TRAILING_FILTER = /\s*\|\s*(?:grep|egrep)(?:\s+-[A-Za-z]+)*\s+(?:'[^']*'|"(?:[^"\\]|\\.)*"|[^\s|'"]+)\s*$/;
+const TRAILING_SHAPING = /\s*(?:2>&1|\|\s*(?:tail|head)\s+(?:-n\s*)?-?\d+)\s*$/;
+const HEREDOC = /<<-?\s*(['"]?)(\w+)\1[^\n]*\n[\s\S]*?\n\s*\2[ \t]*(?=\n|$)/g;
+const CD_ONLY = /^cd\s+(\S+)$/;
+function withoutFilters(segment) {
+    let text = segment.trim();
+    for (let previous = ''; previous !== text;) {
+        previous = text;
+        text = text.replace(TRAILING_FILTER, '').replace(TRAILING_SHAPING, '');
+    }
+    return text;
+}
+/** Length of the separator at `index` (`;`, a newline, `&&` or `||`), or 0. */
+function separatorAt(command, index) {
+    const ch = command[index];
+    if (ch === ';' || ch === '\n')
+        return 1;
+    return (ch === '&' || ch === '|') && command[index + 1] === ch ? 2 : 0;
+}
+/** Top-level command segments of a shell line: split on `;`, `&&`, `||` and newlines outside quotes. */
+function segmentsOf(command) {
+    const segments = [];
+    let quote = null;
+    let start = 0;
+    for (let index = 0; index < command.length; index += 1) {
+        const ch = command[index];
+        if (ch === '\\' && quote !== "'") {
+            index += 1;
+            continue;
+        }
+        if (quote) {
+            if (ch === quote)
+                quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        const width = separatorAt(command, index);
+        if (width === 0)
+            continue;
+        segments.push(command.slice(start, index));
+        index += width - 1;
+        start = index + 1;
+    }
+    segments.push(command.slice(start));
+    return segments.map((segment) => segment.trim()).filter(Boolean);
+}
+/**
+ * The allowed checks a verifier may rerun out of a command a host observed (`cd app && python3 - <<EOF … EOF; npx vitest run src
+ * 2>&1 | grep -E "Tests|FAIL"`): each top-level segment that reduces to a check on its own, output filters dropped, run
+ * in the directory the segments before it changed to. Heredoc bodies and every other segment are left out: their edits
+ * are in the recorded tree the checks rerun on, and nothing else of them is run. The host's exit was the whole line's,
+ * so it proves nothing here; only the rerun is evidence. `normalizeObservedCheck` itself still refuses all of this.
+ */
+export function rerunChecksOf(command, projectRoot) {
+    const checks = [];
+    let cwd = '';
+    for (const segment of segmentsOf(String(command ?? '').replace(HEREDOC, ''))) {
+        const dir = CD_ONLY.exec(segment)?.[1];
+        if (dir !== undefined) {
+            cwd = dir;
+            continue;
+        }
+        const check = normalizeObservedCheck(cwd ? `cd ${cwd} && ${withoutFilters(segment)}` : withoutFilters(segment), projectRoot);
+        if (check && isValidationCommandAllowed(check.command))
+            checks.push(check);
+    }
+    return checks;
 }

@@ -10,6 +10,7 @@ import { executeForceUpdate } from '../selfUpdate/executor.js';
 import { reportPendingSelfUpdateLastUpdate, reportSelfUpdateLastUpdate } from '../selfUpdate/lastUpdate.js';
 import { backfillProxyTraceUploads } from '../llm/traceBackfill.js';
 import { invokeRecipeIpc, recipeIpcScope } from './recipeExecution.js';
+import { createMailboxBountyBudgetStore, handleBountyRoute } from './bountyRoutes.js';
 import { hubAuthFailureHint } from './selectHub.js';
 import { CollaborationFacade } from './collaborationFacade.js';
 import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
@@ -117,14 +118,17 @@ export class ProxyDaemon {
     reuseAutoQuarantineSeenTasks = new Set();
     pendingRealtimeQuarantines = new Map();
     pendingAuditQuarantines = new Map();
-    auditUnobserved = new Set();
+    auditUnobserved = new Map();
     deferredReuseEvidence = new Map();
+    bufferedReuseEvidence = new Map();
+    bufferedAuditChanges = [];
     reuseRetryCheckpoint;
     reuseRetryCheckpointObserved = false;
     reuseRetryCheckpointUnavailable = false;
     deliveredReviewAssets = new Map();
     validator;
     atp;
+    bountyBudget;
     collaborationFacade;
     publishRecallVerifier;
     proxyHandler;
@@ -231,6 +235,7 @@ export class ProxyDaemon {
         this.referenceStore = referenceBase ? new reference.ReferenceStore(join(referenceBase, 'references')) : undefined;
         this.referenceStore?.search({ max_assets: 1 });
         this.atp = deps.atp;
+        this.bountyBudget = new hubNs.BountyBudgetGuard(deps.bountyBudget ?? hubNs.resolveBountyBudgetConfig(deps.publishSanitizeEnv ?? process.env), createMailboxBountyBudgetStore(this.store, deps.runtimeNamespace ?? 'default'));
         const hubToUse = shadow ? shadow_.shadowHubCapability(deps.hub, deps.shadowSink, 'shadow') : deps.hub;
         this.hub = hubToUse;
         const hubBindings = hubNs.makeHubBindings(hubToUse, {
@@ -462,10 +467,11 @@ export class ProxyDaemon {
         this.curationRunning = true;
         this.lastCurationAt = now;
         try {
-            const pendingSuccess = this.retryDeferredReuseEvidence();
-            const superseded = this.retryPendingReuseQuarantines(this.sourceReview, pendingSuccess);
-            this.checkpointReuseRetries();
-            if (this.reuseRetryCheckpointUnavailable)
+            const review = this.sourceReview;
+            if (!this.updateReuseRetryCheckpoint(() => { }))
+                return;
+            const superseded = this.retryPendingReuseQuarantines(review, this.retryDeferredReuseEvidence());
+            if (!this.reuseRetryCheckpointReadable())
                 return;
             const verifierForRoot = this.deps.publishVerifierForRoot;
             const report = await runCurationTick({
@@ -478,28 +484,7 @@ export class ProxyDaemon {
                 now: () => new Date(this.now()),
                 publishMode: () => this.publishMode(),
                 readReuseSummary: () => ops.summarizeReuseOutcomesAsync(new events.Ingestor({ path: events.rootEventsPath() }).readAllStrict()),
-                hasSuccessfulReuse: (assetId) => this.store.getState(reuseSuccessStateKey(assetId)) === '1',
-                hasPendingReuseHold: (assetId) => {
-                    const audit = this.pendingAuditQuarantines.get(assetId);
-                    return this.auditUnobserved.has(assetId) || this.pendingRealtimeQuarantines.has(assetId)
-                        || (audit !== undefined && audit !== superseded.get(assetId))
-                        || [...this.deferredReuseEvidence.values()].some((event) => event.assetId === assetId);
-                },
-                supersededAuditReason: (assetId, observation) => this.supersededAuditReason(assetId, observation),
-                onQuarantineFailed: (assetId, attempt) => this.rememberAuditQuarantine(assetId, attempt),
-                onQuarantineObservationFailed: (assetId) => {
-                    this.auditUnobserved.add(assetId);
-                    this.checkpointReuseRetries();
-                },
-                onQuarantineSettled: (assetId, reviewHold) => {
-                    // Ordinary quarantines can still be admitted for a bounded trial.
-                    if (reviewHold?.state === 'quarantined' && reviewHold.reason?.startsWith('reuse-prune:') !== true)
-                        return;
-                    if (this.auditUnobserved.delete(assetId))
-                        this.checkpointReuseRetries();
-                },
-                onQuarantined: (assetId) => this.clearPendingAuditQuarantine(assetId),
-                onSuccessfulReuse: (assetId) => this.clearPendingAuditQuarantine(assetId),
+                ...this.curationReuseOptions(superseded),
             });
             if (report.quarantineIncomplete)
                 this.recordTickError('core', new Error('reuse_quarantine_curation_incomplete'));
@@ -510,6 +495,69 @@ export class ProxyDaemon {
         finally {
             this.curationRunning = false;
         }
+    }
+    curationReuseOptions(superseded) {
+        const audits = new Map(this.pendingAuditQuarantines);
+        const realtime = new Map(this.pendingRealtimeQuarantines);
+        const overlays = new Map(this.auditUnobserved);
+        const ignored = new Set();
+        const staged = new Set();
+        const sameObservation = (assetId) => isDeepStrictEqual(this.pendingAuditQuarantines.get(assetId), audits.get(assetId))
+            && isDeepStrictEqual(this.pendingRealtimeQuarantines.get(assetId), realtime.get(assetId))
+            && this.auditUnobserved.get(assetId) === overlays.get(assetId);
+        const settle = (assetId) => this.clearPendingAuditQuarantine(assetId, audits.get(assetId), overlays.get(assetId));
+        return {
+            hasSuccessfulReuse: (assetId) => this.store.getState(reuseSuccessStateKey(assetId)) === '1',
+            hasPendingReuseHold: (assetId) => {
+                if (!this.reuseRetryCheckpointReadable())
+                    return true;
+                const audit = this.pendingAuditQuarantines.get(assetId);
+                return this.hasAuditObservationHold(assetId) || this.pendingRealtimeQuarantines.has(assetId)
+                    || (audit !== undefined && !isDeepStrictEqual(audit, superseded.get(assetId)))
+                    || this.hasDeferredReuse(assetId);
+            },
+            supersededAuditReason: (assetId, observation) => this.supersededAuditReason(assetId, observation),
+            commitReuseQuarantine: (assetId, previous, reason, append) => {
+                const revision = randomUUID();
+                const attempt = { previous, reason, source: 'audit', revision };
+                let stagedCurrent = false;
+                const stored = this.updateReuseRetryCheckpoint(() => {
+                    stagedCurrent = sameObservation(assetId) && !this.reuseQuarantineBlocked(assetId);
+                    if (stagedCurrent) {
+                        // The staged attempt now holds this asset for the ledger observation that succeeded.
+                        this.pendingAuditQuarantines.set(assetId, attempt);
+                        this.auditUnobserved.delete(assetId);
+                    }
+                });
+                if (stored && !stagedCurrent)
+                    ignored.add(assetId);
+                if (!stored || !stagedCurrent)
+                    throw new Error('reuse_quarantine_authority_changed');
+                staged.add(assetId);
+                audits.set(assetId, attempt);
+                overlays.delete(assetId);
+                return this.appendAuthorizedReuseQuarantine(assetId, () => sameObservation(assetId), () => append(revision));
+            },
+            onQuarantineFailed: (assetId, attempt) => {
+                if (!ignored.has(assetId) && !staged.has(assetId))
+                    this.rememberAuditQuarantine(assetId, attempt, () => sameObservation(assetId));
+            },
+            onQuarantineObservationFailed: (assetId) => {
+                const revision = randomUUID();
+                this.recordAuditCheckpointChange(assetId, true, () => {
+                    if (sameObservation(assetId))
+                        this.auditUnobserved.set(assetId, revision);
+                });
+            },
+            onQuarantineSettled: (assetId, reviewHold) => {
+                // Ordinary quarantines can still be admitted for a bounded trial.
+                if (reviewHold?.state === 'quarantined' && reviewHold.reason?.startsWith('reuse-prune:') !== true)
+                    return;
+                this.clearAuditObservationHold(assetId, overlays.get(assetId));
+            },
+            onQuarantined: settle,
+            onSuccessfulReuse: settle,
+        };
     }
     publishMode() {
         return this.assetStore instanceof assetstore.LocalJsonlProvider ? assetstore.readPublishPolicy(this.assetStore.baseDir).mode : 'auto';
@@ -550,7 +598,8 @@ export class ProxyDaemon {
         // A Gene its distiller bound to this project is never published, so it never needs a verification copy.
         if (hubNs.isProjectBoundGene(gene))
             return;
-        if (capsule['outcome']?.status !== 'success')
+        // A success or an unverified pass carries the checks to rerun; a failed draft carries none, so it never gets a plan.
+        if (capsule['outcome']?.status !== 'success' && capsule['resolution_status'] !== 'pending')
             return;
         const context = verificationContextOf(body, gene, new Date(this.now()), checks);
         if (context)
@@ -1127,12 +1176,14 @@ export class ProxyDaemon {
         const qualified = this.qualifyAssets(assets, limit);
         ctx.json(200, { results: qualified.assets, ...qualified, query, ...extra, ...(this.benchmark ? { benchmarkId: this.benchmark.benchmarkId } : {}) });
     }
-    qualifyFetch(ids, assets, missing, admission, rawAssets) {
+    qualifyFetch(ids, assets, missing, admission, rawAssets, verification) {
         const status = admission.review.unavailable ? REVIEW_UNAVAILABLE_FETCH : {};
-        if (!this.benchmark)
-            return { assets: [...assets], missing: [...missing], ...status };
         const qualified = this.qualifyAssets(assets, assets.length, rawAssets, admission);
-        return { ...qualified, missing: ids.filter((id) => !qualified.assets.some((asset) => assetMatchesId(asset, id))), ...status };
+        const missingIds = this.benchmark ? ids.filter((id) => !qualified.assets.some((asset) => assetMatchesId(asset, id))) : [...missing];
+        const returned = verification && !admission.review.unavailable && qualified.assets.filter((asset) => rawAssets?.get(asset)?.type === 'Gene' && asRecord(asset['recall'])['trial'] !== true && !admission.withheld.has(asset));
+        const raw = returned && returned.length === 1 ? rawAssets?.get(returned[0]) : undefined;
+        const verified = verification && raw && raw.asset_id === verification.gene_asset_id && wire.verifyAssetId(raw);
+        return { ...qualified, missing: missingIds, ...status, ...(verified ? { decision_verification: verification } : {}) };
     }
     async recallAssets(query, options) {
         const hub = this.deps.hub;
@@ -1255,13 +1306,14 @@ export class ProxyDaemon {
     }
     recallAdmission() {
         const review = this.readRecallReview();
-        const deferred = new Set([...this.deferredReuseEvidence.values()].filter((event) => event.outcome !== 'success').map((event) => event.assetId));
+        const deferred = new Set([...this.deferredReuseEvidence.values(), ...this.bufferedReuseEvidence.values()]
+            .filter((event) => event.outcome !== 'success').map((event) => event.assetId));
         const withheld = new Set();
         return {
             review, withheld,
             retain: (asset, source) => {
                 const trial = source === 'qualified' && asRecord(asset['recall'])['trial'] === true;
-                if (!review.unavailable && !deferred.has(asset.asset_id) && !this.auditUnobserved.has(asset.asset_id)
+                if (!review.unavailable && !deferred.has(asset.asset_id) && !this.hasAuditObservationHold(asset.asset_id)
                     && !isAssetReuseQuarantined(asset.asset_id, review.snapshot, this.pendingRealtimeQuarantines, this.pendingAuditQuarantines, trial))
                     return true;
                 if (!this.benchmark)
@@ -1315,50 +1367,70 @@ export class ProxyDaemon {
         void this.forwardReuseResultReview(report).catch(() => { });
     }
     rememberAcceptedReuseEvidence(event) {
-        if (!this.reuseRetryCheckpointReadable()) {
-            this.deferAcceptedReuseEvidence(event);
+        const receivedAt = Date.now();
+        const readable = this.reuseRetryCheckpointReadable();
+        if (event.outcome === 'success' && readable && this.persistReuseSuccess(event.assetId)) {
+            this.updateReuseRetryCheckpoint(() => { });
             return;
         }
-        if (event.outcome === 'success')
-            this.deferAcceptedReuseEvidence(event);
-        const pendingSuccess = this.retryDeferredReuseEvidence(event.assetId);
-        if (event.outcome !== 'success') {
-            if (pendingSuccess.has(event.assetId))
-                this.deferAcceptedReuseEvidence(event);
-            else
-                this.applyAcceptedReuseEvidence(event);
-        }
-        this.checkpointReuseRetries();
+        const review = event.outcome !== 'success' && readable && this.sourceReview
+            ? readExistingRecordSafe(this.sourceReview, event.assetId) : undefined;
+        const sameTimeApproval = review?.state === 'approved' && Date.parse(review.at) === receivedAt ? review : undefined;
+        bufferDeferredReuse(this.bufferedReuseEvidence, {
+            ...event, deferredAt: receivedAt, ...(sameTimeApproval ? { receiptApproval: sameTimeApproval } : {}),
+        });
+        if (readable && this.updateReuseRetryCheckpoint(() => { }) && review !== undefined)
+            this.retryDeferredReuseEvidence(event.assetId);
     }
-    applyAcceptedReuseEvidence(event) {
-        const successKey = reuseSuccessStateKey(event.assetId);
+    persistReuseSuccess(assetId) {
         try {
-            if (event.outcome === 'success')
-                this.store.setState(successKey, '1');
-            if (this.store.getState(successKey) === '1') {
-                this.pendingRealtimeQuarantines.delete(event.assetId);
-                this.pendingAuditQuarantines.delete(event.assetId);
-                this.auditUnobserved.delete(event.assetId);
-                this.deferredReuseEvidence.delete(event.key);
-                return;
-            }
+            // Keep the accepted success durable if checkpoint cleanup subsequently fails.
+            this.store.setState(reuseSuccessStateKey(assetId), '1');
+            return true;
         }
         catch {
-            this.deferAcceptedReuseEvidence(event);
+            return false;
+        }
+    }
+    applyAcceptedNegativeEvidence(event) {
+        if (!this.reuseRetryCheckpointReadable())
+            return;
+        try {
+            if (this.reuseQuarantineBlocked(event.assetId))
+                return;
+        }
+        catch (error) {
+            this.recordTickError('core', new Error('reuse_quarantine_success_read_failed', { cause: error }));
             return;
         }
-        if (!this.sourceReview)
+        if (!isDeepStrictEqual(this.deferredReuseEvidence.get(event.key), event))
             return;
-        const result = recordAdmittedReuseForAutoQuarantine(event, this.sourceReview, this.reuseNegativeStreaks, this.reuseAutoQuarantineSeenTasks, this.pendingRealtimeQuarantines);
-        if (result === 'deferred')
-            this.deferAcceptedReuseEvidence(event);
-        else
+        const expectedAttempt = this.pendingRealtimeQuarantines.get(event.assetId);
+        const previousCount = this.reuseNegativeStreaks.get(event.assetId);
+        const wasSeen = this.reuseAutoQuarantineSeenTasks.has(event.key);
+        const attempt = this.sourceReview && planRealtimeQuarantine(event, this.sourceReview, this.reuseNegativeStreaks, this.reuseAutoQuarantineSeenTasks);
+        if (attempt === 'deferred')
+            return;
+        let consumed = false;
+        const stored = this.updateReuseRetryCheckpoint(() => {
+            if (this.reuseQuarantineBlocked(event.assetId) || !isDeepStrictEqual(this.deferredReuseEvidence.get(event.key), event)
+                || !isDeepStrictEqual(this.pendingRealtimeQuarantines.get(event.assetId), expectedAttempt))
+                return;
+            if (attempt)
+                this.pendingRealtimeQuarantines.set(event.assetId, attempt);
             this.deferredReuseEvidence.delete(event.key);
-    }
-    deferAcceptedReuseEvidence(event) {
-        const previous = this.deferredReuseEvidence.get(event.key);
-        if (!previous || (previous.outcome !== 'success' && event.outcome === 'success')) {
-            this.deferredReuseEvidence.set(event.key, { ...event, deferredAt: Date.now() });
+            consumed = true;
+        });
+        if (!stored || !consumed) {
+            if (!wasSeen)
+                this.reuseAutoQuarantineSeenTasks.delete(event.key);
+            if (previousCount === undefined)
+                this.reuseNegativeStreaks.delete(event.assetId);
+            else
+                this.reuseNegativeStreaks.set(event.assetId, previousCount);
+        }
+        else if (attempt && this.sourceReview) {
+            this.retryRealtimeQuarantine(this.sourceReview, event.assetId, attempt);
         }
     }
     retryDeferredReuseEvidence(assetId) {
@@ -1367,22 +1439,23 @@ export class ProxyDaemon {
         for (const event of deferred) {
             if (event.outcome !== 'success')
                 continue;
-            this.applyAcceptedReuseEvidence(event);
-            if (this.deferredReuseEvidence.has(event.key))
+            if (this.persistReuseSuccess(event.assetId))
+                this.updateReuseRetryCheckpoint(() => { });
+            else
                 pendingSuccess.add(event.assetId);
         }
         for (const event of deferred) {
             if (event.outcome !== 'success' && !pendingSuccess.has(event.assetId))
-                this.applyAcceptedReuseEvidence(event);
+                this.applyAcceptedNegativeEvidence(event);
         }
         return pendingSuccess;
     }
     retryPendingReuseQuarantines(review, pendingSuccess) {
         const superseded = new Map();
-        for (const [assetId, pending] of this.pendingRealtimeQuarantines) {
-            if (!pendingSuccess.has(assetId) && tryQuarantineInLedger(review, assetId, pending) !== undefined) {
-                this.pendingRealtimeQuarantines.delete(assetId);
-            }
+        this.reconcileCommittedAuditQuarantines(review);
+        for (const [assetId, pending] of [...this.pendingRealtimeQuarantines]) {
+            if (!pendingSuccess.has(assetId))
+                this.retryRealtimeQuarantine(review, assetId, pending);
         }
         for (const [assetId, pending] of this.pendingAuditQuarantines) {
             if (pendingSuccess.has(assetId))
@@ -1394,25 +1467,104 @@ export class ProxyDaemon {
         }
         return superseded;
     }
+    reconcileCommittedAuditQuarantines(review) {
+        if (![...this.pendingAuditQuarantines.values()].some(attempt => attempt.revision !== undefined))
+            return;
+        // The append can survive a failed SQLite COMMIT and a later operator decision.
+        // Read history before acquiring the mailbox write lock, then recheck ownership inside it.
+        const matches = (record) => {
+            const pending = this.pendingAuditQuarantines.get(record.assetId);
+            return pending?.revision !== undefined && pending.revision === record.reuseAuditRevision && pending.reason === record.reason;
+        };
+        let committed;
+        try {
+            committed = review.history().filter(matches);
+        }
+        catch (error) {
+            this.recordTickError('core', new Error('reuse_quarantine_history_read_failed', { cause: error }));
+            return;
+        }
+        if (committed.length)
+            this.updateReuseRetryCheckpoint(() => {
+                for (const record of committed) {
+                    if (matches(record))
+                        this.pendingAuditQuarantines.delete(record.assetId);
+                }
+            });
+    }
+    retryRealtimeQuarantine(review, assetId, pending) {
+        const matches = () => isDeepStrictEqual(this.pendingRealtimeQuarantines.get(assetId), pending);
+        const result = tryQuarantineInLedger(review, assetId, pending, (_id, _previous, _reason, append) => this.appendAuthorizedReuseQuarantine(assetId, matches, append));
+        if (result !== undefined)
+            this.updateReuseRetryCheckpoint(() => {
+                if (matches())
+                    this.pendingRealtimeQuarantines.delete(assetId);
+            });
+    }
+    hasDeferredReuse(assetId, outcome) {
+        return [...this.deferredReuseEvidence.values(), ...this.bufferedReuseEvidence.values()]
+            .some((event) => event.assetId === assetId && (outcome === undefined || event.outcome === outcome));
+    }
+    reuseQuarantineBlocked(assetId) {
+        return this.hasDeferredReuse(assetId, 'success') || this.store.getState(reuseSuccessStateKey(assetId)) === '1';
+    }
+    appendAuthorizedReuseQuarantine(assetId, observed, append) {
+        // The ledger already holds its lock. SQLite guards just the final append against peer mutations.
+        let record = null;
+        const written = this.store.writeStateTransaction(() => {
+            if (!this.restoreReuseRetries() || !observed() || this.reuseQuarantineBlocked(assetId))
+                return false;
+            record = append();
+            return true;
+        });
+        if (!written)
+            throw new Error('reuse_quarantine_authority_changed');
+        return record;
+    }
     supersededAuditReason(assetId, observation) {
         const pending = this.pendingAuditQuarantines.get(assetId);
         if (pending && reuseAttemptSuperseded(pending, observation))
             return pending.reason;
         return undefined;
     }
-    clearPendingAuditQuarantine(assetId) {
-        const observed = this.pendingAuditQuarantines.delete(assetId);
-        const unobserved = this.auditUnobserved.delete(assetId);
-        if (observed || unobserved)
-            this.checkpointReuseRetries();
+    clearPendingAuditQuarantine(assetId, expected, overlay) {
+        if (expected === undefined && overlay === undefined)
+            return;
+        this.recordAuditCheckpointChange(assetId, false, () => {
+            if (expected !== undefined && isDeepStrictEqual(this.pendingAuditQuarantines.get(assetId), expected)) {
+                this.pendingAuditQuarantines.delete(assetId);
+            }
+            if (overlay !== undefined && this.auditUnobserved.get(assetId) === overlay)
+                this.auditUnobserved.delete(assetId);
+        });
     }
-    rememberAuditQuarantine(assetId, attempt) {
-        this.pendingAuditQuarantines.set(assetId, { ...attempt, source: 'audit' });
-        this.auditUnobserved.delete(assetId);
-        this.checkpointReuseRetries();
+    clearAuditObservationHold(assetId, expected) {
+        if (expected === undefined)
+            return;
+        this.recordAuditCheckpointChange(assetId, false, () => {
+            if (this.auditUnobserved.get(assetId) === expected)
+                this.auditUnobserved.delete(assetId);
+        });
+    }
+    hasAuditObservationHold(assetId) {
+        return this.auditUnobserved.has(assetId)
+            || this.bufferedAuditChanges.some((change) => change.hold && change.assetId === assetId);
+    }
+    rememberAuditQuarantine(assetId, attempt, observed) {
+        const revision = randomUUID();
+        this.recordAuditCheckpointChange(assetId, true, () => {
+            if (!observed() || this.reuseQuarantineBlocked(assetId))
+                return;
+            this.pendingAuditQuarantines.set(assetId, { ...attempt, source: 'audit', revision });
+            this.auditUnobserved.delete(assetId);
+        });
+    }
+    recordAuditCheckpointChange(assetId, hold, apply) {
+        this.bufferedAuditChanges.push({ assetId, hold, apply });
+        this.updateReuseRetryCheckpoint(() => { });
     }
     reuseRetryCheckpointReadable() {
-        return !this.reuseRetryCheckpointUnavailable || this.restoreReuseRetries();
+        return this.restoreReuseRetries();
     }
     readReuseRetryCheckpoint() {
         const saved = this.store.getState(REUSE_RETRY_CHECKPOINT);
@@ -1423,26 +1575,35 @@ export class ProxyDaemon {
     restoreReuseRetries() {
         try {
             const saved = this.readReuseRetryCheckpoint();
-            if (saved === undefined) {
-                this.reuseRetryCheckpointUnavailable = this.reuseRetryCheckpointObserved;
-                return !this.reuseRetryCheckpointUnavailable;
+            if (saved === undefined && this.reuseRetryCheckpointObserved) {
+                this.reuseRetryCheckpointUnavailable = true;
+                return false;
             }
-            const { deferred, pending, auditUnobserved = [] } = parseReuseRetryCheckpoint(saved);
+            const checkpoint = saved === undefined ? { deferred: [], pending: [] } : parseReuseRetryCheckpoint(saved);
+            const { deferred, pending, auditUnobserved = [], auditRevisions = [] } = checkpoint;
             const stillHeld = (assetId) => this.store.getState(reuseSuccessStateKey(assetId)) !== '1';
             const observedHolds = pending.filter(([assetId]) => stillHeld(assetId));
             const unobservedHolds = auditUnobserved.filter(stillHeld);
-            for (const event of deferred) {
-                const buffered = this.deferredReuseEvidence.get(event.key);
-                if (!buffered || (event.outcome === 'success' && buffered.outcome !== 'success'))
-                    this.deferredReuseEvidence.set(event.key, event);
-            }
+            const remainingEvidence = deferred.filter((event) => stillHeld(event.assetId));
+            const bufferedResolvedKeys = [...this.bufferedReuseEvidence.values()].filter((event) => !stillHeld(event.assetId)).map((event) => event.key);
+            const bufferedResolvedChanges = this.bufferedAuditChanges.filter((change) => !stillHeld(change.assetId));
+            const revisions = new Map(auditRevisions);
+            this.deferredReuseEvidence.clear();
+            for (const event of remainingEvidence)
+                bufferDeferredReuse(this.deferredReuseEvidence, event);
+            for (const key of bufferedResolvedKeys)
+                this.bufferedReuseEvidence.delete(key);
+            for (const change of bufferedResolvedChanges)
+                this.bufferedAuditChanges.splice(this.bufferedAuditChanges.indexOf(change), 1);
+            this.pendingRealtimeQuarantines.clear();
+            this.pendingAuditQuarantines.clear();
             for (const [assetId, attempt] of observedHolds) {
-                const attempts = attempt.source === 'audit' ? this.pendingAuditQuarantines : this.pendingRealtimeQuarantines;
-                if (!attempts.has(assetId))
-                    attempts.set(assetId, attempt);
+                const target = attempt.source === 'audit' ? this.pendingAuditQuarantines : this.pendingRealtimeQuarantines;
+                target.set(assetId, attempt);
             }
+            this.auditUnobserved.clear();
             for (const assetId of unobservedHolds)
-                this.auditUnobserved.add(assetId);
+                this.auditUnobserved.set(assetId, revisions.get(assetId) ?? '');
             this.reuseRetryCheckpoint = saved;
             this.reuseRetryCheckpointUnavailable = false;
             return true;
@@ -1455,38 +1616,53 @@ export class ProxyDaemon {
             return false;
         }
     }
-    checkpointReuseRetries() {
-        if (this.reuseRetryCheckpointUnavailable)
-            return;
-        if (this.reuseRetryCheckpoint === undefined && this.deferredReuseEvidence.size === 0
-            && this.pendingRealtimeQuarantines.size === 0 && this.pendingAuditQuarantines.size === 0 && this.auditUnobserved.size === 0)
-            return;
-        const current = {
-            deferred: [...this.deferredReuseEvidence.values()],
-            pending: [...this.pendingRealtimeQuarantines, ...this.pendingAuditQuarantines],
-            ...(this.auditUnobserved.size > 0 ? { auditUnobserved: [...this.auditUnobserved] } : {}),
-        };
-        const saved = JSON.stringify(current);
-        if (saved === this.reuseRetryCheckpoint)
-            return;
+    updateReuseRetryCheckpoint(apply) {
+        let saved;
         try {
+            // Refresh under the SQLite write transaction so no peer can modify the checkpoint
+            // between observing it and applying these local operations.
             const written = this.store.writeStateTransaction(() => {
-                if (this.readReuseRetryCheckpoint() !== this.reuseRetryCheckpoint)
+                if (!this.restoreReuseRetries())
                     return false;
-                this.store.setState(REUSE_RETRY_CHECKPOINT, saved);
+                for (const event of this.bufferedReuseEvidence.values())
+                    bufferDeferredReuse(this.deferredReuseEvidence, event);
+                for (const change of this.bufferedAuditChanges) {
+                    if (!change.hold || this.store.getState(reuseSuccessStateKey(change.assetId)) !== '1')
+                        change.apply();
+                }
+                apply();
+                const auditRevisions = [...this.auditUnobserved].filter(([, revision]) => revision !== '');
+                const current = {
+                    deferred: [...this.deferredReuseEvidence.values()],
+                    pending: [...this.pendingRealtimeQuarantines, ...this.pendingAuditQuarantines],
+                    ...(this.auditUnobserved.size > 0 ? {
+                        auditUnobserved: [...this.auditUnobserved.keys()],
+                    } : {}),
+                    ...(auditRevisions.length > 0 ? { auditRevisions } : {}),
+                };
+                if (this.reuseRetryCheckpoint === undefined && current.deferred.length === 0 && current.pending.length === 0
+                    && current.auditUnobserved === undefined)
+                    return true;
+                saved = JSON.stringify(current);
+                if (saved !== this.reuseRetryCheckpoint)
+                    this.store.setState(REUSE_RETRY_CHECKPOINT, saved);
                 return true;
             });
-            if (!written) {
-                this.reuseRetryCheckpointUnavailable = true;
-                this.recordTickError('core', new Error('reuse_quarantine_retry_checkpoint_changed'));
-                return;
+            if (!written)
+                return false;
+            if (saved !== undefined) {
+                this.reuseRetryCheckpoint = saved;
+                this.reuseRetryCheckpointObserved = true;
             }
-            this.reuseRetryCheckpoint = saved;
-            this.reuseRetryCheckpointObserved = true;
+            this.bufferedReuseEvidence.clear();
+            this.bufferedAuditChanges.length = 0;
+            return true;
         }
         catch (error) {
-            // Keep the in-memory hold and surface the local error without changing the accepted Hub receipt.
+            // Recall refreshes from SQLite; only uncommitted input remains buffered after a failure.
+            this.reuseRetryCheckpointUnavailable = true;
             this.recordTickError('core', new Error('reuse_quarantine_retry_checkpoint_write_failed', { cause: error }));
+            return false;
         }
     }
     async forwardReuseResultReview(report) {
@@ -1530,6 +1706,30 @@ export class ProxyDaemon {
         }
         const handledAtp = await this.handleAtpRoute(ctx);
         if (handledAtp)
+            return true;
+        const handledBounty = await handleBountyRoute(ctx, {
+            hub: this.hub,
+            hubMode: this.deps.hubMode,
+            shadowMode: this.shadowMode,
+            referenceScope: this.referenceStore?.scope,
+            budget: this.bountyBudget,
+            sanitizeEnv: this.deps.publishSanitizeEnv ?? process.env,
+            now: this.now,
+            hubAuthFailed: () => this.hubAuthFailed(),
+            markHubAuthFailed: (error) => this.markHubAuthFailed(error),
+            hubAuthFailureBody: (extra) => this.hubAuthFailureBody(extra),
+            isAuthError: isAuthLikeError,
+            formatError: (error) => safeDaemonErrorMessage(error, MAX_PROXY_TICK_ERROR_LENGTH),
+            reviewUnavailable: () => this.reviewFetchPreflightError() !== undefined,
+            admitAsset: (asset) => {
+                const admission = this.recallAdmission();
+                if (!admission.retain(asset, 'hub') || admission.withheld.has(asset))
+                    return false;
+                this.rememberDeliveredReviewAsset(asset.asset_id, this.feedbackNodeId());
+                return true;
+            },
+        });
+        if (handledBounty)
             return true;
         if (ctx.route === 'POST /trigger-feedback/sync' || ctx.route === 'POST /trigger-feedback/get') {
             const action = ctx.route.endsWith('/sync') ? 'sync' : 'get';
@@ -1808,7 +2008,7 @@ export class ProxyDaemon {
             return true;
         }
         if (ctx.route === 'POST /asset/fetch') {
-            const body = (await ctx.readJson());
+            const { decision_evidence: decisionEvidence, ...body } = (await ctx.readJson());
             if (reference.hasEvidenceMode(body)) {
                 ctx.json(400, { error: 'use_reference_endpoint' });
                 return true;
@@ -1834,6 +2034,11 @@ export class ProxyDaemon {
             const recallContext = recallContextOf(body.context);
             const recallSignals = Array.isArray(body.signals) ? body.signals.filter((s) => typeof s === 'string') : [];
             const recallByContent = ids.length === 0 && (recallText !== undefined || recallSignals.length > 0);
+            const verification = decisionEvidence === undefined ? undefined : assetstore.evaluateRecallDecision(decisionEvidence);
+            if (decisionEvidence !== undefined && (!verification || !recallByContent || recallText === undefined)) {
+                ctx.json(400, { error: 'invalid_decision_evidence' });
+                return true;
+            }
             const authFailed = this.hubAuthFailed();
             if (authFailed && this.hubAuthFailurePolicy === 'deny') {
                 ctx.json(401, this.hubAuthFailureBody());
@@ -1854,7 +2059,7 @@ export class ProxyDaemon {
                     const admission = this.recallAdmission();
                     const assets = (local?.assets ?? []).filter((asset) => admission.retain(asset, 'qualified'));
                     ctx.json(200, {
-                        ...this.qualifyFetch([], withinRecallLimit(assets, body.limit, admission.withheld), [], admission, local?.rawAssets), query: body,
+                        ...this.qualifyFetch([], withinRecallLimit(assets, body.limit, admission.withheld), [], admission, local?.rawAssets, verification), query: body,
                         ...localRecallReport(local),
                         degraded: true, local_fallback: true, auth_status: HUB_AUTH_FAILED, warning: HUB_AUTH_FAILURE_WARNING,
                     });
@@ -1893,21 +2098,21 @@ export class ProxyDaemon {
                         return true;
                     }
                     ctx.json(200, {
-                        ...this.qualifyFetch([], localAssets, [], admission, local?.rawAssets), query: body, ...localRecall,
+                        ...this.qualifyFetch([], localAssets, [], admission, local?.rawAssets, verification), query: body, ...localRecall,
                         degraded: true, local_fallback: true,
                         auth_status: HUB_AUTH_FAILED, warning: HUB_AUTH_FAILURE_WARNING,
                     });
                     return true;
                 }
                 if ('blocked' in recalled) {
-                    ctx.json(200, { ...this.qualifyFetch([], localAssets, [], admission, local?.rawAssets), query: body, ...localRecall, ...hubBlockedFallback(recalled.blocked) });
+                    ctx.json(200, { ...this.qualifyFetch([], localAssets, [], admission, local?.rawAssets, verification), query: body, ...localRecall, ...hubBlockedFallback(recalled.blocked) });
                     return true;
                 }
                 const recalledBy = recallText !== undefined ? 'text' : 'signals';
                 if (recalled.confirmRequired) {
                     // Confirmation gates Hub credit spending; the caller's labelled local methods are free.
                     ctx.json(200, {
-                        ...this.qualifyFetch([], localAssets, [], admission, local?.rawAssets), query: body, recalled_by: recalledBy, ...localRecall,
+                        ...this.qualifyFetch([], localAssets, [], admission, local?.rawAssets, verification), query: body, recalled_by: recalledBy, ...localRecall,
                         confirm_required: true, credit_cost_preview: recalled.creditCostPreview,
                     });
                     return true;
@@ -1915,12 +2120,18 @@ export class ProxyDaemon {
                 const localIds = new Set(localAssets.map((asset) => asset.asset_id));
                 const remoteEligible = recalled.assets.filter((asset) => !localIds.has(asset.asset_id) && retain(asset, 'hub'));
                 const merged = withinRecallLimit([...localAssets, ...remoteEligible], body.limit, withheld);
-                const qualified = this.qualifyFetch([], merged, [], admission, local?.rawAssets);
+                const qualified = this.qualifyFetch([], merged, [], admission, local?.rawAssets, verification);
                 for (const asset of qualified.assets) {
                     if (!localIds.has(asset.asset_id))
                         this.rememberDeliveredReviewAsset(asset.asset_id, reviewSender);
                 }
-                ctx.json(200, { ...qualified, query: body, recalled_by: recalledBy, ...localRecall });
+                ctx.json(200, {
+                    ...qualified,
+                    query: body,
+                    recalled_by: recalledBy,
+                    ...localRecall,
+                    ...(qualified.assets.length === 0 && recalled.bountyFallback ? { bounty_fallback: recalled.bountyFallback } : {}),
+                });
                 return true;
             }
             const localHits = await Promise.all(ids.map((id) => (this.assetStore ? this.assetStore.get(id) : null)));
@@ -3116,11 +3327,8 @@ function isAssetReuseQuarantined(assetId, snapshot, realtime, audit, allowTrial)
     if (auditAttempt && !reuseAttemptSuperseded(auditAttempt, rec))
         return true;
     const realtimeAttempt = realtime.get(assetId);
-    if (realtimeAttempt) {
-        if (!reuseAttemptSuperseded(realtimeAttempt, rec))
-            return true;
-        realtime.delete(assetId);
-    }
+    if (realtimeAttempt && !reuseAttemptSuperseded(realtimeAttempt, rec))
+        return true;
     if (allowTrial && rec?.state === 'quarantined' && rec.reason?.startsWith('reuse-prune:') !== true)
         return false;
     return isWithheldReview(rec);
@@ -3134,9 +3342,9 @@ function reuseAttemptSuperseded(attempt, current) {
     }
     return !previous || current.at !== previous.at || current.by !== previous.by || current.reason !== previous.reason;
 }
-function tryQuarantineInLedger(review, assetId, pending) {
+function tryQuarantineInLedger(review, assetId, pending, commit) {
     try {
-        return review.quarantineReuseIfCurrent(assetId, pending.previous, pending.reason);
+        return review.quarantineReuseIfCurrent(assetId, pending.previous, pending.reason, commit);
     }
     catch {
         // The receipt remains valid. The caller keeps the failed quarantine pending for recall admission.
@@ -3197,11 +3405,20 @@ function reuseSuccessStateKey(assetId) {
     return `reuse-prune:success:${createHash('sha256').update(assetId).digest('hex')}`;
 }
 const REUSE_RETRY_CHECKPOINT = 'reuse-prune:retry:v1';
+function bufferDeferredReuse(deferred, event) {
+    const previous = deferred.get(event.key);
+    if (!previous || (previous.outcome !== 'success' && event.outcome === 'success')) {
+        deferred.set(event.key, { ...event, deferredAt: event.deferredAt ?? Date.now() });
+    }
+}
 function isDeferredReuseEvent(event) {
     const row = asRecord(event);
+    const approval = asRecord(row['receiptApproval']);
     return typeof row['assetId'] === 'string' && typeof row['key'] === 'string'
         && typeof row['outcome'] === 'string' && ['success', 'failed', 'mismatched', 'stale', 'unsafe'].includes(row['outcome'])
-        && typeof row['deferredAt'] === 'number' && Number.isFinite(row['deferredAt']);
+        && typeof row['deferredAt'] === 'number' && Number.isFinite(row['deferredAt'])
+        && (row['receiptApproval'] === undefined || (approval['state'] === 'approved' && typeof approval['at'] === 'string'
+            && approval['assetId'] === row['assetId']));
 }
 function isPendingReuseAttempt(entry) {
     if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string')
@@ -3210,11 +3427,12 @@ function isPendingReuseAttempt(entry) {
     const previous = asRecord(attempt['previous']);
     return typeof attempt['reason'] === 'string' && attempt['reason'].startsWith('reuse-prune:')
         && (attempt['source'] === undefined || attempt['source'] === 'audit')
+        && (attempt['revision'] === undefined || typeof attempt['revision'] === 'string')
         && (attempt['previous'] === null || (previous['assetId'] === entry[0] && typeof previous['at'] === 'string'
             && ['approved', 'quarantined', 'rejected'].some((state) => state === previous['state'])));
 }
 function parseReuseRetryCheckpoint(saved) {
-    const { deferred, pending, auditUnobserved } = asRecord(JSON.parse(saved));
+    const { deferred, pending, auditUnobserved, auditRevisions } = asRecord(JSON.parse(saved));
     if (!Array.isArray(deferred) || !deferred.every(isDeferredReuseEvent) || !Array.isArray(pending) || !pending.every(isPendingReuseAttempt)) {
         throw new Error('invalid_reuse_quarantine_retry_checkpoint');
     }
@@ -3230,7 +3448,13 @@ function parseReuseRetryCheckpoint(saved) {
     if (!Array.isArray(auditUnobserved) || !auditUnobserved.every(id => typeof id === 'string' && id.length > 0)) {
         throw new Error('invalid_reuse_quarantine_retry_checkpoint');
     }
-    return { deferred, pending, auditUnobserved };
+    if (auditRevisions === undefined)
+        return { deferred, pending, auditUnobserved };
+    if (!Array.isArray(auditRevisions) || !auditRevisions.every((entry) => Array.isArray(entry) && entry.length === 2
+        && typeof entry[0] === 'string' && typeof entry[1] === 'string')) {
+        throw new Error('invalid_reuse_quarantine_retry_checkpoint');
+    }
+    return { deferred, pending, auditUnobserved, auditRevisions };
 }
 function reuseQuarantineEvidence(report) {
     if (!REVIEWABLE_TIERS.has(report.evidence?.['tier']) || report.evidence?.['source'] === 'reported')
@@ -3243,28 +3467,25 @@ function reuseQuarantineEvidence(report) {
     const eventKey = createHash('sha256').update(JSON.stringify([report.assetId, ...key])).digest('hex');
     return { assetId: report.assetId, outcome: report.outcome, key: eventKey };
 }
-function recordAdmittedReuseForAutoQuarantine(report, review, streaks, seenTasks, pending) {
+function planRealtimeQuarantine(report, review, streaks, seenTasks) {
     if (seenTasks.has(report.key))
         return;
     const existing = readExistingRecordSafe(review, report.assetId);
     if (existing === undefined)
         return 'deferred';
     seenTasks.add(report.key);
-    if (report.deferredAt !== undefined && existing?.state === 'approved' && Date.parse(existing.at) >= report.deferredAt)
+    if (report.deferredAt !== undefined && existing?.state === 'approved' && Date.parse(existing.at) >= report.deferredAt
+        && !isDeepStrictEqual(existing, report.receiptApproval))
         return;
     const next = advanceCounter(baseCounterForRecord(streaks.get(report.assetId), existing), report.outcome);
     streaks.set(report.assetId, next);
     if (!algo.quarantineMeetsMargin({ success: 0, negative: next.failed, stale: next.stale, unsafe: next.unsafe }))
         return;
-    const attempt = {
+    return {
         previous: existing,
         reason: `reuse-prune: 0 success / ${next.baseFailed + next.failed} negative (stale=${next.baseStale + next.stale}, unsafe=${next.baseUnsafe + next.unsafe})`,
+        revision: randomUUID(),
     };
-    const written = tryQuarantineInLedger(review, report.assetId, attempt);
-    if (written === undefined)
-        pending.set(report.assetId, attempt);
-    else
-        pending.delete(report.assetId);
 }
 async function isReviewableReuseReport(report, provenance, store, deliveredFromHub) {
     if (!REVIEWABLE_TIERS.has(report.evidence?.['tier']) || report.evidence?.['source'] === 'reported')

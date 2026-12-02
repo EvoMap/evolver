@@ -76,6 +76,8 @@ export class ReviewLedger {
         }, waitForLock ? {} : { acquireLock: (path) => acquireLock(path, { maxTries: 1, waitMs: 0 }) });
     }
     appendUnderLock(full) {
+        if (full.reuseAuditRevision !== undefined && !parseReviewRecord(full))
+            throw new Error('invalid_reuse_audit_record');
         appendUtf8Durable(this.path, `${JSON.stringify(full)}\n`);
         const frozen = immutableRecord(full);
         this.index.set(full.assetId, resolveReviewRecord(this.index.get(full.assetId), frozen));
@@ -144,7 +146,7 @@ export class ReviewLedger {
         });
     }
     /** Write an automatic reuse decision only for the current review observation. */
-    quarantineReuseIfCurrent(assetId, expected, reason) {
+    quarantineReuseIfCurrent(assetId, expected, reason, commit) {
         assertAssetStoreDirectory(dirname(this.path));
         return withAssetStoreLock(this.lockPath, () => {
             this.refreshUnderLock();
@@ -153,7 +155,24 @@ export class ReviewLedger {
                 return null;
             if (current?.state === 'rejected' || (current?.state === 'quarantined' && current.reason === reason))
                 return current;
-            return this.appendUnderLock({ assetId, state: 'quarantined', at: new Date(this.now()).toISOString(), reason });
+            const append = (reuseAuditRevision) => this.appendUnderLock({
+                assetId, state: 'quarantined', at: new Date(this.now()).toISOString(), reason,
+                ...(reuseAuditRevision === undefined ? {} : { reuseAuditRevision }),
+            });
+            if (!commit)
+                return append();
+            let appendAvailable = true;
+            try {
+                return commit(assetId, expected, reason, (reuseAuditRevision) => {
+                    if (!appendAvailable)
+                        throw new Error('reuse_quarantine_append_unavailable');
+                    appendAvailable = false;
+                    return append(reuseAuditRevision);
+                });
+            }
+            finally {
+                appendAvailable = false;
+            }
         });
     }
     /** Release only the unchanged automatic reuse quarantine presented to the operator. */

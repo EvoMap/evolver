@@ -93,7 +93,12 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
     const decision = explicitDecision ?? explicitStatus;
     const invalidDecisionField = (hasDecisionField && explicitDecision === undefined)
         || (hasStatusField && explicitStatus === undefined);
-    const accepted = decision === 'accepted';
+    // The Hub answers a node's retry of a bundle it already holds from that node with `rejected` + `already_published`
+    // ("published successfully, no action needed"); another node's copy comes back as a quarantined duplicate instead.
+    const alreadyPublished = decision === 'rejected' && nonBlankString(payload['reason']) === 'already_published';
+    // The Hub's own accept carries no receipt_id; its bundle_id names the publication just as well.
+    const acceptedReceiptId = receiptId ?? bundleId ?? (alreadyPublished ? targetAssetId : undefined);
+    const accepted = decision === 'accepted' || alreadyPublished;
     const contradictory = hasDecisionField
         && hasStatusField
         && (explicitDecision === undefined || explicitStatus === undefined || explicitDecision !== explicitStatus);
@@ -107,7 +112,7 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
             || explicitError
             || explicitOkFalse
             || malformedAssetIds
-            || (accepted && receiptId === undefined)) {
+            || (accepted && acceptedReceiptId === undefined)) {
             return {
                 receiptId: receiptId ?? 'malformed_receipt',
                 status: 'rejected',
@@ -116,14 +121,15 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
                 rejection: { code: 'invalid_payload' },
             };
         }
+        const reason = alreadyPublished ? 'already_published' : nonBlankString(payload['reason']);
         return {
-            receiptId: receiptId ?? 'rejected',
-            status: decision,
+            receiptId: (accepted ? acceptedReceiptId : receiptId) ?? 'rejected',
+            status: accepted ? 'accepted' : decision,
             ...(assetId ? { assetId } : {}),
             ...(bundleId ? { bundleId } : {}),
             ...(assetIds ? { assetIds } : {}),
-            ...(typeof payload['reason'] === 'string' && payload['reason'] ? { reason: payload['reason'] } : {}),
-            terminal: decision !== 'accepted', // quarantine/rejected 终态不重试
+            ...(reason ? { reason } : {}),
+            terminal: !accepted, // quarantine/rejected 终态不重试
         };
     }
     // M8-1: 按语义而非纯状态码区分(都终态不重试 = money-safety: 不反复打经济端点).

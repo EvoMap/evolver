@@ -168,6 +168,27 @@ export class EvolverProxyClient {
             ...agentDirectoryBody(args),
         }, args.timeoutMs);
     }
+    createBountyFromMiss(args) {
+        const expectedHubMode = args.expectedHubMode ?? this.expectedHubMode;
+        return this.call('POST', '/bounty/from-miss', {
+            question: args.question,
+            ...(args.signals !== undefined ? { signals: args.signals } : {}),
+            ...(args.amount !== undefined ? { amount: args.amount } : {}),
+            ...(args.query ? { query: args.query } : {}),
+            ...(args.idempotencyKey ? { idempotency_key: args.idempotencyKey } : {}),
+            ...(args.sessionId ? { session_id: args.sessionId } : {}),
+            ...(expectedHubMode ? { expected_hub_mode: expectedHubMode } : {}),
+        });
+    }
+    getBountyStatus(args) {
+        const expectedHubMode = args.expectedHubMode ?? this.expectedHubMode;
+        return this.call('POST', '/bounty/status', {
+            bounty_id: args.bountyId,
+            ...(args.fetchAsset !== undefined ? { fetch_asset: args.fetchAsset } : {}),
+            ...(args.timeoutMs !== undefined ? { timeout_ms: args.timeoutMs } : {}),
+            ...(expectedHubMode ? { expected_hub_mode: expectedHubMode } : {}),
+        });
+    }
     discover(path, body, timeoutMs) {
         return discoverWithRetry((signal) => this.call('POST', path, body, { signal }), timeoutMs);
     }

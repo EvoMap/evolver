@@ -101,6 +101,21 @@ export interface ProxyAgentDiscoverArgs extends ProxyAgentSearchArgs {
     title: string;
     description?: string;
 }
+export interface ProxyBountyFromMissArgs {
+    question: string;
+    signals?: string[];
+    amount?: number;
+    query?: string;
+    idempotencyKey?: string;
+    sessionId?: string;
+    expectedHubMode?: 'public' | 'private';
+}
+export interface ProxyBountyStatusArgs {
+    bountyId: string;
+    fetchAsset?: boolean;
+    timeoutMs?: number;
+    expectedHubMode?: 'public' | 'private';
+}
 export declare class EvolverProxyClient {
     private baseUrl;
     private token;
@@ -128,6 +143,8 @@ export declare class EvolverProxyClient {
     searchAgents(args: ProxyAgentSearchArgs): Promise<unknown>;
     getAgentProfile(agentId: string, timeoutMs?: number): Promise<unknown>;
     discoverAgentsForTask(args: ProxyAgentDiscoverArgs): Promise<unknown>;
+    createBountyFromMiss(args: ProxyBountyFromMissArgs): Promise<unknown>;
+    getBountyStatus(args: ProxyBountyStatusArgs): Promise<unknown>;
     private discover;
     submitAsset(asset: unknown): Promise<unknown>;
     submitAssetBundle(bundle: ProxyAssetBundle): Promise<unknown>;

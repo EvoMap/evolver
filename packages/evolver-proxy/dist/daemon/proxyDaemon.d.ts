@@ -76,6 +76,8 @@ export interface ProxyDaemonDeps {
     atp?: AtpProxyClient;
     /** Consent gate for local /atp/order spend attempts. Missing gate fails closed. */
     atpOrderConsent?: AtpOrderConsentGate;
+    /** Rate and credit budget policy for /bounty/from-miss escalation. Defaults to free-only fail-closed limits. */
+    bountyBudget?: Partial<hubNs.BountyBudgetConfig>;
     /**
      * #108 自更新执行配置. 缺省 = 不接(force_update 入站只标完成, 不下载/不重启 — 半成品通道默认 OFF 的风险闸).
      * 提供时, force_update 入站经 core handler → executeForceUpdate(decide→verify→replace→restart).
@@ -192,12 +194,15 @@ export declare class ProxyDaemon {
     private readonly pendingAuditQuarantines;
     private readonly auditUnobserved;
     private readonly deferredReuseEvidence;
+    private readonly bufferedReuseEvidence;
+    private readonly bufferedAuditChanges;
     private reuseRetryCheckpoint;
     private reuseRetryCheckpointObserved;
     private reuseRetryCheckpointUnavailable;
     private readonly deliveredReviewAssets;
     private readonly validator;
     private readonly atp;
+    private readonly bountyBudget;
     private readonly collaborationFacade;
     private readonly publishRecallVerifier;
     private readonly proxyHandler;
@@ -263,6 +268,7 @@ export declare class ProxyDaemon {
     start(): Promise<number>;
     private scheduleCuration;
     private curateWhenIdle;
+    private curationReuseOptions;
     private publishMode;
     private enqueueVerifiedDistillation;
     private trackStoredDraft;
@@ -326,17 +332,25 @@ export declare class ProxyDaemon {
     private rememberDeliveredReviewAsset;
     private afterReuseResultRecorded;
     private rememberAcceptedReuseEvidence;
-    private applyAcceptedReuseEvidence;
-    private deferAcceptedReuseEvidence;
+    private persistReuseSuccess;
+    private applyAcceptedNegativeEvidence;
     private retryDeferredReuseEvidence;
     private retryPendingReuseQuarantines;
+    private reconcileCommittedAuditQuarantines;
+    private retryRealtimeQuarantine;
+    private hasDeferredReuse;
+    private reuseQuarantineBlocked;
+    private appendAuthorizedReuseQuarantine;
     private supersededAuditReason;
     private clearPendingAuditQuarantine;
+    private clearAuditObservationHold;
+    private hasAuditObservationHold;
     private rememberAuditQuarantine;
+    private recordAuditCheckpointChange;
     private reuseRetryCheckpointReadable;
     private readReuseRetryCheckpoint;
     private restoreReuseRetries;
-    private checkpointReuseRetries;
+    private updateReuseRetryCheckpoint;
     private forwardReuseResultReview;
     private feedbackNodeId;
     private asRequestClient;

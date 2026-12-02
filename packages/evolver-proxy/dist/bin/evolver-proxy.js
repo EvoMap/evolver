@@ -25,7 +25,7 @@ import { acquireLifecycleBootstrapOwnerLease, assertSupervisedLifecycleBootstrap
 import { getCurrentVersion } from '../selfUpdate/version.js';
 import { resolveEffectiveSelfUpdatePolicy, selfUpdateSupervisorAttested, } from '../selfUpdate/policy.js';
 import { resolveSelfUpdatePublicKey } from '../selfUpdate/builtinKey.js';
-import { atomicReplaceExecutable, assertSelfUpdateProcessTargetBound as assertReleaseSelfUpdateProcessTargetBound, downloadGithubReleaseArtifact, resolveGithubReleaseManifest, } from '../selfUpdate/releaseBinary.js';
+import { atomicReplaceExecutable, assertSelfUpdateProcessTargetBound as assertReleaseSelfUpdateProcessTargetBound, downloadReleaseArtifact, resolveGithubReleaseManifest, } from '../selfUpdate/releaseBinary.js';
 import { beginDurableSelfUpdate, confirmDurableSelfUpdate, recoverDurableSelfUpdate, rollbackDurableSelfUpdate, } from '../selfUpdate/transaction.js';
 import { SELF_UPDATE_FAILURE_CODES, selfUpdateFailure } from '../selfUpdate/failureCodes.js';
 import { maybeRunWindowsUpdaterWorkerFromArgv, WINDOWS_UPDATER_WORKER_ARG, } from '../selfUpdate/windowsUpdater.js';
@@ -723,6 +723,7 @@ export function createProxyDaemonDeps(options) {
             atp: options.runtime.atp,
             atpOrderConsent: createAtpOrderConsentGate(options.env ?? process.env),
         } : {}),
+        bountyBudget: hubNs.resolveBountyBudgetConfig(env),
         evolverVersion: options.evolverVersion,
         hello: options.runtime.hello,
         heartbeat: options.runtime.heartbeat,
@@ -1039,7 +1040,7 @@ export function createSelfUpdateDeps(policy, currentVersion, env = process.env, 
         },
         download: (targetVersion, directive) => {
             assertOperationAllowed();
-            return downloadGithubReleaseArtifact(targetVersion, directive, releaseOpts);
+            return downloadReleaseArtifact(targetVersion, directive, releaseOpts);
         },
         atomicReplace: (stagedPath) => {
             assertOperationAllowed();

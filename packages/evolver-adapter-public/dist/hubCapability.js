@@ -8,13 +8,14 @@ import { getWorkspaceKeychainMode } from './auth/workspaceKeychain.js';
 import { agentDirectoryFailure, parsePublicAgentPage, parsePublicAgentProfile, paginatePublicAgentPage, mergePublicAgentPages, publicAgentSearchQuery, publicTaskDiscoveryQuery, PUBLIC_TASK_DISCOVERY_MAX_CANDIDATES, unsupportedPublicAvailability, unsupportedPublicSort, withDirectoryTimeout, } from './agentDirectory.js';
 import { createRecipeExecution } from './recipeExecution.js';
 import { createTriggerFeedbackCapability } from './triggerFeedback.js';
+import { createPublicBountyCapability, parseBountyFallbackHint } from './bounties.js';
 import { assetMatchesId, stripHubDeliveryMetadataForIntegrity } from './hubReuse.js';
 import { OAuthAuthenticationPreflightError, OAuthCredentialBindingError } from './auth/oauthDeviceToken.js';
 export const INBOUND_LIMIT = 100;
 export const OUTBOUND_MAX_BATCH = 50;
 export const OUTBOUND_MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const PUBLIC_PROTOCOL_VERSION = 'gep-a2a/1.0.0';
-export const PUBLIC_HUB_CAPABILITIES = ['publish', 'fetch', 'search', 'task', 'mailbox', 'auth', 'marketplace', 'economy', 'questions', 'recipes', 'agent_directory', 'learning_assets'];
+export const PUBLIC_HUB_CAPABILITIES = ['publish', 'fetch', 'search', 'task', 'mailbox', 'auth', 'marketplace', 'economy', 'questions', 'bounties', 'recipes', 'agent_directory', 'learning_assets'];
 const QUESTION_SUBMIT_FAST_PATH_BYPASS_CONTENT_HASH = 'sha256:0000000000000000000000000000000000000000000000000000000000000000';
 const DRY_RUN_RECIPE_ID = 'dry-run-recipe';
 const HUB_DRY_RUN_VALUES = new Set(['1', 'true', 'yes', 'on']);
@@ -167,6 +168,7 @@ export class PublicHubCapability {
     lastMalformedPublish2xxStatus;
     auth;
     triggerFeedback;
+    bounties;
     recipes = {
         create: async (request) => this.createRecipe(request),
         publish: async (recipeId, options) => this.publishRecipe(recipeId, options),
@@ -189,6 +191,14 @@ export class PublicHubCapability {
             if (!reference.isExecutionEligible(body, this.referenceScope))
                 throw new Error('reference_not_execution_evidence');
             return this.http.call(method, path, body);
+        });
+        this.bounties = createPublicBountyCapability({
+            http: this.http,
+            senderId: this.opts.senderId,
+            referenceScope: this.referenceScope,
+            submitLegacyQuestion: (question) => this.submitQuestions([question]),
+            fetchAssetById: (assetId, options) => this.fetchAssetById(assetId, options),
+            isDryRun: () => isHubDryRunEnabled(),
         });
     }
     evolverVersionForWire(explicitVersion) {
@@ -437,7 +447,16 @@ export class PublicHubCapability {
         const body = await this.http.call('POST', '/a2a/fetch', gepEnvelope('fetch', this.withRequestClient(searchQueryToFetchWire(query))), undefined, undefined, options);
         return reference.withReferenceScope(this.referenceScope, () => {
             reference.assertExecutionEligible(body);
-            return newbieFetchConfirmation(body) ?? { assets: assetsFromBody(body), confirmRequired: false };
+            const confirmation = newbieFetchConfirmation(body);
+            if (confirmation)
+                return confirmation;
+            const assets = assetsFromBody(body);
+            const bountyFallback = assets.length === 0 ? parseBountyFallbackHint(body) : undefined;
+            return {
+                assets,
+                confirmRequired: false,
+                ...(bountyFallback ? { bountyFallback } : {}),
+            };
         });
     }
     /**

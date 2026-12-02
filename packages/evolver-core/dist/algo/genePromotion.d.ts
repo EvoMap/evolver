@@ -1,5 +1,5 @@
 import type { AssetStoreProvider } from '../assetstore/provider.js';
-import { ReviewLedger, type ReviewRecord } from '../assetstore/reviewLedger.js';
+import { ReviewLedger, type ReuseQuarantineCommit, type ReviewRecord } from '../assetstore/reviewLedger.js';
 import type { ReuseOutcomeSummary } from '../ops/reuseOutcomes.js';
 export interface AutoPromoteOptions {
     /** Min real (value-producing) successes — with ZERO failures — before a quarantined draft is auto-approved. */
@@ -79,6 +79,7 @@ export interface AutoQuarantineOptions {
     onQuarantineSettled?: (assetId: string, reviewHold?: ReviewRecord | null) => void;
     /** Approved evidence already covered by a failed audit write with a superseded review observation. */
     supersededAuditReason?: (assetId: string, observation: ReviewRecord | null) => string | undefined;
+    commitReuseQuarantine?: ReuseQuarantineCommit;
     onQuarantined?: (assetId: string, info: {
         negative: number;
         stale: number;

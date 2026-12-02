@@ -105,16 +105,26 @@ export function parseReviewRecord(value) {
     }
     const by = stringField(record, 'by');
     const reason = stringField(record, 'reason');
+    const identifiers = reviewIdentifiers(record, state, reason);
+    if (!identifiers)
+        return null;
+    return {
+        assetId, state, at, ...identifiers,
+        ...(by ? { by } : {}),
+        ...(reason ? { reason } : {}),
+    };
+}
+function reviewIdentifiers(record, state, reason) {
     const operationId = record['operationId'];
     if (operationId !== undefined && (typeof operationId !== 'string' || !/^[a-f0-9-]{36}$/.test(operationId)))
         return null;
+    const reuseAuditRevision = record['reuseAuditRevision'];
+    if (reuseAuditRevision !== undefined && (state !== 'quarantined' || !reason?.startsWith('reuse-prune:')
+        || typeof reuseAuditRevision !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(reuseAuditRevision)))
+        return null;
     return {
-        assetId,
-        state,
-        at,
         ...(operationId ? { operationId: operationId } : {}),
-        ...(by ? { by } : {}),
-        ...(reason ? { reason } : {}),
+        ...(reuseAuditRevision === undefined ? {} : { reuseAuditRevision }),
     };
 }
 export function parseAssetSyncRecord(value) {

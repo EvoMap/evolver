@@ -15,7 +15,7 @@ import { seatbeltIsolationAvailable } from './seatbeltSandbox.js';
 import { provideValidationDependencies } from './validationDependencies.js';
 // Keep the public helper available, but never scan an untrusted tree inside validation's daemon path.
 export { treeFingerprint } from './validationTreeFingerprint.js';
-export { normalizeObservedCheck } from './observedCheck.js';
+export { normalizeObservedCheck, rerunChecksOf } from './observedCheck.js';
 export { validationCommandRejection } from './validationCommandPolicy.js';
 let readOnlyIsolationAvailableCache;
 let readOnlyFilesystemIsolationAvailableCache;

@@ -2,6 +2,9 @@ import { ops } from '@evomap/evolver-core';
 import { type SelfUpdateFailureCode } from './failureCodes.js';
 import type { DurableSelfUpdateSession } from './transaction.js';
 type DownloadedArtifact = ops.DownloadedArtifact;
+export declare const APPLIED_VIA_SOURCES: readonly ["npm", "tarball", "binary"];
+export type AppliedVia = typeof APPLIED_VIA_SOURCES[number];
+export declare function isAppliedVia(value: unknown): value is AppliedVia;
 /** Structured outcome codes — reported to telemetry; the hub sees WHY an update did/didn't apply. */
 export type SelfUpdateOutcome = 'applied' | 'noop' | 'rejected_decision' | 'rejected_verification' | 'download_failed' | 'replace_failed' | 'restart_failed' | 'rollback_failed' | 'already_in_progress' | 'disabled';
 export interface SelfUpdateResult {
@@ -11,16 +14,8 @@ export interface SelfUpdateResult {
     failureCode?: SelfUpdateFailureCode;
     /** The version that was (or would have been) applied. */
     targetVersion?: string;
-    /**
-     * Which download path produced the staged binary: `'binary'` is the normal
-     * precompiled-asset happy path, `'tarball'` means the binary download failed
-     * and Channel 1b (release `.tar.gz`) fallback was used. The selected-artifact
-     * gate ran in BOTH cases, so apply-semantics are identical, but "tarball
-     * used in production" is a useful CDN/rate-limit signal for the hub.
-     * Persisted into `last_update.json` (lastUpdate.LastUpdatePayload.applied_via)
-     * on success so the hub can observe the channel directly.
-     */
-    appliedVia?: 'binary' | 'tarball';
+    /** `'npm'` is the per-platform npm binary package; `'tarball'` and `'binary'` are the GitHub release assets. */
+    appliedVia?: AppliedVia;
     /** Durable installs are not successful until the relaunched daemon completes startup health checks. */
     confirmationPending?: true;
     /** A bounded integrity warning from cleanup that did not change the primary update outcome. */
@@ -43,14 +38,8 @@ export interface DownloadResult {
     stagedPath: string;
     /** Exactly one selected artifact (bytes or precomputed sha256) for verification. */
     artifacts: readonly DownloadedArtifact[];
-    /**
-     * Which channel actually produced the staged bytes — defaults to `'binary'`
-     * when the precompiled asset succeeded, `'tarball'` when Channel 1b fallback
-     * (release `.tar.gz`) had to extract the binary. The executor threads this
-     * onto the SelfUpdateResult as `appliedVia` for telemetry. Optional so
-     * legacy/test seams without a notion of channels stay valid.
-     */
-    appliedVia?: 'binary' | 'tarball';
+    /** Which release asset produced the staged bytes; the executor reports it as `appliedVia`. */
+    appliedVia?: AppliedVia;
 }
 /**
  * Injected I/O seams. Defaults are NOT provided here — the proxy bin wires real implementations (degit/tarball

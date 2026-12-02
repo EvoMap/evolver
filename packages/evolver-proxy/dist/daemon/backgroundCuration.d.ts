@@ -33,6 +33,7 @@ export interface CurationDeps {
     hasSuccessfulReuse?: (assetId: string) => boolean;
     hasPendingReuseHold?: (assetId: string) => boolean;
     supersededAuditReason?: NonNullable<algo.AutoQuarantineOptions['supersededAuditReason']>;
+    commitReuseQuarantine?: assetstore.ReuseQuarantineCommit;
     onQuarantineFailed?: (assetId: string, attempt: algo.ReuseQuarantineAttempt) => void;
     onQuarantineObservationFailed?: (assetId: string) => void;
     onQuarantineSettled?: NonNullable<algo.AutoQuarantineOptions['onQuarantineSettled']>;

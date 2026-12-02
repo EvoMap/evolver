@@ -29,7 +29,7 @@ import { dirname, isAbsolute, join, parse as parsePath, relative, resolve as res
 import { assetstore, bootstrap as coreBootstrap, ops, util } from '@evomap/evolver-core';
 import { SELF_UPDATE_FAILURE_CODES } from './failureCodes.js';
 import { resolveSelfUpdatePublicKey } from './builtinKey.js';
-import { downloadGithubReleaseArtifact, releaseAssetName, resolveGithubReleaseManifest, } from './releaseBinary.js';
+import { downloadReleaseArtifact, releaseAssetName, resolveGithubReleaseManifest, } from './releaseBinary.js';
 import { preflightManagedStagedBinary } from './transaction.js';
 import { getCurrentVersion } from './version.js';
 import { looksLikeContainer, recentBootstrapFailure, recordBootstrapAttempt, resolveBootstrapStateDir, } from './bootstrap.js';
@@ -2379,7 +2379,7 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
     const rename = options.rename ?? ((from, to) => fsRename(from, to));
     const preflightFn = options.preflightFn
         ?? ((targetPath, expectedVersion) => preflightManagedStagedBinary(targetPath, expectedVersion, options.probe));
-    const downloadFn = options.downloadFn ?? downloadGithubReleaseArtifact;
+    const downloadFn = options.downloadFn ?? downloadReleaseArtifact;
     const verifyFn = options.verifyFn
         ?? ((manifest, downloaded, publicKey) => ops.verifySelectedManifestArtifact(manifest, downloaded, publicKey));
     const assertDirectoryTrust = options.assertDirectoryTrust

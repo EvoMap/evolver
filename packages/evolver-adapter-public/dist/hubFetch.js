@@ -83,6 +83,14 @@ export class HubClientError extends Error {
         this.name = 'HubClientError';
     }
 }
+export class HubServerError extends Error {
+    status;
+    constructor(status) {
+        super(`hub ${status}`);
+        this.status = status;
+        this.name = 'HubServerError';
+    }
+}
 // Only these statuses say the request itself can never be accepted. Every other 4xx (auth, credit,
 // routing, throttling, cancellation, gateway conditions) describes the moment and stays retryable.
 const TERMINAL_HUB_REJECTION_STATUSES = new Set([400, 409, 410, 413, 422]);
@@ -131,6 +139,7 @@ const LEGACY_BEARER_POST_PATHS = new Set([
     '/a2a/fetch',
     '/a2a/events/poll',
     '/a2a/mailbox/outbound',
+    '/a2a/bounty/from-miss',
     '/a2a/trigger-feedback',
     '/a2a/trigger-feedback/get',
 ]);
@@ -332,7 +341,7 @@ export class HubFetch {
                 throw new HubClientError(res.status, parsed.ok ? parsed.body : {}, retryAfterMs);
             }
             if (res.status >= 500)
-                throw new Error(`hub ${res.status}`);
+                throw new HubServerError(res.status);
             return { status: res.status, body: parsed.body };
         }
         finally {

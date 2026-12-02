@@ -60,6 +60,10 @@ export declare class HubClientError extends Error {
     readonly retryAfterMs?: number | undefined;
     constructor(status: number, body: unknown, retryAfterMs?: number | undefined);
 }
+export declare class HubServerError extends Error {
+    readonly status: number;
+    constructor(status: number);
+}
 export declare function isTerminalHubRejectionStatus(status: unknown): status is number;
 /**
  * A Hub verdict that resending the same request can never change. Auth failures, throttling, 5xx and

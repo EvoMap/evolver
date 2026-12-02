@@ -112,7 +112,7 @@ export interface MigrationOptions {
     assertStateDirectoryTrust?: (directory: string) => void;
     /** Sync test seam for canonical state-file ownership/ACL validation. */
     assertStateFileTrust?: (path: string) => void;
-    /** High-level seam: download leg (defaults to downloadGithubReleaseArtifact). */
+    /** High-level seam: download leg (defaults to downloadReleaseArtifact). */
     downloadFn?: (targetVersion: string, directive: ForceUpdateDirective, opts: ReleaseBinaryOptions) => Promise<DownloadResult>;
     /** High-level seam: manifest verification (defaults to ops.verifySelectedManifestArtifact). */
     verifyFn?: (manifest: unknown, downloaded: readonly DownloadedArtifact[], publicKey: string) => VerifyResult;

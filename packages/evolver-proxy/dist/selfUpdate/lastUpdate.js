@@ -1,4 +1,5 @@
 import { hub as hubNs, mailbox, ops } from '@evomap/evolver-core';
+import { isAppliedVia } from './executor.js';
 import { renderFailureError } from './failureCodes.js';
 const LAST_UPDATE_STATE_KEY = 'self_update:last_update';
 const FINISHED_AT_MIN_MS = 1_700_000_000_000;
@@ -200,7 +201,7 @@ function normalizeLastUpdate(value) {
         ...(typeof input['error'] === 'string' && input['error'].length > 0
             ? { error: clampString(hubNs.redactString(input['error']), LAST_UPDATE_ERROR_MAX) }
             : {}),
-        ...(appliedVia === 'binary' || appliedVia === 'tarball' ? { applied_via: appliedVia } : {}),
+        ...(isAppliedVia(appliedVia) ? { applied_via: appliedVia } : {}),
     };
 }
 function sameIdentity(a, b) {

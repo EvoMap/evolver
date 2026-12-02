@@ -29,4 +29,5 @@ export * from './reviewFilter.js';
 export * from './pendingSignals.js';
 export * from './seedGenes.js';
 export * from './localRecall.js';
+export { evaluateRecallDecision } from './recallDecision.js';
 export * from './projectFingerprint.js';

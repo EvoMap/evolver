@@ -9,6 +9,8 @@ export * from './auth/oauthHttpTransport.js';
 export * from './hubFetch.js';
 export * from './wireMap.js';
 export * from './hubCapability.js';
+export * from './bounties.js';
+export { isWinningBountyCapsule } from './bountyStatus.js';
 export * from './agentDirectory.js';
 export * from './antiAbuseTelemetry.js';
 export * from './offlinePermit.js';

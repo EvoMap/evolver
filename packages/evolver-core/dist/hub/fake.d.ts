@@ -24,6 +24,7 @@ export declare class FakeHubCapability implements HubCapability {
     }>;
     readonly auth: AuthProvider;
     agentDirectory?: import('./agentDirectory.js').AgentDirectoryCapability;
+    bounties?: import('./bountyFallback.js').BountyCapability;
     recipes?: import('./capability.js').RecipeCapability;
     nextPollAfterMs: number | undefined;
     constructor(opts?: FakeHubOptions);

@@ -169,6 +169,7 @@ export async function runCurationTick(deps) {
             skipAlreadyWithheld: true,
             ...(deps.hasSuccessfulReuse ? { hasSuccessfulReuse: deps.hasSuccessfulReuse } : {}),
             ...(deps.supersededAuditReason ? { supersededAuditReason: deps.supersededAuditReason } : {}),
+            ...(deps.commitReuseQuarantine ? { commitReuseQuarantine: deps.commitReuseQuarantine } : {}),
             ...(deps.onSuccessfulReuse ? { onSuccessfulReuse: deps.onSuccessfulReuse } : {}),
             ...(deps.onQuarantineSettled ? { onQuarantineSettled: deps.onQuarantineSettled } : {}),
             onUnresolvedCandidate: markSummaryIncomplete,

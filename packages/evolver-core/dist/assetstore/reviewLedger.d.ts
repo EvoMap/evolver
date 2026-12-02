@@ -8,7 +8,11 @@ export interface ReviewRecord {
     reason?: string;
     /** Historical experience identity; never part of the content-addressed Gene. */
     operationId?: string;
+    /** The staged audit attempt that wrote this reuse quarantine. */
+    reuseAuditRevision?: string;
 }
+/** Optionally commit one reuse-quarantine append while its review observation is locked. */
+export type ReuseQuarantineCommit = (assetId: string, expected: ReviewRecord | null, reason: string, append: (reuseAuditRevision?: string) => ReviewRecord) => ReviewRecord | null;
 /** The record in force per asset_id for an append-ordered history, with the same precedence the ledger applies. */
 export declare function resolveReviewHistory(history: readonly ReviewRecord[]): Map<string, ReviewRecord>;
 /**
@@ -51,7 +55,7 @@ export declare class ReviewLedger {
     /** Auto-promotion must never supersede a later review decision or a reuse-prune hold. */
     approveProbationIfCurrent(expected: ReviewRecord, by: string, reason: string): boolean;
     /** Write an automatic reuse decision only for the current review observation. */
-    quarantineReuseIfCurrent(assetId: string, expected: ReviewRecord | null, reason: string): ReviewRecord | null;
+    quarantineReuseIfCurrent(assetId: string, expected: ReviewRecord | null, reason: string, commit?: ReuseQuarantineCommit): ReviewRecord | null;
     /** Release only the unchanged automatic reuse quarantine presented to the operator. */
     approveReuseQuarantine(expected: ReviewRecord, by: string, reason: string): ReviewRecord;
     /** Explicit, audited rejection (who/why) — a reviewed terminal state that stays out of runs. */

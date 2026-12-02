@@ -64,6 +64,8 @@ interface NormalizedExecution {
     untrustedStatusClaim: boolean;
     hostObserved: boolean;
     hostObservedPassed: boolean;
+    /** A host-observed trace whose final check redaction blocked: neither a pass nor a failure. */
+    hostObservedUnproven: boolean;
     redactionBlocked: boolean;
     redactionReasons: ExecutionRedactionReason[];
 }

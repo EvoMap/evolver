@@ -30,4 +30,5 @@ export * from './reviewFilter.js';
 export * from './pendingSignals.js';
 export * from './seedGenes.js';
 export * from './localRecall.js';
+export { evaluateRecallDecision, type RecallDecisionVerification } from './recallDecision.js';
 export * from './projectFingerprint.js';

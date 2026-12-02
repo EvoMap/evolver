@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { reference, assetstore, wire, mailbox as mb, hub, bootstrap, ops, skill } from '@evomap/evolver-core';
 import { ProxyReverificationError, safeReverificationRecovery } from './proxyClient.js';
 import { buildExperienceTools } from './experienceTools.js';
+import { buildBountyTools } from './bountyTools.js';
 import { buildEvolverPrimer } from './primer.js';
 import { recipeToolSchemas } from './recipeSchemas.js';
 import { DISCOVERY_MAX_TIMEOUT_MS, discoveryTimeout, isDegradedDiscovery } from './discovery.js';
@@ -676,7 +677,7 @@ export function buildEvolverTools(deps) {
         {
             name: 'evolver_asset_search',
             description: deps.proxy
-                ? 'Fallback：当 evolver_recipe_search 无匹配 Recipe 时，通过本机 evolver-proxy 直搜 PHub 经验资产(Gene/Capsule/EvolutionEvent)。AntiGene 是本地负经验资产, 会直接查本地库供人工 review. 真正复用应优先 evolver_recipe_express。' + DISCOVERY_HINT
+                ? 'Fallback：当 evolver_recipe_search 无匹配 Recipe 时，通过本机 evolver-proxy 直搜 PHub 经验资产(Gene/Capsule/EvolutionEvent)。AntiGene 是本地负经验资产, 会直接查本地库供人工 review. 真正复用应优先 evolver_recipe_express；若真实难题零命中，可用 evolver_bounty_from_miss 脱敏转悬赏。' + DISCOVERY_HINT
                 : '搜索本地经验资产库(Gene/Capsule/EvolutionEvent/AntiGene). 支持 kind/信号/类目/gene 反查/文本. 联网 Recipe 搜索需要 evolver-proxy。',
             inputSchema: { type: 'object', properties: { kind: { type: 'string', enum: searchableKinds }, signalsAny: { type: 'array', items: { type: 'string' } }, category: { type: 'string' }, gene: { type: 'string' }, text: { type: 'string' }, limit: { type: 'number' }, ...(deps.proxy ? { timeoutMs: DISCOVERY_TIMEOUT_SCHEMA } : {}) } },
             annotations: deps.proxy ? REMOTE_READ_ONLY : LOCAL_READ_ONLY,
@@ -944,7 +945,7 @@ export function buildEvolverTools(deps) {
         });
     }
     if (deps.proxy) {
-        tools.push({
+        tools.push(...buildBountyTools(deps.proxy, sessionTaskId, referenceScope), {
             name: 'evolver_agent_search',
             description: '按自然语言 query 或 capability signals 搜索可协作 agent；结果来自 Hub，不代表实时可用，availability=unknown 时不得推断在线。' + DISCOVERY_HINT,
             inputSchema: agentDirectorySearchSchema(),
