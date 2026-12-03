@@ -2,29 +2,71 @@ name: sync-issue-to-private
 
 on:
   issues:
-    types: [opened]
+    types: [opened, closed, reopened]
+  issue_comment:
+    types: [created]
 
 permissions: {}
 
 jobs:
   mirror:
+    if: github.event_name == 'issues' || github.event.issue.pull_request == null
     runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PRIVATE_ISSUES_TOKEN }}
+      PRIVATE_REPO: EvoMap/evolver-v2-private-dev
+      EVENT_NAME: ${{ github.event_name }}
+      EVENT_ACTION: ${{ github.event.action }}
+      SRC_NUMBER: ${{ github.event.issue.number }}
+      SRC_TITLE: ${{ github.event.issue.title }}
+      SRC_BODY: ${{ github.event.issue.body }}
+      SRC_URL: ${{ github.event.issue.html_url }}
+      SRC_AUTHOR: ${{ github.event.issue.user.login }}
+      SRC_STATE_REASON: ${{ github.event.issue.state_reason }}
+      COMMENT_BODY: ${{ github.event.comment.body }}
+      COMMENT_URL: ${{ github.event.comment.html_url }}
+      COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
     steps:
-      - name: Create mirror issue in private repo
-        env:
-          GH_TOKEN: ${{ secrets.PRIVATE_ISSUES_TOKEN }}
-          SRC_NUMBER: ${{ github.event.issue.number }}
-          SRC_TITLE: ${{ github.event.issue.title }}
-          SRC_BODY: ${{ github.event.issue.body }}
-          SRC_URL: ${{ github.event.issue.html_url }}
-          SRC_AUTHOR: ${{ github.event.issue.user.login }}
+      - name: Mirror issue event to private repo
         run: |
+          mirror_number() {
+            local prefix="[evolver#${SRC_NUMBER}] "
+            for _ in 1 2 3 4 5 6; do
+              local found
+              found="$(gh issue list --repo "$PRIVATE_REPO" --state all \
+                --search "\"[evolver#${SRC_NUMBER}]\" in:title" \
+                --json number,title \
+                --jq "[.[] | select(.title | startswith(\"${prefix}\"))][0].number // empty")"
+              if [ -n "$found" ]; then echo "$found"; return 0; fi
+              sleep 5
+            done
+            echo "mirror issue for evolver#${SRC_NUMBER} not found" >&2
+            return 1
+          }
+
           body_file="$(mktemp)"
-          {
-            printf 'Mirrored from %s (opened by %s)\n\n---\n\n' "$SRC_URL" "$SRC_AUTHOR"
-            printf '%s\n' "$SRC_BODY"
-          } > "$body_file"
-          gh issue create \
-            --repo EvoMap/evolver-v2-private-dev \
-            --title "[evolver#${SRC_NUMBER}] ${SRC_TITLE}" \
-            --body-file "$body_file"
+
+          if [ "$EVENT_NAME" = "issues" ] && [ "$EVENT_ACTION" = "opened" ]; then
+            {
+              printf 'Mirrored from %s (opened by %s)\n\n---\n\n' "$SRC_URL" "$SRC_AUTHOR"
+              printf '%s\n' "$SRC_BODY"
+            } > "$body_file"
+            gh issue create --repo "$PRIVATE_REPO" \
+              --title "[evolver#${SRC_NUMBER}] ${SRC_TITLE}" \
+              --body-file "$body_file"
+          elif [ "$EVENT_NAME" = "issue_comment" ]; then
+            number="$(mirror_number)"
+            {
+              printf 'Comment by %s: %s\n\n---\n\n' "$COMMENT_AUTHOR" "$COMMENT_URL"
+              printf '%s\n' "$COMMENT_BODY"
+            } > "$body_file"
+            gh issue comment "$number" --repo "$PRIVATE_REPO" --body-file "$body_file"
+          elif [ "$EVENT_ACTION" = "closed" ]; then
+            number="$(mirror_number)"
+            reason="completed"
+            [ "$SRC_STATE_REASON" = "not_planned" ] && reason="not planned"
+            gh issue close "$number" --repo "$PRIVATE_REPO" --reason "$reason"
+          elif [ "$EVENT_ACTION" = "reopened" ]; then
+            number="$(mirror_number)"
+            gh issue reopen "$number" --repo "$PRIVATE_REPO"
+          fi
