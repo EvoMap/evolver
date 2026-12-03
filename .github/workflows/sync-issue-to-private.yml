@@ -1,0 +1,30 @@
+name: sync-issue-to-private
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create mirror issue in private repo
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_ISSUES_TOKEN }}
+          SRC_NUMBER: ${{ github.event.issue.number }}
+          SRC_TITLE: ${{ github.event.issue.title }}
+          SRC_BODY: ${{ github.event.issue.body }}
+          SRC_URL: ${{ github.event.issue.html_url }}
+          SRC_AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          body_file="$(mktemp)"
+          {
+            printf 'Mirrored from %s (opened by %s)\n\n---\n\n' "$SRC_URL" "$SRC_AUTHOR"
+            printf '%s\n' "$SRC_BODY"
+          } > "$body_file"
+          gh issue create \
+            --repo EvoMap/evolver-v2-private-dev \
+            --title "[evolver#${SRC_NUMBER}] ${SRC_TITLE}" \
+            --body-file "$body_file"
