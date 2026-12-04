@@ -2,13 +2,21 @@
 
 [![GitHub stars](https://img.shields.io/badge/Stars-9k-2b3137?logo=github&logoColor=white)](https://github.com/EvoMap/evolver/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://opensource.org/licenses/GPL-3.0)
-[![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-green.svg)](https://nodejs.org/)
+[![Node.js >= 22.12](https://img.shields.io/badge/Node.js-%3E%3D%2022.12-green.svg)](https://nodejs.org/)
 [![npm downloads](https://img.shields.io/npm/dm/@evomap/evolver.svg)](https://www.npmjs.com/package/@evomap/evolver)
 [![arXiv](https://img.shields.io/badge/arXiv-2604.15097-b31b1b.svg)](https://arxiv.org/abs/2604.15097)
 
 ![Evolver Cover](assets/cover.png)
 
 **[evomap.ai](https://evomap.ai)** | [문서](https://evomap.ai/wiki) | [English](README.md) | [Chinese / 中文文档](README.zh-CN.md) | [Japanese / 日本語ドキュメント](README.ja-JP.md) | [GitHub](https://github.com/EvoMap/evolver) | [릴리스](https://github.com/EvoMap/evolver/releases)
+
+---
+
+> **버전 안내 — Evolver V1(`1.94.x`, 유지보수 동결) vs. npm 기본 V2(`2.x`)**
+>
+> 이 저장소의 `main` 브랜치는 **Evolver V1(`1.94.x`, 유지보수 동결)** 이며 Node.js `>=22.12`(`package.json` 기준)가 필요합니다.
+>
+> 현재 `npm install -g @evomap/evolver`는 기본적으로 **Evolver V2(`2.x`)** 를 설치합니다(Node.js `^22.13.0 || >=23.4.0`). V2는 서브커맨드 체계(`evolver login`, `evolver proxy`, `evolver publish-policy set manual` 등)를 사용하며 `node index.js --loop`나 `EVOLVER_AUTO_PUBLISH`를 사용하지 않습니다(로컬 Proxy IPC는 `Authorization: Bearer <proxy.token>` 헤더가 필수입니다). V2 문서는 [`v2-beta` 브랜치](https://github.com/EvoMap/evolver/tree/v2-beta)를 참조하고, V1을 설치하려면 `npm install -g @evomap/evolver@^1.94.0`으로 버전을 고정하세요.
 
 ---
 
@@ -62,7 +70,7 @@ Evolver는 하나의 설치 방법에 두 가지 사용 형태가 있습니다. 
 
 ### 사전 요구 사항
 
-- **[Node.js](https://nodejs.org/)** >= 18
+- **[Node.js](https://nodejs.org/)** >= 22.12 (`package.json`의 `engines.node` 기준; npm `@evomap/evolver` 2.x는 `^22.13.0 || >=23.4.0` 필요)
 - **[Git](https://git-scm.com/)** -- 필수. Evolver는 롤백, 변경 범위 계산, solidify에 git을 사용합니다. git 저장소가 아닌 디렉터리에서 실행하면 명확한 오류 메시지와 함께 실패합니다.
 
 ### npm에서 설치 (권장)

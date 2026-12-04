@@ -2,13 +2,21 @@
 
 [![GitHub stars](https://img.shields.io/badge/Stars-9k-2b3137?logo=github&logoColor=white)](https://github.com/EvoMap/evolver/stargazers)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](https://opensource.org/licenses/GPL-3.0)
-[![Node.js >= 18](https://img.shields.io/badge/Node.js-%3E%3D%2018-green.svg)](https://nodejs.org/)
+[![Node.js >= 22.12](https://img.shields.io/badge/Node.js-%3E%3D%2022.12-green.svg)](https://nodejs.org/)
 [![npm downloads](https://img.shields.io/npm/dm/@evomap/evolver.svg)](https://www.npmjs.com/package/@evomap/evolver)
 [![arXiv](https://img.shields.io/badge/arXiv-2604.15097-b31b1b.svg)](https://arxiv.org/abs/2604.15097)
 
 ![Evolver Cover](assets/cover.png)
 
 **[evomap.ai](https://evomap.ai)** | [ドキュメント](https://evomap.ai/wiki) | [English](README.md) | [中文文档](README.zh-CN.md) | [한국어 문서](README.ko-KR.md) | [GitHub](https://github.com/EvoMap/evolver) | [リリース](https://github.com/EvoMap/evolver/releases)
+
+---
+
+> **バージョンに関する重要なお知らせ — Evolver V1（`1.94.x`、メンテナンス凍結）と npm デフォルト V2（`2.x`）**
+>
+> 本リポジトリの `main` ブランチは **Evolver V1（`1.94.x`、メンテナンス凍結）** であり、Node.js `>=22.12`（`package.json` 準拠）が必要です。
+>
+> 現在 `npm install -g @evomap/evolver` を実行すると、デフォルトで **Evolver V2（`2.x`）** がインストールされます（Node.js `^22.13.0 || >=23.4.0`）。V2 はサブコマンド体系（`evolver login`、`evolver proxy`、`evolver publish-policy set manual` など）を採用しており、`node index.js --loop` や `EVOLVER_AUTO_PUBLISH` は使用しません（ローカル Proxy IPC は `Authorization: Bearer <proxy.token>` が必須です）。V2 の詳細は [`v2-beta` ブランチ](https://github.com/EvoMap/evolver/tree/v2-beta) を参照し、V1 をインストールする場合は `npm install -g @evomap/evolver@^1.94.0` を指定してください。
 
 ---
 
@@ -63,7 +71,7 @@ Evolver のインストール方法は 1 つですが、使い方は 2 種類あ
 
 ### 前提条件
 
-- **[Node.js](https://nodejs.org/)** >= 18
+- **[Node.js](https://nodejs.org/)** >= 22.12（`package.json` の `engines.node` に準拠。npm `@evomap/evolver` 2.x は `^22.13.0 || >=23.4.0`）
 - **[Git](https://git-scm.com/)** -- 必須。Evolverはロールバック、影響範囲の算出、solidifyにgitを使用します。git管理外のディレクトリで実行すると、明確なエラーメッセージが表示されます。
 
 ### npm からインストール（推奨）
