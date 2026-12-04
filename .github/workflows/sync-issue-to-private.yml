@@ -28,6 +28,7 @@ jobs:
       COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
     steps:
       - name: Mirror issue event to private repo
+        id: mirror
         run: |
           mirror_number() {
             local prefix="[evolver#${SRC_NUMBER}] "
@@ -51,9 +52,10 @@ jobs:
               printf 'Mirrored from %s (opened by %s)\n\n---\n\n' "$SRC_URL" "$SRC_AUTHOR"
               printf '%s\n' "$SRC_BODY"
             } > "$body_file"
-            gh issue create --repo "$PRIVATE_REPO" \
+            mirror_url="$(gh issue create --repo "$PRIVATE_REPO" \
               --title "[evolver#${SRC_NUMBER}] ${SRC_TITLE}" \
-              --body-file "$body_file"
+              --body-file "$body_file")"
+            echo "url=${mirror_url}" >> "$GITHUB_OUTPUT"
           elif [ "$EVENT_NAME" = "issue_comment" ]; then
             number="$(mirror_number)"
             {
@@ -70,3 +72,39 @@ jobs:
             number="$(mirror_number)"
             gh issue reopen "$number" --repo "$PRIVATE_REPO"
           fi
+
+      - name: Notify EvoOps group with issue card
+        if: always() && github.event_name == 'issues' && github.event.action == 'opened'
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_EVOOPS_WEBHOOK }}
+          MIRROR_URL: ${{ steps.mirror.outputs.url }}
+        run: |
+          payload="$(jq -n \
+            --arg number "$SRC_NUMBER" \
+            --arg title "$SRC_TITLE" \
+            --arg author "$SRC_AUTHOR" \
+            --arg url "$SRC_URL" \
+            --arg mirror "$MIRROR_URL" \
+            --arg body "$SRC_BODY" \
+            '
+            def excerpt: if ($body | length) == 0 then "(无描述)" elif ($body | length) > 300 then $body[0:300] + "…" else $body end;
+            def button($text; $link; $type): {tag: "button", type: $type, url: $link, text: {tag: "plain_text", content: $text}};
+            {
+              msg_type: "interactive",
+              card: {
+                config: {wide_screen_mode: true},
+                header: {template: "blue", title: {tag: "plain_text", content: "evolver 新 issue #\($number)"}},
+                elements: [
+                  {tag: "div", text: {tag: "plain_text", content: $title}},
+                  {tag: "div", fields: [
+                    {is_short: true, text: {tag: "plain_text", content: "提交者：\($author)"}},
+                    {is_short: true, text: {tag: "plain_text", content: (if $mirror == "" then "v2 镜像：创建失败" else "v2 镜像：已创建" end)}}
+                  ]},
+                  {tag: "hr"},
+                  {tag: "div", text: {tag: "plain_text", content: excerpt}},
+                  {tag: "action", actions: ([button("查看公开 issue"; $url; "default")] + (if $mirror == "" then [] else [button("查看 v2 镜像 issue"; $mirror; "primary")] end))}
+                ]
+              }
+            }')"
+          response="$(curl -sS -X POST -H 'Content-Type: application/json' -d "$payload" "$FEISHU_WEBHOOK_URL")"
+          echo "$response" | jq -e '.code == 0' > /dev/null
