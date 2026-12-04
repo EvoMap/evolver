@@ -14,8 +14,27 @@ env:
   ISSUE_NUMBER: ${{ github.event.issue.number }}
 
 jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - id: check
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          AGENT_PR_TOKEN: ${{ secrets.AGENT_PR_TOKEN }}
+        run: |
+          if [ -n "$ANTHROPIC_API_KEY" ] && [ -n "$AGENT_PR_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::issue-agent skipped: ANTHROPIC_API_KEY or AGENT_PR_TOKEN is not configured"
+          fi
+
   triage:
-    if: github.event.issue.user.type != 'Bot'
+    needs: preflight
+    if: needs.preflight.outputs.ready == 'true' && github.event.issue.user.type != 'Bot'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -243,8 +262,8 @@ jobs:
           echo "pr_url=${pr_url}" >> "$GITHUB_OUTPUT"
 
   route:
-    needs: [triage, fix, open-pr]
-    if: always() && github.event.issue.user.type != 'Bot'
+    needs: [preflight, triage, fix, open-pr]
+    if: always() && needs.preflight.outputs.ready == 'true' && github.event.issue.user.type != 'Bot'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
