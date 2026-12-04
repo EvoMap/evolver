@@ -1,0 +1,63 @@
+name: publish-agent-reply
+
+on:
+  issues:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.event.label.name == 'publish-reply'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+      PRIVATE_REPO: EvoMap/evolver-v2-private-dev
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Publish the approved draft to the public issue
+        env:
+          PRIVATE_TOKEN: ${{ secrets.PRIVATE_ISSUES_TOKEN }}
+          PUBLIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_EVOOPS_WEBHOOK }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ALREADY_REPLIED: ${{ contains(github.event.issue.labels.*.name, 'agent-replied') }}
+        run: |
+          public() { GH_TOKEN="$PUBLIC_TOKEN" gh "$@"; }
+          private() { GH_TOKEN="$PRIVATE_TOKEN" gh "$@"; }
+          notify() {
+            jq -n --arg text "$1" '{msg_type: "text", content: {text: $text}}' \
+              | curl -sS -X POST -H 'Content-Type: application/json' -d @- "$FEISHU_WEBHOOK_URL" > /dev/null
+          }
+
+          public issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label publish-reply
+
+          if [ "$ALREADY_REPLIED" = "true" ]; then
+            notify "evolver #${ISSUE_NUMBER} 已经发布过 agent 回复，本次 publish-reply 标签被忽略。${ISSUE_URL}"
+            exit 0
+          fi
+
+          mirror_number="$(GH_TOKEN="$PRIVATE_TOKEN" bash .github/scripts/mirror-issue-number.sh "$ISSUE_NUMBER")"
+          draft="$(private issue view "$mirror_number" --repo "$PRIVATE_REPO" --json comments \
+            --jq '[.comments[] | select(.body | contains("<!-- agent-reply-draft -->"))] | last | .body // empty')"
+
+          if [ -z "$draft" ]; then
+            notify "evolver #${ISSUE_NUMBER} 打了 publish-reply，但 v2 镜像里没有 agent 回复草稿，未发布。${ISSUE_URL}"
+            exit 1
+          fi
+
+          {
+            printf '%s\n' "$draft" | sed '/<!-- agent-reply-draft -->/d'
+            printf '\n---\n此回复由 AI 起草，并经维护者确认后发布。\n'
+          } > "$RUNNER_TEMP/reply.md"
+
+          public issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/reply.md"
+          public issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label agent-replied
+          notify "evolver #${ISSUE_NUMBER} 的 agent 回复已发布。${ISSUE_URL}"
