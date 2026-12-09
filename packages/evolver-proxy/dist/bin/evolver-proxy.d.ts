@@ -1,5 +1,5 @@
 #!/usr/bin/env -S node --
-import { hub as hubNs, mailbox } from '@evomap/evolver-core';
+import { assetstore, hub as hubNs, mailbox } from '@evomap/evolver-core';
 import { PrivateNodeCredentialStore } from '../private/nodeCredentialStore.js';
 import { type ProxyStopSignalSource } from './proxyStopSignal.js';
 import { loadEnvFileFromEnv } from './envFile.js';
@@ -72,6 +72,7 @@ export interface ProxyCliPathOptions {
     store?: string;
     settings?: string;
     envFile?: string;
+    requirePublishPolicy?: assetstore.RequiredPublishPolicy;
     help: boolean;
 }
 export declare function parseProxyCliPathOptions(argv: readonly string[]): ProxyCliPathOptions;

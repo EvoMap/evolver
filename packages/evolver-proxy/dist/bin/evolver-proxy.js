@@ -4,7 +4,7 @@ import { readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { bootstrap as coreBootstrap, daemon, events, exec as execCore, hub as hubNs, mailbox, util, verify } from '@evomap/evolver-core';
+import { assetstore, bootstrap as coreBootstrap, daemon, events, exec as execCore, hub as hubNs, mailbox, util, verify } from '@evomap/evolver-core';
 import { AtpHubClient, connectPublicHub, globalFetchLike, isNodeSecret, parseNodeSecretVersion } from '@evomap/evolver-adapter-public';
 import { ProxyDaemon } from '../daemon/proxyDaemon.js';
 import { resolveHubMode, resolveHubUrl } from '../daemon/selectHub.js';
@@ -377,6 +377,9 @@ export function proxyUsage(command = 'evolver-proxy') {
         '  --store <path>       Mailbox store path (EVOLVER_PROXY_STORE)',
         '  --settings <path>    Proxy settings file (EVOLVER_PROXY_SETTINGS_FILE)',
         '  --env-file <path>    Environment file (EVOLVER_ENV_FILE)',
+        '  --require-publish-policy manual',
+        '                       Refuse to start unless the publish policy is manual, and never publish in the background',
+        '                       for the life of this process (EVOLVER_REQUIRE_PUBLISH_POLICY=manual)',
         '  -h, --help           Show this help',
         '',
         'Required for public mode:',
@@ -406,8 +409,11 @@ const PROXY_PATH_FLAGS = new Map([
 ]);
 export function parseProxyCliPathOptions(argv) {
     const options = { help: false };
-    for (let index = 0; index < argv.length; index += 1) {
-        const arg = argv[index];
+    const { rest: args, required } = assetstore.takeRequirePublishPolicyFlag(argv);
+    if (required)
+        options.requirePublishPolicy = required;
+    for (let index = 0; index < args.length; index += 1) {
+        const arg = args[index];
         if (arg === '--help' || arg === '-h') {
             options.help = true;
             continue;
@@ -416,7 +422,7 @@ export function parseProxyCliPathOptions(argv) {
         const flag = equalsIndex >= 0 ? arg.slice(0, equalsIndex) : arg;
         const key = PROXY_PATH_FLAGS.get(flag);
         if (key) {
-            const value = equalsIndex >= 0 ? arg.slice(equalsIndex + 1) : argv[++index];
+            const value = equalsIndex >= 0 ? arg.slice(equalsIndex + 1) : args[++index];
             if (!value?.trim() || (equalsIndex < 0 && value.startsWith('-'))) {
                 throw new Error(`${flag} requires a path`);
             }
@@ -455,6 +461,9 @@ function applyProxyCliPathOptions(options, env) {
         env['EVOLVER_PROXY_STORE'] = options.store;
     if (options.settings)
         env['EVOLVER_PROXY_SETTINGS_FILE'] = options.settings;
+    // Carried by env so a re-executed child (self-update recovery) keeps the requirement the flag set.
+    if (options.requirePublishPolicy)
+        env[assetstore.REQUIRE_PUBLISH_POLICY_ENV] = options.requirePublishPolicy;
 }
 export async function runProxyCli(options = {}) {
     const argv = options.argv ?? process.argv.slice(2);
@@ -706,6 +715,7 @@ export function createProxyDaemonDeps(options) {
     const publishExecutionVerifier = configuredRootVerifier(env, verifierFactory);
     const hubAuthFailurePolicy = resolveHubAuthFailurePolicy(env);
     const triggerFeedback = options.triggerFeedback ?? execCore.createTriggerFeedbackLocalFacade(env);
+    const requirePublishPolicy = assetstore.resolveRequiredPublishPolicy(env);
     return {
         ...(triggerFeedback ? { triggerFeedback } : {}),
         hub: options.runtime.hub,
@@ -717,6 +727,7 @@ export function createProxyDaemonDeps(options) {
         store: options.store,
         // The node's one local asset pool, shared with the CLI: distillations persist into it and every recall reads it.
         assetStoreDir: events.assetsDir(env),
+        ...(requirePublishPolicy ? { requirePublishPolicy } : {}),
         ipcToken: options.ipcToken,
         ...(options.ipcPort !== undefined ? { ipcPort: options.ipcPort } : {}),
         ...(options.runtime.atp ? {

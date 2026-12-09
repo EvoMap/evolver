@@ -12,6 +12,7 @@ import { protectedAuditConfigured, protectedAuditRpc, protectedAuditRpcSync } fr
 import { acquireLock, releaseLock, LockReleaseError } from '../util/fileLock.js';
 import { GENE_CONTEXT_DELIVERY_EVENT, GENE_CONTEXT_OBSERVATION_EVENT, readGeneContextDeliveryReceipt, geneContextDeliveryIdentity } from './geneContextDelivery.js';
 import { builtInContextObservationDispatch, durableObservationIntents, resetObservationAcknowledgements, settleContextObservation } from './contextObservationSettlement.js';
+import { sameDurableIdentity } from '../util/durableJournal.js';
 const hash = (value) => createHash('sha256').update(value).digest('hex');
 const SEGMENT = /^root-events-\d{16}-\d{16}\.jsonl$/;
 const DEFAULT_BYTES = 512 * 1024;
@@ -227,7 +228,7 @@ export class GeneContextObservationIndex {
                 assertOpenedRegularAssetFile(fd, path);
                 if (!stat.isFile() || stat.nlink !== 1)
                     throw new Error('unsafe_context_history');
-                const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+                const identity = `${stat.ino}:${stat.birthtimeMs}`;
                 this.historyIdentities.set(path, { identity, size: stat.size, mtimeMs: stat.mtimeMs });
                 const row = this.db.prepare('SELECT state FROM context_cursors WHERE path=?').get(path);
                 const cursor = row ? JSON.parse(row.state) : { identity, offset: 0, head: '', tail: '', dropping: false };
@@ -235,11 +236,11 @@ export class GeneContextObservationIndex {
                 const priorIssue = this.db.prepare('SELECT reason FROM context_issues WHERE path=?').get(path);
                 if (priorIssue?.reason === 'history_gap' && cursor.blockedSeq === undefined)
                     return rebuild();
-                if (cursor.identity !== identity || cursor.offset > stat.size)
+                if (!sameDurableIdentity(cursor.identity, identity) || cursor.offset > stat.size)
                     return rebuild();
                 // Immutable archive segments need no repeated reads. Active files require boundary fingerprints to
                 // recognize same-inode truncate+regrow, not just a smaller size or a rename.
-                if (path !== this.eventsPath && cursor.identity === identity && cursor.offset === stat.size
+                if (path !== this.eventsPath && sameDurableIdentity(cursor.identity, identity) && cursor.offset === stat.size
                     && cursor.size === stat.size && cursor.mtimeMs === stat.mtimeMs && !cursor.dropping && cursor.blockedSeq === undefined)
                     continue;
                 const read = (position, length) => {
@@ -254,7 +255,7 @@ export class GeneContextObservationIndex {
                         break;
                     }
                     const length = Math.min(PROBE_BYTES, cursor.offset);
-                    const matches = cursor.identity === identity && cursor.offset <= stat.size
+                    const matches = sameDurableIdentity(cursor.identity, identity) && cursor.offset <= stat.size
                         && !(cursor.size === stat.size && cursor.mtimeMs !== stat.mtimeMs)
                         && hash(read(0, length)) === cursor.head
                         && hash(read(cursor.offset - length, length)) === cursor.tail;
@@ -423,7 +424,7 @@ export class GeneContextObservationIndex {
                 try {
                     const stat = fstatSync(fd);
                     assertOpenedRegularAssetFile(fd, path);
-                    if (!stat.isFile() || stat.nlink !== 1 || `${stat.dev}:${stat.ino}:${stat.birthtimeMs}` !== prior.identity)
+                    if (!stat.isFile() || stat.nlink !== 1 || `${stat.ino}:${stat.birthtimeMs}` !== prior.identity)
                         throw new Error('unsafe_context_history');
                     if (stat.size !== prior.size || stat.mtimeMs !== prior.mtimeMs)
                         changed = true;

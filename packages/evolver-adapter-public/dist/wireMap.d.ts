@@ -21,8 +21,9 @@ export type AtpRetryClass = 'permanent' | 'cooldown' | 'recoverable';
  *                hammers the economic endpoint, so a loop consumer MUST back off before retrying.
  *  - recoverable: environment-recoverable, retry-later is correct — 402 credit top-up / 403 node rebind, and
  *                5xx / network (status 0) server-side blips.
- * A one-shot caller (publishRespToReceipt) renders ALL non-2xx as `terminal: true` regardless of class — it
- * does not auto-retry, the human re-acts. A LOOP caller (atpAutoDeliver) applies the class: permanent → give up,
+ * A one-shot caller (publishRespToReceipt) renders every non-2xx but 426 as `terminal: true` — it does not
+ * auto-retry, the human re-acts; a 426 refuses this build, and the Proxy must resend the same bundle once the node
+ * is upgraded instead of replaying a cached refusal. A LOOP caller (atpAutoDeliver) applies the class: permanent → give up,
  * cooldown → backoff, recoverable → retry next tick. Same map, different retry policy per caller.
  */
 export declare function atpRetryClass(status: number): AtpRetryClass;

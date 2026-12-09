@@ -1,6 +1,7 @@
 import { fullLeakCheck, sanitizeBundle } from '../hub/sanitize.js';
+import { isProjectBoundGene } from '../hub/projectScope.js';
 import { GENE_HINT_FIELDS, computeAssetId, stripGeneHints } from '../wire/index.js';
-const LOCAL_CONTEXT_FIELDS = ['project_notes', 'project_fingerprint'];
+const LOCAL_CONTEXT_FIELDS = ['project_notes', 'project_fingerprint', 'evidence'];
 const isRecord = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
 function withId(asset) {
     const { asset_id: _old, ...body } = asset;
@@ -65,6 +66,9 @@ function blockingLeaks(prefixes, assets, bundleLeaks, env) {
  * applied, content ids recomputed and the Capsule rebound to the final Gene id. Leaks are located by field.
  */
 export function preparePublication(gene, capsule, keep, env) {
+    if (isProjectBoundGene(gene)) {
+        return { assets: [], removed: [], leaks: [{ kind: 'project_bound_asset', path: 'gene.epigenetic_marks' }], blocked: true };
+    }
     const removed = GENE_HINT_FIELDS.filter((field) => gene[field] !== undefined).map((field) => `gene.${field}`);
     const wireGene = withId(stripGeneHints(gene));
     const references = new Set([gene.asset_id, wireGene.asset_id, String(gene['id'] ?? '')].filter(Boolean));

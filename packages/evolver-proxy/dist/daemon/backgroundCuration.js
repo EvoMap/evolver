@@ -208,12 +208,13 @@ export async function runCurationTick(deps) {
     return { ...base, attempted: { geneAssetId: candidate.context.geneAssetId, result } };
 }
 /** Why promoted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
-export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto') {
+export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto', required) {
     const all = contexts.list();
     const latest = all.filter((context) => context.lastAttempt)
         .sort((a, b) => (b.lastAttempt.at).localeCompare(a.lastAttempt.at))[0];
     return {
         publish_policy: publishMode,
+        ...(required ? { publish_policy_required: required } : {}),
         publish_verifier: verifierAvailable ? 'available' : 'unavailable',
         ...(verifierAvailable ? {} : { publish_verifier_reason: 'read_only_isolation_unavailable' }),
         awaiting_verification: all.filter((context) => awaitsVerification(context) && review.get(context.geneAssetId)?.state === 'approved').length,

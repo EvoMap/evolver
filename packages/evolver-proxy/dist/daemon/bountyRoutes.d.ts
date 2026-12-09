@@ -1,10 +1,14 @@
 import { hub as hubNs, mailbox, reference } from '@evomap/evolver-core';
+import type { BountyConsent } from './bountyConsent.js';
 export interface BountyRouteDeps {
     hub: hubNs.HubCapability;
     hubMode: 'public' | 'private' | undefined;
     shadowMode: boolean;
     referenceScope: reference.ReferenceScope | undefined;
     budget: hubNs.BountyBudgetGuard;
+    consent: BountyConsent;
+    ipcToken: string;
+    nodeId: () => string | undefined;
     sanitizeEnv: Record<string, string | undefined>;
     now: () => number;
     hubAuthFailed: () => boolean;

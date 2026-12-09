@@ -46,3 +46,17 @@ export interface LlmRunnerDeps {
  * tool names to allowlist, because the tools are the three defined above.
  */
 export declare function makeLlmHeadlessRunner(_opts?: AgentRunnerOptions, deps?: LlmRunnerDeps): AgentRunner;
+interface AdvisoryCompletionOptions {
+    signal: AbortSignal;
+    seed?: number;
+    temperature?: number;
+    maxOutputTokens?: number;
+}
+/** Request a single advisory answer without giving the provider tools or workspace authority. */
+export declare function completeAdvisoryText(config: LlmRunnerConfig, text: string, options: AdvisoryCompletionOptions, fetchFn?: FetchLike): Promise<{
+    answer: string;
+    usage: {
+        input_tokens: number;
+        output_tokens: number;
+    } | null;
+}>;

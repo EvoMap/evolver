@@ -1,11 +1,11 @@
 {
   "package": "@evomap/evolver",
-  "version": "2.0.59",
+  "version": "2.0.60",
   "channel": "latest",
   "publicRepo": "EvoMap/evolver",
   "publicBranch": "v2-beta",
-  "releaseTag": "v2.0.59",
-  "releaseTitle": "Evolver v2 v2.0.59",
+  "releaseTag": "v2.0.60",
+  "releaseTitle": "Evolver v2 v2.0.60",
   "prerelease": false,
   "obfuscate": [
     "packages/evolver-core/dist/algo",

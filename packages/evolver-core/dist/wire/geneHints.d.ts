@@ -66,6 +66,19 @@ export interface GenerationMeta {
     overcame_errors?: string[];
     /** Content ids of the assets the source session reused: the lineage edge from those assets to this Gene. */
     reused_asset_ids?: string[];
+    atomic_point?: AtomicPointMeta;
+}
+/** What an atomic knowledge point keeps beside its Gene fields: the tool it is about, its trigger and the admission screen's findings. */
+export interface AtomicPointMeta {
+    version: string;
+    surface: string;
+    trigger: string;
+    /** Share of the trigger-only baseline answers that missed the point; absent for a project-bound point, which is never screened. */
+    novelty_score?: number;
+    failure_signature?: {
+        check: string;
+        codes: string[];
+    };
 }
 /** Keeps the well-formed content ids, first occurrence first, up to the cap; anything else is dropped, never fatal. */
 export declare function normalizeReusedAssetIds(raw: unknown): string[];
@@ -141,7 +154,7 @@ export declare function normalizeRoutingHint(raw: unknown): GeneRoutingHint | nu
 export declare function normalizeToolPolicy(raw: unknown): GeneToolPolicy | null;
 /**
  * Normalize an arbitrary generation_meta fragment to a strict { source, quality_score?, quality_heuristics?,
- * overcame_errors?, reused_asset_ids? } object, or null. Lossy (mirrors normalizeRoutingHint / normalizeToolPolicy): unknown source
+ * overcame_errors?, reused_asset_ids?, atomic_point? } object, or null. Lossy (mirrors normalizeRoutingHint / normalizeToolPolicy): unknown source
  * values are dropped (the whole block collapses to null — a generation_meta with no recognized source carries no
  * usable provenance signal); quality_score is clamped to [0,1]; heuristics keeps only its numeric/boolean fields;
  * overcame_errors keeps only non-empty strings. A block with a valid source but all-else-empty still survives (source

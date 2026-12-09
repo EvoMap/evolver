@@ -1,7 +1,7 @@
 import { hub, reference } from '@evomap/evolver-core';
 const REMOTE_READ_ONLY = Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true });
 const REMOTE_WRITE = Object.freeze({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
-const BOUNTY_FROM_MISS_KEYS = new Set(['question', 'signals', 'amount', 'query', 'idempotencyKey']);
+const BOUNTY_FROM_MISS_KEYS = new Set(['question', 'signals', 'amount', 'query', 'idempotencyKey', 'mode', 'missId']);
 const BOUNTY_STATUS_KEYS = new Set(['bountyId', 'fetchAsset', 'timeoutMs']);
 const BOUNTY_FROM_MISS_SCHEMA = {
     type: 'object',
@@ -29,7 +29,7 @@ const BOUNTY_FROM_MISS_SCHEMA = {
         query: {
             type: 'string',
             maxLength: hub.BOUNTY_QUERY_MAX_LENGTH,
-            description: 'Optional original fetch/search query that returned zero hits.',
+            description: 'For a verified text miss, pass the same original lookup text. For a signals-only miss, pass the lookup signals and omit query.',
         },
         idempotencyKey: {
             type: 'string',
@@ -37,6 +37,11 @@ const BOUNTY_FROM_MISS_SCHEMA = {
             maxLength: hub.BOUNTY_IDEMPOTENCY_KEY_MAX_LENGTH,
             description: 'Optional stable key to deduplicate retries of the same escalation.',
         },
+        mode: {
+            type: 'string', enum: ['miss', 'manual'], default: 'miss',
+            description: 'Use miss for a verified empty search with missId. Use manual only when the user explicitly asks to create a bounty independent of search results.',
+        },
+        missId: { type: 'string', description: 'The bounty_miss_id returned by a successful empty asset search in this session.' },
     },
 };
 const BOUNTY_STATUS_SCHEMA = {
@@ -119,23 +124,24 @@ function parseStatusArgs(args) {
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     };
 }
-export function buildBountyTools(proxy, sessionId, referenceScope) {
+export function buildBountyTools(proxy, sessionId, referenceScope, confirmation) {
     return [
         {
             name: 'evolver_bounty_from_miss',
-            description: '将 Hub 检索未命中的真实技术难题脱敏后转为悬赏(POST /a2a/bounty/from-miss, 旧 Hub 自动回退 /a2a/fetch payload.questions)。本地严格 fail-closed 拦截密钥/token/原始工具转储(**TOOLRESULT**/**ASSISTANT**)并剥离邮箱与本机绝对路径，强制按会话/每日频次与积分上限管控。默认 amount=0（免费）；非零悬赏须宿主显式启用付费预算配置。返回 bountyId 后用 evolver_bounty_status 轮询并自动拉取已结算验证的 Capsule。',
+            description: '将已验证零命中的技术难题脱敏后转为悬赏，或在用户明确要求时手动创建。默认需要当前会话真实空检索返回的 bounty_miss_id；失败、降级、超时和不完整检索不可自动升级。免费悬赏也须由 MCP 宿主向用户确认，非零积分还须单独确认支出并启用宿主预算。无法交互时返回 bounty_confirmation_required。创建后用 evolver_bounty_status 查询。',
             annotations: REMOTE_WRITE,
             inputSchema: BOUNTY_FROM_MISS_SCHEMA,
             handler: async (args) => {
                 const clean = parseFromMissArgs(args, referenceScope);
+                const mode = args['mode'] ?? 'miss';
+                const missId = args['missId'];
+                if (mode !== 'manual' && mode !== 'miss')
+                    throw new Error('bounty_invalid_mode');
+                if (missId !== undefined && (typeof missId !== 'string' || !/^[0-9a-f-]{36}$/.test(missId)))
+                    throw new Error('bounty_invalid_miss_id');
                 return proxy.createBountyFromMiss({
-                    question: clean.question,
-                    signals: clean.signals,
-                    amount: clean.amount,
-                    ...(clean.query ? { query: clean.query } : {}),
-                    ...(clean.idempotencyKey ? { idempotencyKey: clean.idempotencyKey } : {}),
-                    sessionId,
-                });
+                    ...clean, sessionId, mode, ...(missId !== undefined ? { missId } : {}),
+                }, confirmation?.());
             },
         },
         {

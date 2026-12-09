@@ -1,6 +1,7 @@
 import { mailbox, hub as hubNs, shadow as shadow_, assetstore, util } from '@evomap/evolver-core';
 import { SyncEngine, type OutboundResult, type InboundResult } from '../sync/engine.js';
 import { LifecycleManager, type HelloLifecycleMode, type HelloResult, type HeartbeatOptions, type HeartbeatResult, type HeartbeatTickResult } from '../lifecycle/manager.js';
+import { DEFAULT_IPC_PORT } from './ipcConfig.js';
 import { type SelfUpdateDeps } from '../selfUpdate/executor.js';
 import type { AtpOrderConsentGate } from './atpConsent.js';
 import type { PrivateBoundReuseFeedback } from '../private/adapterLoader.js';
@@ -10,7 +11,7 @@ import { type PublishRecallVerifierPort } from './publishRecallVerifier.js';
 type HubCapability = hubNs.HubCapability;
 type AssetStoreProvider = assetstore.AssetStoreProvider;
 type ConversationDistillExecutionVerifier = (input: hubNs.ConversationDistillInput, signal: AbortSignal) => Promise<hubNs.ConversationDistillVerifiedExecution | null>;
-export declare const DEFAULT_IPC_PORT = 19820;
+export { DEFAULT_IPC_PORT };
 export type HubAuthFailurePolicy = 'deny' | 'warn';
 export declare function resolveHubAuthFailurePolicy(env?: Record<string, string | undefined>): HubAuthFailurePolicy;
 export interface ProxyDaemonDeps {
@@ -68,6 +69,11 @@ export interface ProxyDaemonDeps {
     assetStore?: AssetStoreProvider;
     /** 未显式传 assetStore 时, 用该目录创建 LocalJsonlProvider; 缺省跟随 storePath 同目录. */
     assetStoreDir?: string;
+    /**
+     * `manual` makes `start()` refuse unless the node's publish policy is manual, and pins this process to manual for its
+     * whole life: a later flip of the shared policy file to `auto` cannot enable background publishing here.
+     */
+    requirePublishPolicy?: assetstore.RequiredPublishPolicy;
     /** Reuse counts that rank local recall; defaults to the hosts' records in root_events. */
     localReuseTallies?: ReuseTallies;
     /** How long a text recall waits for the local store before leaving it out of this turn. */
@@ -186,6 +192,7 @@ export declare class ProxyDaemon {
     private readonly referenceStore;
     private readonly remoteAssetById;
     private readonly reuseResultReporter;
+    private readonly trialControlReporter;
     private readonly reviewSubmitter;
     private readonly reviewHistory;
     private readonly reuseNegativeStreaks;
@@ -203,6 +210,7 @@ export declare class ProxyDaemon {
     private readonly validator;
     private readonly atp;
     private readonly bountyBudget;
+    private readonly bountyConsent;
     private readonly collaborationFacade;
     private readonly publishRecallVerifier;
     private readonly proxyHandler;
@@ -235,6 +243,7 @@ export declare class ProxyDaemon {
     private readonly verificationContexts;
     private readonly distillOutcomes;
     private readonly trialControls;
+    private readonly hubTrials;
     private lastRouteAt;
     private curationTimer;
     private lastCurationAt;
@@ -269,12 +278,21 @@ export declare class ProxyDaemon {
     private scheduleCuration;
     private curateWhenIdle;
     private curationReuseOptions;
+    private publicationScopeError;
+    private assertRequiredPublishPolicy;
     private publishMode;
     private enqueueVerifiedDistillation;
     private trackStoredDraft;
     /** The control arm of a trial draft: a turn that ran its checks with the draft withheld. */
     private recordTrialControl;
+    /** A withholding this Proxy did not make is the Hub's, so the Hub counts its control. */
+    private hubWithholdingReporter;
+    /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
+    private relayReuseResult;
+    /** A failure to reach the Hub stays retryable. */
+    private relayTrialControl;
     private enqueueDistillPublication;
+    private atomicDistillReplayStatus;
     private registerDistillPublication;
     private distillPublicationEnvelope;
     private listenIpc;
@@ -321,7 +339,10 @@ export declare class ProxyDaemon {
     private localSearchAssets;
     private qualifyAssets;
     private respondAssetSearch;
+    private recordBountyMiss;
     private qualifyFetch;
+    /** A Hub trial needs this Proxy to relay the turn's control report and to name the injection in its reuse report. */
+    private runsHubTrials;
     private recallAssets;
     private retryLocalRecallCleanup;
     private localRecall;
@@ -358,6 +379,9 @@ export declare class ProxyDaemon {
     private searchAssets;
     private searchRemoteAssets;
     private cacheRemoteAssetSearch;
+    /** A stored draft goes to the Hub's trial as Gene + a no-claim Capsule; its own trace never leaves this node. */
+    private submitDraftCandidate;
+    private draftCandidateRefusal;
     private publishAssetSubmitSynchronously;
     private createSynchronousAssetSubmitEnvelope;
     private composeRecipeAfterAcceptedSubmit;
@@ -391,4 +415,3 @@ export declare class ProxyDaemon {
     private handleAtpRoute;
     private writeAtpJson;
 }
-export {};

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { inspect, format } from 'node:util';
@@ -212,16 +213,17 @@ export async function runPublishCommand(args, deps = {}) {
             const validation = validationAttempt.result;
             let effectiveAssets = validationAttempt.assets;
             const validationCredits = extractCredits(validation.body);
-            const validationUnavailable = transport.validationCapabilityOptional === true
-                && isValidationCapabilityUnavailable(validation.body);
+            const validationUnavailable = validation.validationAvailability === 'unavailable';
             if (!validation.ok && !(validationUnavailable && !parsed.dryRun)) {
-                if (validationUnavailable) {
-                    return write(publishFailure('unsupported', publishReasonMessage('unsupported'), {
+                if (validation.validationAvailability) {
+                    const message = validationUnavailable ? publishReasonMessage('unsupported')
+                        : 'Update the Evolver Proxy and retry. Its receipt did not confirm that the validator is absent.';
+                    return write(publishFailure('unsupported', message, {
                         retryable: false,
-                        mode: 'dry_run',
+                        mode: parsed.dryRun ? 'dry_run' : 'publish',
                         gates: bundle.gates,
                         assets: bundle.assets,
-                        detail: 'Private Hub validation is not configured',
+                        ...(validationUnavailable ? { detail: 'Private Hub validation is not configured' } : {}),
                     }), 1);
                 }
                 const reason = publishReasonFromResponse(validation.status, validation.body);
@@ -1277,7 +1279,6 @@ function createPrivateTransport(env, resolveProxy, composeRecipe = true) {
         throw new Error('private Hub proxy credentials are not configured');
     const privateModeReady = assertPrivateProxyMode(proxy);
     return {
-        validationCapabilityOptional: true,
         fetchAssetById: async (assetId) => {
             try {
                 await privateModeReady;
@@ -1297,8 +1298,9 @@ function createPrivateTransport(env, resolveProxy, composeRecipe = true) {
         validate: async (bundle) => {
             try {
                 await privateModeReady;
-                const body = await proxy.validateAssetBundle({ assets: [...bundle], expected_hub_mode: 'private' });
-                return { ok: hasExplicitValidatePass(body), status: 200, body };
+                const nonce = randomUUID();
+                const body = await proxy.validateAssetBundle({ assets: [...bundle], expected_hub_mode: 'private', validator_nonce: nonce });
+                return { ok: hasExplicitValidatePass(body), status: 200, body, validationAvailability: privateValidationAvailability(body, nonce) };
             }
             catch (err) {
                 if (err instanceof ContractError)
@@ -1330,10 +1332,17 @@ async function assertPrivateProxyMode(proxy) {
         throw new ContractError('auth_required', 'private Hub proxy mode mismatch');
     }
 }
-function isValidationCapabilityUnavailable(body) {
-    const root = asRecord(body) ?? {};
-    const payload = asRecord(root['payload']) ?? {};
-    return (root['reason'] ?? payload['reason']) === 'validate_not_configured';
+function privateValidationAvailability(body, nonce) {
+    const receipt = asRecord(body);
+    if (receipt?.['valid'] !== false || receipt['reason'] !== 'validate_not_configured')
+        return undefined;
+    const fields = Object.keys(receipt).length;
+    if (fields === 2)
+        return 'unverified';
+    if (fields !== 3 || !Object.hasOwn(receipt, 'validator_nonce'))
+        return undefined;
+    // The Proxy echoes the nonce only from its local no-validator branch, never via the Hub adapter.
+    return receipt['validator_nonce'] === nonce ? 'unavailable' : 'unverified';
 }
 function privateProxyAssets(body) {
     const root = asRecord(body) ?? {};
@@ -1501,10 +1510,7 @@ function creditsFromPayload(payload) {
     return Object.keys(out).length > 0 ? out : undefined;
 }
 export function hasExplicitValidatePass(body) {
-    const payload = payloadRecord(body);
-    const hasExplicitPass = payload['valid'] === true || payload['ok'] === true;
-    const hasExplicitFail = payload['valid'] === false || payload['ok'] === false;
-    return hasExplicitPass && !hasExplicitFail;
+    return hub.hasExplicitValidatePass(body);
 }
 function normalizePublishStatus(body) {
     const payload = payloadRecord(body);

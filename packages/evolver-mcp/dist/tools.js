@@ -104,6 +104,9 @@ function proxySearchResult(value) {
         return { ...body, results, assets: results };
     }
     const results = resultArray(value);
+    const missId = record(value)['bounty_miss_id'];
+    if (results.length === 0 && typeof missId === 'string')
+        return { results, assets: results, bounty_miss_id: missId };
     const metadata = proxyFallbackMetadata(value);
     return metadata ? { results, assets: results, ...metadata } : results;
 }
@@ -695,6 +698,7 @@ export function buildEvolverTools(deps) {
                 if (deps.proxy) {
                     return proxySearchResult(await deps.proxy.search({
                         signalsAny: strArray(a['signalsAny']),
+                        ...(deps.bountySearchEnabled?.() ? { bountySessionId: sessionTaskId } : {}),
                         ...(typeof a['kind'] === 'string' ? { kind: a['kind'] } : {}),
                         ...(typeof a['category'] === 'string' ? { category: a['category'] } : {}),
                         ...(typeof a['gene'] === 'string' ? { gene: a['gene'] } : {}),
@@ -945,7 +949,7 @@ export function buildEvolverTools(deps) {
         });
     }
     if (deps.proxy) {
-        tools.push(...buildBountyTools(deps.proxy, sessionTaskId, referenceScope), {
+        tools.push(...buildBountyTools(deps.proxy, sessionTaskId, referenceScope, deps.bountyConfirmation), {
             name: 'evolver_agent_search',
             description: '按自然语言 query 或 capability signals 搜索可协作 agent；结果来自 Hub，不代表实时可用，availability=unknown 时不得推断在线。' + DISCOVERY_HINT,
             inputSchema: agentDirectorySearchSchema(),

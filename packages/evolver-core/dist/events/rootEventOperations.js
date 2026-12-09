@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { captureRegularAssetFileIdentity, fsyncDirectoryBestEffort } from '../assetstore/assetStoreStorage.js';
+import { durableFileIdentity, sameDurableIdentity } from '../util/durableJournal.js';
 import { openSqliteDatabase } from '../util/sqlite.js';
 import { canonicalEventPath } from '../util/canonicalEventPath.js';
 import { AuditBudget, AuditWriteSkipped, openAuditFile } from './boundedAudit.js';
@@ -82,13 +83,13 @@ export function validateRootOperationReceipt(value, raw, admission) {
     }
     return event;
 }
-export function rootOperationFileIdentity(path) {
+function rootOperationFileStamp(path) {
     const stat = lstatSync(path, { bigint: true });
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n)
         throw new RootOperationError('file_untrusted');
-    const identity = captureRegularAssetFileIdentity(path);
-    return `${identity.dev}:${identity.ino}:${identity.birthtimeNs}`;
+    return captureRegularAssetFileIdentity(path);
 }
+export const rootOperationFileIdentity = (path) => durableFileIdentity(rootOperationFileStamp(path));
 function parentIdentity(path) {
     let stat = lstatSync(dirname(path), { bigint: true });
     const valid = (value) => value.isDirectory() && !value.isSymbolicLink();
@@ -107,7 +108,7 @@ function parentIdentity(path) {
             closeSync(fd);
         }
     }
-    return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+    return durableFileIdentity(stat);
 }
 function journalIdentity(path) {
     if (lstatSync(path).size > MAX_JOURNAL_BYTES)
@@ -121,7 +122,8 @@ function validateNamespace(db, target, identity, allowEmpty = false) {
     if (table?.['type'] !== 'table')
         throw new RootOperationError('journal_changed');
     const row = db.prepare('SELECT target, parent_identity, journal_identity FROM root_operation_instance WHERE id=1').get();
-    if (row?.['target'] !== target || row['parent_identity'] !== parentIdentity(target) || row['journal_identity'] !== identity) {
+    if (row?.['target'] !== target || typeof row['parent_identity'] !== 'string' || !sameDurableIdentity(row['parent_identity'], parentIdentity(target))
+        || typeof row['journal_identity'] !== 'string' || !sameDurableIdentity(row['journal_identity'], identity)) {
         throw new RootOperationError('journal_changed');
     }
 }
@@ -388,11 +390,10 @@ export function assertNoPendingRootOperation(target) {
         throw failure;
 }
 async function checkedIdentity(handle, path) {
-    const stat = await handle.stat(), identity = rootOperationFileIdentity(path);
-    const [dev, ino] = identity.split(':');
-    if (String(stat.dev) !== dev || String(stat.ino) !== ino || !stat.isFile() || stat.nlink !== 1)
+    const stat = await handle.stat(), named = rootOperationFileStamp(path);
+    if (String(stat.dev) !== String(named.dev) || String(stat.ino) !== String(named.ino) || !stat.isFile() || stat.nlink !== 1)
         throw new RootOperationError('target_changed');
-    return identity;
+    return durableFileIdentity(named);
 }
 async function readBytes(handle, count, budget, start = 0) {
     const bytes = Buffer.alloc(count);
@@ -494,7 +495,7 @@ export async function confirmRootOperation(path, active, record, journal, budget
     }
     let locator = record;
     const confirm = async (handle, file) => {
-        if (await checkedIdentity(handle, file) !== locator.identity)
+        if (!sameDurableIdentity(locator.identity, await checkedIdentity(handle, file)))
             return false;
         const bytes = Buffer.from(record.line), stat = await handle.stat();
         if (stat.size < locator.offset + bytes.length)
@@ -502,7 +503,7 @@ export async function confirmRootOperation(path, active, record, journal, budget
         if (!(await readBytes(handle, bytes.length, submitted ? undefined : budget, locator.offset)).equals(bytes))
             return false;
         await handle.sync();
-        if (await checkedIdentity(handle, file) !== locator.identity)
+        if (!sameDurableIdentity(locator.identity, await checkedIdentity(handle, file)))
             throw new RootOperationError('target_changed');
         if (record.state !== 'committed' || record.identity !== locator.identity || record.offset !== locator.offset || record.archive !== locator.archive) {
             journal.committed(record.operationId, locator);
@@ -538,7 +539,7 @@ export async function confirmRootOperation(path, active, record, journal, budget
 }
 /** The lock and exact prefix/identity prove that a dead writer's reserved suffix may be repaired. */
 export async function repairRootOperation(path, handle, record, budget) {
-    if (record.state !== 'planned' || record.archive || await checkedIdentity(handle, path) !== record.identity)
+    if (record.state !== 'planned' || record.archive || !sameDurableIdentity(record.identity, await checkedIdentity(handle, path)))
         throw new RootOperationError('target_changed');
     const stat = await handle.stat(), bytes = Buffer.from(record.line);
     if (stat.size < record.offset || await rootOperationPrefixHash(handle, record.offset, budget) !== record.prefixHash)

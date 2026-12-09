@@ -27,6 +27,13 @@ export interface RuntimeRegistry {
     has(id: string): boolean;
 }
 export declare function decideRuntime(rec: Readonly<Record<string, unknown>>, registry?: RuntimeRegistry): CoordinateVerdict;
+/**
+ * What a Gene's `validation` says when nothing executable could be recorded for it. The GEP Gene schema wants at least one
+ * string there; this one is plain text rather than a command, so nothing mistakes it for a check that ran or could run,
+ * and it never counts as a verifier.
+ */
+export declare const NO_EXECUTABLE_VALIDATION = "no executable validation (unverified)";
+export declare const isSubstantiveVerifier: (c: string) => boolean;
 export declare function decideVerifier(rec: Readonly<Record<string, unknown>>): CoordinateVerdict;
 /**
  * Decide K_auto membership for one record. All five coordinates must be decidable; we evaluate every

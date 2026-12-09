@@ -528,6 +528,7 @@ const LOOPBACK_ENTRIES = new Set(['127.0.0.1', 'localhost', '::1', '[::1]', '*']
 // Release asset names installed by the one-time npm/JS → standalone migration (mirrors evolver-proxy
 // releaseAssetName; kept dependency-free so doctor stays read-only and self-contained).
 const MIGRATION_BINARY_ASSET_NAMES = ['evolver-darwin-arm64', 'evolver-darwin-x64', 'evolver-linux-arm64', 'evolver-linux-x64', 'evolver-windows-x64.exe'];
+const MIGRATION_STATE_FILE = 'migration.json';
 /**
  * Run the read-only doctor checks. Pure given its (injectable) deps — no config mutation, no env-file load into the
  * process. Returns the check list; the CLI formats + sets the exit code.
@@ -684,6 +685,7 @@ export function runDoctorChecks(deps = {}) {
             ? { name: 'self-update-migration', status: 'pass', detail: `EVOLVER_BOOTSTRAP_MIGRATION ${switchState}; migrated standalone binary present: ${installed.map((name) => redact(join(binDir, name))).join(', ')}` }
             : { name: 'self-update-migration', status: 'pass', detail: `EVOLVER_BOOTSTRAP_MIGRATION ${switchState}; no migrated standalone binary under ${redact(binDir)} (the npm/JS first-run migration installs it there)` });
     }
+    checks.push(committedServiceArtifactsCheck(effectiveEnv, exists, read, deps.platform ?? process.platform));
     if (deps.profile === 'private-runtime') {
         checks.push(...privateRuntimeChecks(env, envFileValues, envFileReadiness));
     }
@@ -723,6 +725,38 @@ export function runDoctorChecks(deps = {}) {
         }
     }
     return checks;
+}
+function committedServiceArtifactsCheck(env, exists, read, platform) {
+    const stateDir = env['EVOLVER_LIFECYCLE_STATE_DIR']?.trim() || join(events.evomapHome(env), 'lifecycle');
+    const markerPath = join(stateDir, bootstrap.LIFECYCLE_BOOTSTRAP_SUCCESS_FILE);
+    const marker = exists(markerPath) ? parsedOrUndefined(() => bootstrap.parseLifecycleBootstrapMarkerJson(read(markerPath))) : undefined;
+    const migrationPath = join(stateDir, MIGRATION_STATE_FILE);
+    const migration = exists(migrationPath) ? parsedOrUndefined(() => JSON.parse(read(migrationPath))) : undefined;
+    const committedTarget = isRecord(migration) && migration['state'] === 'committed' && typeof migration['destPath'] === 'string'
+        ? [migration['destPath']]
+        : [];
+    const missing = [...(marker?.artifacts ?? []).map((artifact) => artifact.path), ...committedTarget]
+        .filter((path) => !exists(path));
+    if (missing.length === 0) {
+        return { name: 'lifecycle-service-artifacts', status: 'pass', detail: 'every committed service and standalone migration artifact is present' };
+    }
+    const target = marker?.target ?? (platform === 'darwin' ? 'launchd' : platform === 'win32' ? 'windows' : 'systemd');
+    return {
+        name: 'lifecycle-service-artifacts',
+        status: 'warn',
+        detail: `committed service artifacts are missing: ${missing.map(redact).join(', ')} — run evolver lifecycle remove-service --target=${target} to unload the stale service and reclaim its lifecycle records, then evolver lifecycle start to reinstall the standalone binary`,
+    };
+}
+function parsedOrUndefined(parse) {
+    try {
+        return parse();
+    }
+    catch {
+        return undefined;
+    }
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 function protectedAuditCheck(platform, probe) {
     if (platform !== 'linux' && platform !== 'darwin') {

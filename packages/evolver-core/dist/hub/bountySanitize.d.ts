@@ -1,27 +1,14 @@
-import { type BountyFromMissRequest } from './bountyFallback.js';
-export type BountySanitizeErrorCode = 'bounty_question_required' | 'bounty_question_too_long' | 'bounty_question_too_short' | 'bounty_invalid_amount' | 'bounty_invalid_signals' | 'bounty_invalid_idempotency_key' | 'bounty_secret_leak_blocked' | 'bounty_raw_dump_blocked' | 'bounty_post_sanitize_leak_blocked';
-export interface SanitizedBountyFromMissRequest {
-    question: string;
-    signals: string[];
-    amount: number;
-    query?: string;
-    idempotencyKey?: string;
-}
-export type BountySanitizeResult = {
-    ok: true;
-    request: SanitizedBountyFromMissRequest;
-    redactions: string[];
-} | {
-    ok: false;
-    code: BountySanitizeErrorCode;
-    reason: string;
-    violations: string[];
-};
+import { type BountyFromMissRequest, type BountySanitizeResult, type SanitizedBountyFromMissRequest } from './bountyFallback.js';
 export interface BountySanitizeOptions {
     env?: Record<string, string | undefined>;
 }
 export declare const LOCAL_PATH_PLACEHOLDER = "<local-path>";
 export declare const PRIVATE_IP_PLACEHOLDER = "<private-ip>";
+/** Match only the lookup values that can also appear in a sanitized bounty preview. */
+export declare function sanitizeBountyLookupScope(input: {
+    text?: string;
+    signalsAny?: readonly string[];
+}, env: Record<string, string | undefined>): Pick<SanitizedBountyFromMissRequest, 'query' | 'signals'> | undefined;
 /**
  * Strict fail-closed sanitizer for fetch-miss bounty escalation.
  * - Rejects raw secrets/credentials/env leaks and raw tool-result/transcript dumps (`**TOOLRESULT**`, `**ASSISTANT**`, etc.).

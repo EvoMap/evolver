@@ -343,7 +343,7 @@ function redactDeepWith(v, redact) {
     }
     return v;
 }
-const PROJECT_CONTEXT_FIELDS = new Set(['project_notes', 'project_fingerprint']);
+const PROJECT_CONTEXT_FIELDS = new Set(['project_notes', 'project_fingerprint', 'evidence']);
 function withoutProjectContext(value) {
     if (Array.isArray(value))
         return value.map(withoutProjectContext);

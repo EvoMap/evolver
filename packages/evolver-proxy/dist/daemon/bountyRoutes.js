@@ -25,6 +25,11 @@ function parseSessionId(body) {
     const trimmed = raw.trim();
     return trimmed ? trimmed.slice(0, MAX_SESSION_ID_LENGTH) : 'default';
 }
+function parseMode(raw) {
+    if (raw === undefined || raw === 'miss')
+        return 'miss';
+    return raw === 'manual' ? raw : undefined;
+}
 function parseOptionalTimeout(raw) {
     if (raw === undefined)
         return undefined;
@@ -135,7 +140,17 @@ function checkCreatePolicyGuards(ctx, body, deps) {
     }
     return true;
 }
-async function handleCreateFromMiss(ctx, deps) {
+function prepareCreate(ctx, deps, scope, sanitized, missId) {
+    const challenge = deps.consent.prepare(scope, sanitized, missId, deps.now());
+    if (!challenge) {
+        ctx.json(409, { ok: false, error: 'bounty_verified_miss_required' });
+        return true;
+    }
+    const { idempotencyKey: _idempotencyKey, ...request } = sanitized;
+    ctx.json(200, { challenge, preview: { request, mode: scope.mode, hubMode: scope.hubMode } });
+    return true;
+}
+async function handleCreateFromMiss(ctx, deps, prepare = false) {
     const body = asRecord(await ctx.readJson());
     if (!checkCreatePolicyGuards(ctx, body, deps))
         return true;
@@ -150,8 +165,23 @@ async function handleCreateFromMiss(ctx, deps) {
         return true;
     }
     const sessionId = parseSessionId(body);
+    const mode = parseMode(body['mode']);
+    if (!mode) {
+        ctx.json(400, { ok: false, error: 'bounty_invalid_mode' });
+        return true;
+    }
+    const scope = { sessionId, nodeId: deps.nodeId(), mode, hubMode: deps.hubMode ?? 'public' };
+    if (prepare)
+        return prepareCreate(ctx, deps, scope, sanitized.request, body['miss_id']);
+    const restoreUnsentMiss = deps.consent.consume(scope, sanitized.request, body['challenge'], body['attestation'], deps.now(), deps.ipcToken);
+    if (!restoreUnsentMiss) {
+        ctx.json(403, { ok: false, error: hubNs.BOUNTY_CONFIRMATION_REQUIRED });
+        return true;
+    }
     const reservation = deps.budget.reserve(sanitized.request.amount, sessionId, deps.now());
     if (!reservation.ok) {
+        // The local budget refused before dispatch. The challenge itself stays consumed.
+        restoreUnsentMiss();
         ctx.json(reservation.httpStatus, { ok: false, error: reservation.code, reason: reservation.reason, ...(reservation.snapshot ? { budget: reservation.snapshot } : {}) });
         return true;
     }
@@ -257,6 +287,8 @@ function bountyStatusForCaller(result, wantsAsset, reviewUnavailable, deps) {
     return { ...status, asset };
 }
 export async function handleBountyRoute(ctx, deps) {
+    if (ctx.route === 'POST /bounty/prepare')
+        return handleCreateFromMiss(ctx, deps, true);
     if (ctx.route === 'POST /bounty/from-miss')
         return handleCreateFromMiss(ctx, deps);
     if (ctx.route === 'POST /bounty/status')

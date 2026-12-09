@@ -3336,6 +3336,11 @@ function defaultMigrationRegistrationRunner(options) {
         });
     };
 }
+function platformServiceTarget(platform) {
+    if (platform === 'darwin')
+        return 'launchd';
+    return platform === 'win32' ? 'windows' : 'systemd';
+}
 /**
  * Orchestrate bootstrap for a degraded (default-auto, unsupervised) startup: decide, attempt,
  * record, and produce the operator message. Never throws.
@@ -3421,10 +3426,11 @@ export async function bootstrapDegradedSelfUpdateStartup(env, platform = process
                 handedOver: false,
                 exitCode: 1,
                 message: '[evolver-proxy] self-update: standalone migration registration did not prove a clean rollback; '
-                    + 'exiting the foreground proxy to avoid concurrent IPC ownership. '
-                    + 'Inspect the lifecycle bootstrap transaction state before retrying. ('
+                    + 'exiting the foreground proxy to avoid concurrent IPC ownership. ('
                     + boundedBootstrapDetail(migration.message)
-                    + ')',
+                    + ') If the standalone binary or its recovery controller was deleted, run evolver lifecycle '
+                    + `remove-service --target=${platformServiceTarget(platform)} to unload the stale service and `
+                    + 'reclaim its lifecycle records, then evolver lifecycle start to migrate again.',
             };
         }
         if (migration.outcome === 'migrated') {

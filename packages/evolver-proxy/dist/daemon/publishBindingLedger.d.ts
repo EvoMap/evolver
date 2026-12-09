@@ -9,6 +9,8 @@ export declare class PublishBindingLedger {
     readonly runtimeDomain: string;
     readonly runtimeDigest: string;
     constructor(store: StateStore, runtimeDomain: string);
+    stageAtomic(receipt: hub.PublishBindingReceipt, bundle: readonly assetstore.AssetRecord[]): undefined;
+    recoverAtomic(bundle: readonly assetstore.AssetRecord[], verified: hub.PublishBindingReceipt): hub.PublishBindingReceipt | undefined;
     register(receipt: hub.PublishBindingReceipt, bundle: readonly assetstore.AssetRecord[]): void;
     /**
      * 记下本节点正在为这份 Gene 提交发布。
@@ -48,6 +50,7 @@ export declare class PublishBindingLedger {
     private writeParent;
     private readParent;
     private contentId;
+    private stagedAtomicKey;
     private key;
     private memberKey;
     private parentKey;

@@ -26,6 +26,21 @@ export interface BountyFromMissRequest {
     query?: string;
     idempotencyKey?: string;
 }
+export interface SanitizedBountyFromMissRequest extends BountyFromMissRequest {
+    signals: string[];
+    amount: number;
+}
+export type BountySanitizeErrorCode = 'bounty_question_required' | 'bounty_question_too_long' | 'bounty_question_too_short' | 'bounty_invalid_amount' | 'bounty_invalid_signals' | 'bounty_invalid_idempotency_key' | 'bounty_secret_leak_blocked' | 'bounty_raw_dump_blocked' | 'bounty_post_sanitize_leak_blocked';
+export type BountySanitizeResult = {
+    ok: true;
+    request: SanitizedBountyFromMissRequest;
+    redactions: string[];
+} | {
+    ok: false;
+    code: BountySanitizeErrorCode;
+    reason: string;
+    violations: string[];
+};
 export type BountyCreateSource = 'from_miss' | 'legacy_questions_fallback';
 export interface BountyFromMissReceipt {
     ok: boolean;

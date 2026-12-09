@@ -388,9 +388,4 @@ export declare function resolveAutoDistillAntiGene(env: NodeJS.ProcessEnv, opts:
     runner?: LlmDistillRunner;
 }): AutoDistillAntiGeneWiring;
 export declare function runIdleTranscriptDistillForBeat(beat: Pick<Beat, 'intensity'>, guarded: GuardedTranscriptDistill | null, write?: (message: string) => void): Promise<void>;
-/**
- * `evolver autoexec [home]`: resident daemon. Builds the safe deps from EVOLVER_HOME, then single-flight-guards
- * autoExecPass on an interval. Real agent execution only happens for repos the operator has allowlisted in
- * <home>/autoexec/config.json (allowedRoots) — empty by default = nothing runs.
- */
-export declare function runAutoExec(argv: readonly string[]): Promise<number>;
+export declare function runAutoExec(rawArgv: readonly string[]): Promise<number>;

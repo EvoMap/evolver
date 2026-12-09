@@ -4861,13 +4861,32 @@ function rollbackBootstrapTransaction(stateDir, initialJournal, run, uid, now, d
         removeBootstrapJournal(stateDir);
     }
 }
+const STALE_SERVICE_NEXT_STEP = 'stale service reclaimed; run evolver lifecycle start to reinstall the standalone binary and service';
 async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnixRecoveryController, installFlags) {
     const stateDir = lifecyclePaths(env).stateDir;
     const markerPath = bootstrapMarkerPath(stateDir);
     if (dryRun) {
-        if (filesystemEntryExists(bootstrapJournalPath(stateDir))) {
-            readBootstrapJournal(stateDir);
-            throw new Error('remove-service dry-run refused while bootstrap recovery is pending');
+        const pending = filesystemEntryExists(bootstrapJournalPath(stateDir))
+            ? readBootstrapJournal(stateDir)
+            : undefined;
+        if (pending) {
+            if (pending.target !== target) {
+                throw new Error(`remove-service target ${target} does not match pending bootstrap recovery target ${pending.target}`);
+            }
+            return {
+                status: 'planned-recovery',
+                files: pending.artifacts.map((artifact) => artifact.path),
+                preservedFiles: (pending.preservedArtifacts ?? []).map((artifact) => artifact.path),
+                service: pending.service,
+                actions: [
+                    `finish pending bootstrap transaction ${pending.transactionId} (stage ${pending.stage})`,
+                    target === 'systemd'
+                        ? 'systemctl --user disable --now evolver-proxy.service'
+                        : target === 'launchd'
+                            ? `launchctl bootout gui/${deps.uid ?? '<uid>'}/com.evomap.evolver-proxy`
+                            : 'verify and unregister owned EvoMapEvolverProxyDaemon scheduled task',
+                ],
+            };
         }
         let marker;
         let legacyMarker;
@@ -5032,7 +5051,10 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
             if (readiness && readiness.transactionId !== marker.transactionId) {
                 throw new Error('remove-service refused readiness owned by another bootstrap transaction');
             }
-            let journal = captureBootstrapArtifactIdentities(bootstrapJournalFromMarker(marker, ownerLock.owner, deadlineMs, now()), true);
+            let journal = captureBootstrapArtifactIdentities(bootstrapJournalFromMarker(marker, ownerLock.owner, deadlineMs, now()));
+            const missingFiles = journal.artifacts
+                .filter((artifact) => !filesystemEntryExists(artifact.path))
+                .map((artifact) => artifact.path);
             const managerState = probeBootstrapManagerState(target, ownerRun, uid, commandTimeout(deadlineMs, now, BOOTSTRAP_ROLLBACK_RESERVE_MS));
             if (managerState === 'unavailable' || managerState === 'inconclusive') {
                 throw new Error(`remove-service cannot prove the committed manager state: ${managerState}`);
@@ -5041,7 +5063,7 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
                 assertBootstrapManagerBinding(journal, ownerRun, uid, commandTimeout(deadlineMs, now, BOOTSTRAP_ROLLBACK_RESERVE_MS), false, false, managerState === 'disabled');
             }
             assertOwner();
-            ensureBootstrapManualTransition(stateDir, marker, now());
+            const transition = ensureBootstrapManualTransition(stateDir, marker, now());
             journal = updateBootstrapJournal(journal, {
                 stage: 'rollback_pending',
                 terminalAction: 'remove_committed',
@@ -5051,16 +5073,26 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
             assertOwner();
             writeBootstrapJournal(stateDir, journal);
             rollbackBootstrapTransaction(stateDir, journal, ownerRun, uid, now, deadlineMs, true, false, assertOwner);
+            if (missingFiles.length > 0) {
+                assertOwner();
+                removeBootstrapManualTransition(stateDir, transition.transitionId);
+            }
             outcome = {
                 status: 'removed',
                 files: marker.artifacts.map((artifact) => artifact.path),
                 preservedFiles: marker.preservedArtifacts?.map((artifact) => artifact.path) ?? [],
                 service: marker.service,
-                actions: target === 'systemd'
-                    ? ['systemctl --user disable --now evolver-proxy.service', 'systemctl --user daemon-reload']
-                    : target === 'launchd'
-                        ? [`launchctl bootout gui/${uid}/com.evomap.evolver-proxy`]
-                        : ['verified and unregistered owned EvoMapEvolverProxyDaemon scheduled task'],
+                actions: [
+                    ...(target === 'systemd'
+                        ? ['systemctl --user disable --now evolver-proxy.service', 'systemctl --user daemon-reload']
+                        : target === 'launchd'
+                            ? [`launchctl bootout gui/${uid}/com.evomap.evolver-proxy`]
+                            : ['verified and unregistered owned EvoMapEvolverProxyDaemon scheduled task']),
+                    ...(missingFiles.length > 0 ? [STALE_SERVICE_NEXT_STEP] : []),
+                ],
+                ...(missingFiles.length > 0
+                    ? { reason: `committed service artifacts were already missing: ${missingFiles.join(', ')}` }
+                    : {}),
             };
         }
     }

@@ -30,6 +30,35 @@ export const TOOL_POLICY_SEVERITIES = ['warn', 'block'];
  * The high-value payload of an evolved Gene is the corrective_insight that flipped the outcome.
  */
 export const GENERATION_SOURCES = ['evolved', 'distilled', 'manual'];
+const MAX_SIGNATURE_CODES = 32;
+function boundedString(value, max) {
+    return typeof value === 'string' && value.trim() && value.length <= max ? value : undefined;
+}
+function normalizeFailureSignature(raw) {
+    if (!raw || typeof raw !== 'object')
+        return undefined;
+    const r = raw;
+    const check = boundedString(r['check'], 16);
+    const codes = Array.isArray(r['codes']) ? r['codes'].filter((code) => boundedString(code, 64) !== undefined) : [];
+    return check && codes.length > 0 ? { check, codes: codes.slice(0, MAX_SIGNATURE_CODES) } : undefined;
+}
+function normalizeAtomicPointMeta(raw) {
+    if (!raw || typeof raw !== 'object')
+        return undefined;
+    const r = raw;
+    const version = boundedString(r['version'], 64);
+    const surface = boundedString(r['surface'], 80);
+    const trigger = boundedString(r['trigger'], 160);
+    if (!version || !surface || !trigger)
+        return undefined;
+    const novelty = r['novelty_score'];
+    const signature = normalizeFailureSignature(r['failure_signature']);
+    return {
+        version, surface, trigger,
+        ...(typeof novelty === 'number' && novelty >= 0 && novelty <= 1 ? { novelty_score: novelty } : {}),
+        ...(signature ? { failure_signature: signature } : {}),
+    };
+}
 const MAX_REUSED_ASSET_IDS = 20;
 const REUSED_ASSET_ID = /^sha256:[a-f0-9]{64}$/;
 /** Keeps the well-formed content ids, first occurrence first, up to the cap; anything else is dropped, never fatal. */
@@ -131,9 +160,27 @@ function cleanToolList(raw) {
     const cleaned = raw.filter((x) => typeof x === 'string' && x.length > 0);
     return cleaned.length > 0 ? cleaned : undefined;
 }
+function normalizeQualityHeuristics(raw) {
+    if (!raw || typeof raw !== 'object')
+        return undefined;
+    const h = raw;
+    const heuristics = {};
+    const numFields = [
+        'strategy_steps', 'avoid_count', 'validation_declared_count', 'validation_runnable_count',
+        'signals_extracted', 'preconditions_extracted', 'trajectory_depth',
+    ];
+    for (const k of numFields) {
+        const v = h[k];
+        if (typeof v === 'number' && Number.isFinite(v))
+            heuristics[k] = v;
+    }
+    if (typeof h['has_corrective_insight'] === 'boolean')
+        heuristics.has_corrective_insight = h['has_corrective_insight'];
+    return Object.keys(heuristics).length > 0 ? heuristics : undefined;
+}
 /**
  * Normalize an arbitrary generation_meta fragment to a strict { source, quality_score?, quality_heuristics?,
- * overcame_errors?, reused_asset_ids? } object, or null. Lossy (mirrors normalizeRoutingHint / normalizeToolPolicy): unknown source
+ * overcame_errors?, reused_asset_ids?, atomic_point? } object, or null. Lossy (mirrors normalizeRoutingHint / normalizeToolPolicy): unknown source
  * values are dropped (the whole block collapses to null — a generation_meta with no recognized source carries no
  * usable provenance signal); quality_score is clamped to [0,1]; heuristics keeps only its numeric/boolean fields;
  * overcame_errors keeps only non-empty strings. A block with a valid source but all-else-empty still survives (source
@@ -150,30 +197,18 @@ export function normalizeGenerationMeta(raw) {
     const qs = r['quality_score'];
     if (typeof qs === 'number' && Number.isFinite(qs))
         out.quality_score = Math.max(0, Math.min(1, qs));
-    const eh = r['quality_heuristics'];
-    if (eh && typeof eh === 'object') {
-        const h = eh;
-        const heuristics = {};
-        const numFields = [
-            'strategy_steps', 'avoid_count', 'validation_declared_count', 'validation_runnable_count',
-            'signals_extracted', 'preconditions_extracted', 'trajectory_depth',
-        ];
-        for (const k of numFields) {
-            const v = h[k];
-            if (typeof v === 'number' && Number.isFinite(v))
-                heuristics[k] = v;
-        }
-        if (typeof h['has_corrective_insight'] === 'boolean')
-            heuristics.has_corrective_insight = h['has_corrective_insight'];
-        if (Object.keys(heuristics).length > 0)
-            out.quality_heuristics = heuristics;
-    }
+    const heuristics = normalizeQualityHeuristics(r['quality_heuristics']);
+    if (heuristics)
+        out.quality_heuristics = heuristics;
     const errs = cleanToolList(r['overcame_errors']);
     if (errs)
         out.overcame_errors = errs;
     const reused = normalizeReusedAssetIds(r['reused_asset_ids']);
     if (reused.length > 0)
         out.reused_asset_ids = reused;
+    const atomic = normalizeAtomicPointMeta(r['atomic_point']);
+    if (atomic)
+        out.atomic_point = atomic;
     return out;
 }
 /**

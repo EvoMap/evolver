@@ -56,6 +56,8 @@ export interface CurationReport {
 export declare function runCurationTick(deps: CurationDeps): Promise<CurationReport>;
 export interface CurationStatus {
     publish_policy: assetstore.PublishMode;
+    /** Present when the process was started with `--require-publish-policy`: publishing is pinned off for its lifetime. */
+    publish_policy_required?: assetstore.RequiredPublishPolicy;
     publish_verifier: 'available' | 'unavailable';
     publish_verifier_reason?: 'read_only_isolation_unavailable';
     awaiting_verification: number;
@@ -67,4 +69,4 @@ export interface CurationStatus {
     };
 }
 /** Why promoted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
-export declare function curationStatus(contexts: VerificationContextStore, review: assetstore.ReviewLedger, verifierAvailable: boolean, publishMode?: assetstore.PublishMode): CurationStatus;
+export declare function curationStatus(contexts: VerificationContextStore, review: assetstore.ReviewLedger, verifierAvailable: boolean, publishMode?: assetstore.PublishMode, required?: assetstore.RequiredPublishPolicy): CurationStatus;

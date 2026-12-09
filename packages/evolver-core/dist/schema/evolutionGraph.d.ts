@@ -4,9 +4,9 @@ export declare const evolutionGraphNodeKinds: readonly ["prompt", "code", "spec"
 export declare const evolutionGraphEdgeKinds: readonly ["derivation", "evaluated_by", "regressed", "fixed", "selected"];
 export declare const evolutionGraphProvenanceKinds: readonly ["root_event", "asset", "material", "review", "cycle", "workflow", "runtime_trace", "plugin", "manual"];
 export declare const evolutionGraphNodeKind: z.ZodEnum<{
+    run: "run";
     prompt: "prompt";
     selection: "selection";
-    run: "run";
     code: "code";
     spec: "spec";
     test: "test";
@@ -15,16 +15,16 @@ export declare const evolutionGraphNodeKind: z.ZodEnum<{
     variant: "variant";
 }>;
 export declare const evolutionGraphEdgeKind: z.ZodEnum<{
-    regressed: "regressed";
     fixed: "fixed";
+    regressed: "regressed";
     derivation: "derivation";
     evaluated_by: "evaluated_by";
     selected: "selected";
 }>;
 export declare const evolutionGraphProvenanceKind: z.ZodEnum<{
+    review: "review";
     manual: "manual";
     asset: "asset";
-    review: "review";
     cycle: "cycle";
     material: "material";
     root_event: "root_event";
@@ -78,9 +78,9 @@ export type EvolutionGraphMetricDelta = z.infer<typeof evolutionGraphMetricDelta
 export declare const evolutionGraphNode: z.ZodObject<{
     id: z.ZodString;
     kind: z.ZodEnum<{
+        run: "run";
         prompt: "prompt";
         selection: "selection";
-        run: "run";
         code: "code";
         spec: "spec";
         test: "test";
@@ -120,9 +120,9 @@ export declare const evolutionGraphNode: z.ZodObject<{
 export type EvolutionGraphNode = z.infer<typeof evolutionGraphNode>;
 export declare const evolutionGraphProvenance: z.ZodObject<{
     kind: z.ZodEnum<{
+        review: "review";
         manual: "manual";
         asset: "asset";
-        review: "review";
         cycle: "cycle";
         material: "material";
         root_event: "root_event";
@@ -140,8 +140,8 @@ export type EvolutionGraphProvenance = z.infer<typeof evolutionGraphProvenance>;
 export declare const evolutionGraphEdge: z.ZodObject<{
     id: z.ZodString;
     kind: z.ZodEnum<{
-        regressed: "regressed";
         fixed: "fixed";
+        regressed: "regressed";
         derivation: "derivation";
         evaluated_by: "evaluated_by";
         selected: "selected";
@@ -151,9 +151,9 @@ export declare const evolutionGraphEdge: z.ZodObject<{
     createdAt: z.ZodString;
     provenance: z.ZodArray<z.ZodObject<{
         kind: z.ZodEnum<{
+            review: "review";
             manual: "manual";
             asset: "asset";
-            review: "review";
             cycle: "cycle";
             material: "material";
             root_event: "root_event";
@@ -204,9 +204,9 @@ export declare const evolutionGraph: z.ZodObject<{
     nodes: z.ZodArray<z.ZodObject<{
         id: z.ZodString;
         kind: z.ZodEnum<{
+            run: "run";
             prompt: "prompt";
             selection: "selection";
-            run: "run";
             code: "code";
             spec: "spec";
             test: "test";
@@ -246,8 +246,8 @@ export declare const evolutionGraph: z.ZodObject<{
     edges: z.ZodArray<z.ZodObject<{
         id: z.ZodString;
         kind: z.ZodEnum<{
-            regressed: "regressed";
             fixed: "fixed";
+            regressed: "regressed";
             derivation: "derivation";
             evaluated_by: "evaluated_by";
             selected: "selected";
@@ -257,9 +257,9 @@ export declare const evolutionGraph: z.ZodObject<{
         createdAt: z.ZodString;
         provenance: z.ZodArray<z.ZodObject<{
             kind: z.ZodEnum<{
+                review: "review";
                 manual: "manual";
                 asset: "asset";
-                review: "review";
                 cycle: "cycle";
                 material: "material";
                 root_event: "root_event";

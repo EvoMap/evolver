@@ -10,6 +10,7 @@ import { createRecipeExecution } from './recipeExecution.js';
 import { createTriggerFeedbackCapability } from './triggerFeedback.js';
 import { createPublicBountyCapability, parseBountyFallbackHint } from './bounties.js';
 import { assetMatchesId, stripHubDeliveryMetadataForIntegrity } from './hubReuse.js';
+import { fetchTrialOf, trialControlBody, trialControlReceipt } from './hubTrial.js';
 import { OAuthAuthenticationPreflightError, OAuthCredentialBindingError } from './auth/oauthDeviceToken.js';
 export const INBOUND_LIMIT = 100;
 export const OUTBOUND_MAX_BATCH = 50;
@@ -450,12 +451,19 @@ export class PublicHubCapability {
             const confirmation = newbieFetchConfirmation(body);
             if (confirmation)
                 return confirmation;
-            const assets = assetsFromBody(body);
-            const bountyFallback = assets.length === 0 ? parseBountyFallbackHint(body) : undefined;
+            const rows = assetCandidatesFromBody(body);
+            const assets = rows.map(unwrapFetchDeliveryRow);
+            const payload = asRecord(body['payload']) ?? body;
+            const hasResultList = [body['assets'], body['results'], payload['assets'], payload['results']].some((rows) => rows !== undefined);
+            const bountyFallback = assets.length === 0 && hasResultList && consistentSearchMiss(body)
+                ? parseBountyFallbackHint(body) : undefined;
+            const trial = fetchTrialOf(body, rows);
             return {
                 assets,
                 confirmRequired: false,
                 ...(bountyFallback ? { bountyFallback } : {}),
+                ...(bountyFallback?.available ? { verifiedMiss: true } : {}),
+                ...(trial ? { trial } : {}),
             };
         });
     }
@@ -517,6 +525,9 @@ export class PublicHubCapability {
      * so text must not go there and paid/full fetch must remain an explicit follow-up.
      */
     async search(query) {
+        return (await this.searchPage(query)).assets;
+    }
+    async searchPage(query) {
         reference.assertExecutionEligible(query, this.referenceScope);
         if (query.text && query.text.trim()) {
             // GET /a2a/assets/semantic-search returns a FLAT object keyed `assets` (no GEP envelope), plus a
@@ -528,10 +539,10 @@ export class PublicHubCapability {
                 ...(query.domain !== undefined ? { domain: query.domain } : {}),
                 ...(query.limit !== undefined ? { limit: query.limit } : {}),
             });
-            return reference.withReferenceScope(this.referenceScope, () => semanticSearchAssets(body));
+            return reference.withReferenceScope(this.referenceScope, () => semanticSearchPage(body));
         }
         const body = await this.http.call('POST', '/a2a/fetch', gepEnvelope('fetch', this.withRequestClient(searchQueryToSearchOnlyWire(query))));
-        return reference.withReferenceScope(this.referenceScope, () => signalSearchAssets(body));
+        return reference.withReferenceScope(this.referenceScope, () => signalSearchPage(body));
     }
     agentDirectory = {
         search: async (request) => {
@@ -682,10 +693,7 @@ export class PublicHubCapability {
         if ('reason' in timeSavedSeconds)
             return { recorded: false, reason: timeSavedSeconds.reason };
         try {
-            // Preserve host provenance locally; the public Hub rejects this local-only field.
-            const evidence = report.evidence ? { ...report.evidence } : undefined;
-            if (evidence)
-                delete evidence['source'];
+            const evidence = report.evidence;
             const body = await this.http.call('POST', `/a2a/assets/${encodeURIComponent(assetId)}/reuse-result`, {
                 asset_id: assetId,
                 outcome: report.outcome,
@@ -698,6 +706,7 @@ export class PublicHubCapability {
                 ...(timeSavedSeconds.value !== undefined ? { time_saved_seconds: timeSavedSeconds.value } : {}),
                 ...(report.reason ? { reason: report.reason } : {}),
                 ...(evidence ? { evidence } : {}),
+                ...(report.allocationId ? { allocation_id: report.allocationId } : {}),
             });
             const payload = body['payload'] === undefined ? body : asRecord(body['payload']) ?? {};
             const terminalDeclared = payload['terminal'] === true || body['terminal'] === true;
@@ -725,6 +734,20 @@ export class PublicHubCapability {
                 return { recorded: false, terminal: true, ...rejection };
             const reason = e instanceof Error ? e.message : String(e);
             return { recorded: false, reason: reason === 'duplicate_report' ? 'reuse_receipt_unconfirmed' : reason };
+        }
+    }
+    /** Credential binding and authentication preflight errors are rethrown, as for reuse results; a Hub refusal is terminal. */
+    async recordTrialControl(report) {
+        try {
+            return trialControlReceipt(await this.http.call('POST', '/a2a/trial-control', trialControlBody(report)));
+        }
+        catch (e) {
+            if (e instanceof OAuthCredentialBindingError || e instanceof OAuthAuthenticationPreflightError)
+                throw e;
+            const rejection = terminalHubRejection(e);
+            if (rejection)
+                return { recorded: false, terminal: true, reason: rejection.reason };
+            return { recorded: false, reason: e instanceof Error ? e.message : String(e) };
         }
     }
     async submitAssetReview(assetId, review) {
@@ -810,7 +833,7 @@ export class PublicHubCapability {
             const payload = asRecord(body['payload']) ?? body;
             const reason = stringField(payload, 'reason') ?? stringField(payload, 'error');
             return {
-                valid: payload['valid'] !== false && payload['ok'] !== false,
+                valid: hubNs.hasExplicitValidatePass(body),
                 ...(reason ? { reason } : {}),
                 raw: payload,
             };
@@ -1091,33 +1114,62 @@ function searchAssets(value, source) {
         return asset;
     });
 }
-function semanticSearchAssets(body) {
+function semanticSearchPage(body) {
     reference.assertExecutionEligible(body);
     const status = stringField(body, 'search_status');
     if (status === 'degraded' || body['retryable'] === true)
         throw new Error('semantic_search_degraded');
-    newbieFetchConfirmation(body);
+    const confirmation = newbieFetchConfirmation(body);
     const assets = searchAssets(body['assets'], 'semantic_search');
+    if (confirmation)
+        return { assets };
     if (status === 'no_match') {
-        if (assets.length !== 0)
+        if (assets.length !== 0 || !consistentSearchMiss(body))
             throw new Error('semantic_search_status_invalid');
-        return assets;
+        return { assets, verifiedMiss: true };
     }
     if (status === 'found' || status === 'low_confidence_only') {
         if (assets.length === 0)
             throw new Error('semantic_search_status_invalid');
-        return assets;
+        return { assets };
     }
     // Older successful Hub responses are usable only when they carry a concrete candidate.
     if (status === undefined && assets.length > 0)
-        return assets;
+        return { assets };
     throw new Error('semantic_search_status_invalid');
 }
-function signalSearchAssets(body) {
+function signalSearchPage(body) {
     reference.assertExecutionEligible(body);
-    newbieFetchConfirmation(body);
+    const confirmation = newbieFetchConfirmation(body);
     const payload = asRecord(body['payload']);
-    return searchAssets(payload?.['results'], 'signal_search');
+    const assets = searchAssets(payload?.['results'], 'signal_search');
+    if (confirmation)
+        return { assets };
+    if (assets.length === 0 && (lookupIncomplete(body) || (payload && lookupIncomplete(payload))))
+        throw new Error('signal_search_degraded');
+    const verifiedMiss = assets.length === 0 && [body, payload].some((part) => part?.['search_status'] === 'no_match' || part?.['complete'] === true);
+    if (verifiedMiss && !consistentSearchMiss(body))
+        throw new Error('signal_search_status_invalid');
+    return { assets, ...(verifiedMiss ? { verifiedMiss: true } : {}) };
+}
+function consistentSearchMiss(body) {
+    const completedStatuses = ['no_match', 'ok', 'success', 'complete', 'completed'];
+    const isCompatibleStatus = (value) => value === undefined || (typeof value === 'string' && completedStatuses.includes(value));
+    return [body, asRecord(body['payload'])].every((part) => {
+        if (!part)
+            return true;
+        const searchStatus = part['search_status'];
+        return !lookupIncomplete(part) && (searchStatus === undefined || searchStatus === 'no_match') && isCompatibleStatus(part['status'])
+            && part['asset'] == null
+            && [part['assets'], part['results']].every((rows) => rows === undefined || (Array.isArray(rows) && rows.length === 0));
+    });
+}
+function lookupIncomplete(body) {
+    const statuses = [stringField(body, 'search_status') ?? '', stringField(body, 'status') ?? ''];
+    return body['complete'] === false || body['retryable'] === true || body['degraded'] === true
+        || statuses.some((status) => ['degraded', 'partial', 'failed', 'error', 'timeout', 'incomplete'].includes(status))
+        || body['has_more'] === true || body['hasMore'] === true
+        || !!(stringField(body, 'next_cursor') || stringField(body, 'nextCursor'));
 }
 function recipeStepToWire(step) {
     return {
@@ -1268,9 +1320,6 @@ function newbieFetchConfirmation(body) {
     if (payload['status'] !== 'confirm_required')
         return undefined;
     return { assets: [], confirmRequired: true, creditCostPreview: asRecord(payload['credit_cost_preview']) ?? {} };
-}
-function assetsFromBody(body) {
-    return assetCandidatesFromBody(body).map(unwrapFetchDeliveryRow);
 }
 // Delivery-row metadata carried over onto the unwrapped GEP record. Ranking fields are consumed by
 // hubReuse and stripped before canonical storage. `payload_backfill_reason` must also survive this

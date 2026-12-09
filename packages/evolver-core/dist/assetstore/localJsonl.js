@@ -4,6 +4,8 @@ import { beginLocalContextReadV1 } from './contextReadOperationV1.js';
 import { assertExecutionEligible, isExecutionEligible } from '../reference/guard.js';
 import { loadReferenceFence } from '../reference/store.js';
 import { assertLocalContextBundle, isBoundLocalContext, mergeLocalProjectContexts, readLocalProjectContexts, validateLocalProjectContext, writeLocalProjectContexts } from './localProjectContext.js';
+import { prepareLocalCapsuleEvidence, readLocalCapsuleEvidence, validateLocalCapsuleEvidence, writeLocalCapsuleEvidence, } from './localCapsuleEvidence.js';
+import { verifyAssetId } from '../wire/index.js';
 import { unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, releaseLock } from '../util/fileLock.js';
@@ -20,6 +22,7 @@ const BUNDLE_JOURNAL_FILE = '.assetstore-bundle.json';
 const BUNDLE_JOURNAL_SCHEMA = 'evolver.assetstore-bundle.v1';
 const CONTEXT_BUNDLE_JOURNAL_SCHEMA = 'evolver.assetstore-bundle.v2';
 const MAX_BUNDLE_ASSETS = 64;
+const MAX_GENE_ADMISSION_ROWS = 20_000;
 const MAX_BUNDLE_JOURNAL_BYTES = 4 * 1024 * 1024;
 /** Signal names a record advertises, across the four key spellings the pool uses. */
 export function signalsOf(a) {
@@ -46,10 +49,12 @@ export class LocalJsonlProvider {
         return typeof value === 'object' && value !== null && builtInPromptLocalReaders.has(value);
     }
     index = new Map();
+    geneIndex = new Map();
     lockPath;
     bundleJournalPath;
     fileState = new Map();
     loaded = false;
+    geneIndexComplete = false;
     recentIndex = new Map();
     referenceScope;
     // `baseDir` is public-readonly so callers that inject a store (e.g. the CLI under test) can co-locate sidecars
@@ -85,7 +90,8 @@ export class LocalJsonlProvider {
     }
     rebuildIndex(state) {
         const next = new Map();
-        for (const file of Object.values(LOCAL_ASSET_FILES)) {
+        let geneIndexComplete = true;
+        for (const [kind, file] of Object.entries(LOCAL_ASSET_FILES)) {
             const p = join(this.baseDir, file);
             const raw = readUtf8Regular(p);
             if (raw === null)
@@ -95,17 +101,25 @@ export class LocalJsonlProvider {
                     continue;
                 try {
                     const r = JSON.parse(line);
+                    if (kind === 'Gene' && (r.type !== 'Gene' || typeof r.asset_id !== 'string' || r.asset_id.length === 0)) {
+                        geneIndexComplete = false;
+                    }
                     if (typeof r.asset_id === 'string' && r.asset_id.length > 0)
                         next.set(r.asset_id, r);
                 }
-                catch { /* skip 坏行 */ }
+                catch {
+                    if (kind === 'Gene')
+                        geneIndexComplete = false;
+                }
             }
         }
         this.index.clear();
         this.recentIndex.clear();
-        for (const [assetId, record] of next)
-            this.index.set(assetId, record);
+        this.geneIndex.clear();
+        for (const record of next.values())
+            this.indexAppendedRecord(record);
         this.fileState = state;
+        this.geneIndexComplete = geneIndexComplete;
         this.loaded = true;
     }
     refreshUnderLock() {
@@ -134,6 +148,8 @@ export class LocalJsonlProvider {
     /** 仅在新 identity 已成功追加后更新其 kind；Capsule/Event 不影响 Gene 近期窗口。 */
     indexAppendedRecord(record) {
         this.index.set(record.asset_id, record);
+        if (record.type === 'Gene')
+            this.geneIndex.set(record.asset_id, record);
         const recent = this.recentIndex.get(record.type);
         if (recent) {
             recent.unshift(record);
@@ -319,6 +335,40 @@ export class LocalJsonlProvider {
     async putBundle(assets) {
         return this.putBundleRecords(assets);
     }
+    async admitGeneBundleV1(admission) {
+        return this.withBundleLock(() => {
+            const replay = admission.replay;
+            const evidenceSnapshot = replay ? readLocalCapsuleEvidence(this.baseDir) : undefined;
+            const replayed = replay ? this.findEvidenceReplay(replay.requestDigest, evidenceSnapshot?.rows) : undefined;
+            if (replay && replayed)
+                return replay.result(structuredClone(replayed.gene), structuredClone(replayed.bundle));
+            if (!this.geneIndexComplete)
+                return undefined;
+            let examined = 0;
+            let match;
+            for (const record of this.geneIndex.values()) {
+                if (++examined > MAX_GENE_ADMISSION_ROWS)
+                    return undefined;
+                if (!isExecutionEligible(record, this.referenceScope))
+                    continue;
+                const gene = structuredClone(record);
+                if (!admission.matches(gene))
+                    continue;
+                match = gene;
+                break;
+            }
+            const plan = admission.plan(match);
+            if (plan.assets.length === 0)
+                return plan.result([]);
+            const context = plan.context ? validateLocalProjectContext(plan.context) : undefined;
+            const prepared = this.prepareBundle(plan.assets, context);
+            const localEvidence = plan.localEvidence ? {
+                row: validateLocalCapsuleEvidence(plan.localEvidence),
+                snapshot: evidenceSnapshot ?? readLocalCapsuleEvidence(this.baseDir),
+            } : undefined;
+            return plan.result(this.putPreparedBundleUnderLock(prepared, context, plan.beforeWrite, localEvidence));
+        });
+    }
     async putBundleWithLocalContextV1(assets, value) {
         const context = validateLocalProjectContext(value);
         if (assets.length === 0)
@@ -345,9 +395,71 @@ export class LocalJsonlProvider {
             releaseLock(this.lockPath);
         }
     }
+    async readLocalCapsuleEvidenceV1(capsuleAssetId) {
+        if (!/^sha256:[a-f0-9]{64}$/.test(capsuleAssetId))
+            throw new Error('local_capsule_evidence_query_invalid');
+        return this.withBundleLock(() => {
+            const row = readLocalCapsuleEvidence(this.baseDir).rows.get(capsuleAssetId);
+            return row && this.geneForLocalEvidence(row) ? row.quotes : undefined;
+        });
+    }
+    findEvidenceReplay(requestDigest, rows) {
+        if (!rows)
+            return undefined;
+        for (const row of rows.values()) {
+            if (row.requestDigest !== requestDigest)
+                continue;
+            const gene = this.geneForLocalEvidence(row);
+            if (!gene)
+                continue;
+            const capsule = this.index.get(row.capsuleAssetId);
+            const event = this.index.get(row.eventAssetId);
+            return event?.type === 'EvolutionEvent' && event['capsule_id'] === capsule.asset_id
+                && isExecutionEligible(event, this.referenceScope) && verifyAssetId(event)
+                ? { gene, bundle: [gene, capsule, event] } : { gene };
+        }
+        return undefined;
+    }
+    geneForLocalEvidence(row) {
+        const gene = this.index.get(row.geneAssetId);
+        const capsule = this.index.get(row.capsuleAssetId);
+        return gene && capsule && isBoundLocalContext(row, [capsule, gene])
+            && isExecutionEligible(gene, this.referenceScope) && isExecutionEligible(capsule, this.referenceScope)
+            && verifyAssetId(gene) && verifyAssetId(capsule) ? gene : undefined;
+    }
+    prepareBoundEvidence(entry, assets) {
+        const { row, snapshot: { rows } } = entry;
+        if (!isBoundLocalContext(row, assets) || !assets.some((asset) => asset.type === 'EvolutionEvent'
+            && asset.asset_id === row.eventAssetId && asset['capsule_id'] === row.capsuleAssetId)) {
+            throw new Error('local_capsule_evidence_bundle_mismatch');
+        }
+        const bound = [...rows.values()].filter((previous) => isBoundLocalContext(previous, [
+            this.index.get(previous.capsuleAssetId), this.index.get(previous.geneAssetId),
+        ]));
+        const existing = bound.find((previous) => previous.capsuleAssetId === row.capsuleAssetId);
+        if (existing && JSON.stringify(existing) !== JSON.stringify(row))
+            throw new Error('local_capsule_evidence_conflict');
+        return prepareLocalCapsuleEvidence(existing ? bound : [...bound, row]);
+    }
     async putBundleRecords(assets, context) {
         if (assets.length === 0)
             return [];
+        const prepared = this.prepareBundle(assets, context);
+        return this.withBundleLock(() => this.putPreparedBundleUnderLock(prepared, context));
+    }
+    withBundleLock(write) {
+        assertOptionalRegularFile(this.lockPath, 'lock_file');
+        acquireLock(this.lockPath);
+        try {
+            this.recoverPendingBundleUnderLock();
+            this.refreshUnderLock();
+            return write();
+        }
+        finally {
+            releaseLock(this.lockPath);
+        }
+    }
+    prepareBundle(assets, context) {
         if (assets.length > MAX_BUNDLE_ASSETS)
             throw new Error('asset store bundle is too large');
         const normalized = assets.map((asset) => normalizeForPut(asset, this.referenceScope));
@@ -362,58 +474,66 @@ export class LocalJsonlProvider {
             if (!previous)
                 seen.set(record.asset_id, normalizedRecord);
         }
+        return [...seen.values()];
+    }
+    putPreparedBundleUnderLock(records, context, beforeWrite, localEvidence) {
         const results = [];
-        assertOptionalRegularFile(this.lockPath, 'lock_file');
-        acquireLock(this.lockPath);
-        try {
-            this.recoverPendingBundleUnderLock();
-            this.refreshUnderLock();
-            const pending = [];
-            for (const { record, verified } of seen.values()) {
-                const existing = this.index.get(record.asset_id);
-                if (existing) {
-                    if (!frozenAssetRecordsEqual(existing, record))
-                        throw new FrozenAssetIdCollisionError(record.asset_id);
-                    results.push({ asset_id: record.asset_id, stored: false, verified });
-                    continue;
-                }
-                pending.push(record);
-                results.push({ asset_id: record.asset_id, stored: true, verified });
-            }
-            if (pending.length === 0 && !context)
-                return results;
-            // 每一条的序列化/解析必须在 journal 发布前完成，恢复与追加共用捕获内容。
-            const captured = (context ? [...seen.values()].map(({ record }) => record) : pending)
-                .map((record) => this.prepareAppend(record));
-            for (const { record } of captured) {
-                const existing = this.index.get(record.asset_id);
-                if (existing && !frozenAssetRecordsEqual(existing, record))
+        const pending = [];
+        for (const { record, verified } of records) {
+            const existing = this.index.get(record.asset_id);
+            if (existing) {
+                if (!frozenAssetRecordsEqual(existing, record))
                     throw new FrozenAssetIdCollisionError(record.asset_id);
+                results.push({ asset_id: record.asset_id, stored: false, verified });
+                continue;
             }
-            const pendingIds = new Set(pending.map((record) => record.asset_id));
-            const prepared = captured.filter(({ record }) => pendingIds.has(record.asset_id));
-            const contextBody = context ? mergeLocalProjectContexts(this.baseDir, [context]) : undefined;
-            const contextRecords = context ? captured.map(({ record }) => record) : [];
-            if (context)
-                assertLocalContextBundle(context, contextRecords);
-            const journal = `${JSON.stringify(context
-                ? { schema: CONTEXT_BUNDLE_JOURNAL_SCHEMA, assets: contextRecords, localContexts: [context] }
-                : { schema: BUNDLE_JOURNAL_SCHEMA, assets: prepared.map(({ record }) => record) })}\n`;
-            if (Buffer.byteLength(journal, 'utf8') > MAX_BUNDLE_JOURNAL_BYTES) {
-                throw new Error('asset store bundle is too large');
-            }
-            replaceUtf8Durable(this.bundleJournalPath, journal);
-            for (const append of prepared)
-                this.appendPreparedRecord(append);
-            if (contextBody !== undefined)
-                writeLocalProjectContexts(this.baseDir, contextBody);
-            unlinkSync(this.bundleJournalPath);
-            fsyncDirectoryBestEffort(this.baseDir);
-            this.updateFileStateAfterWrite();
+            pending.push(record);
+            results.push({ asset_id: record.asset_id, stored: true, verified });
         }
-        finally {
-            releaseLock(this.lockPath);
+        const evidence = localEvidence && {
+            snapshot: localEvidence.snapshot,
+            body: this.prepareBoundEvidence(localEvidence, records.map(({ record }) => record)),
+        };
+        if (pending.length === 0 && !context) {
+            if (beforeWrite && beforeWrite() !== undefined)
+                throw new Error('asset_store_bundle_async_authorization');
+            if (evidence)
+                writeLocalCapsuleEvidence(this.baseDir, evidence.body, evidence.snapshot);
+            return results;
         }
+        // 每一条的序列化/解析必须在 journal 发布前完成，恢复与追加共用捕获内容。
+        const captured = (context ? records.map(({ record }) => record) : pending)
+            .map((record) => this.prepareAppend(record));
+        for (const { record } of captured) {
+            const existing = this.index.get(record.asset_id);
+            if (existing && !frozenAssetRecordsEqual(existing, record))
+                throw new FrozenAssetIdCollisionError(record.asset_id);
+        }
+        const pendingIds = new Set(pending.map((record) => record.asset_id));
+        const prepared = captured.filter(({ record }) => pendingIds.has(record.asset_id));
+        const contextBody = context ? mergeLocalProjectContexts(this.baseDir, [context]) : undefined;
+        const contextRecords = context ? captured.map(({ record }) => record) : [];
+        if (context)
+            assertLocalContextBundle(context, contextRecords);
+        const journal = `${JSON.stringify(context
+            ? { schema: CONTEXT_BUNDLE_JOURNAL_SCHEMA, assets: contextRecords, localContexts: [context] }
+            : { schema: BUNDLE_JOURNAL_SCHEMA, assets: prepared.map(({ record }) => record) })}\n`;
+        if (Buffer.byteLength(journal, 'utf8') > MAX_BUNDLE_JOURNAL_BYTES) {
+            throw new Error('asset store bundle is too large');
+        }
+        if (beforeWrite && beforeWrite() !== undefined)
+            throw new Error('asset_store_bundle_async_authorization');
+        // Stage evidence first. Readers require the committed pair; an older process can replay the unchanged journal.
+        if (evidence)
+            writeLocalCapsuleEvidence(this.baseDir, evidence.body, evidence.snapshot);
+        replaceUtf8Durable(this.bundleJournalPath, journal, evidence && { expectedDirectory: evidence.snapshot.expectedDirectory });
+        for (const append of prepared)
+            this.appendPreparedRecord(append);
+        if (contextBody !== undefined)
+            writeLocalProjectContexts(this.baseDir, contextBody);
+        unlinkSync(this.bundleJournalPath);
+        fsyncDirectoryBestEffort(this.baseDir);
+        this.updateFileStateAfterWrite();
         return results;
     }
     /**

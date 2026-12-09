@@ -9,6 +9,7 @@ import { AuditCleanupError } from '../events/auditCleanup.js';
 import { readGeneContextDeliveryReceipt } from './geneContextDelivery.js';
 import { redactString } from '../hub/sanitize.js';
 import { startContextReadStage } from '../assetstore/contextReadDiagnostics.js';
+import { sameDurableIdentity } from '../util/durableJournal.js';
 /** Corrupt persisted metadata is distinct from unavailable journal authority. */
 export class DeliveryMetadataInvalidError extends Error {
 }
@@ -22,7 +23,7 @@ const MAX_ROWS = 4096;
 const MAX_BYTES = 32 * 1024 * 1024;
 const empty = () => ({ confirmedPending: 0, outputUnknown: 0, projectionUnknown: 0, projected: 0, busy: false, reasons: {} });
 const missing = (error) => error?.code === 'ENOENT';
-const identity = (stat) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+const identity = (stat) => `${stat.ino}:${stat.birthtimeMs}`;
 function privateFile(path) {
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > MAX_BYTES)
@@ -84,9 +85,9 @@ function validateNamespace(db, path, allowEmpty) {
         throw new Error('delivery_namespace_changed');
     const namespace = db.prepare('SELECT target, parent_identity, journal_identity FROM context_delivery_instance WHERE id=1').get();
     const target = path.slice(0, -'.context-deliveries.sqlite'.length);
-    if (namespace?.['target'] !== target || namespace?.['parent_identity'] !== identity(lstatSync(dirname(path))))
+    if (namespace?.['target'] !== target || typeof namespace['parent_identity'] !== 'string' || !sameDurableIdentity(namespace['parent_identity'], identity(lstatSync(dirname(path)))))
         throw new Error('delivery_namespace_changed');
-    if (namespace['journal_identity'] !== privateFile(path))
+    if (typeof namespace['journal_identity'] !== 'string' || !sameDurableIdentity(namespace['journal_identity'], privateFile(path)))
         throw new Error('delivery_journal_changed');
 }
 function database(owner, path, run, binding, readonly = false, initialize = false) {
@@ -615,7 +616,7 @@ export function relocateContextDeliveryProjections(path, locate, targets) {
                 if (plan.archive)
                     continue;
                 const found = locate(plan.line);
-                const original = plan.identity === targets.before ? plan : plan.previous?.identity === targets.before ? plan.previous : undefined;
+                const original = sameDurableIdentity(plan.identity, targets.before) ? plan : plan.previous && sameDurableIdentity(plan.previous.identity, targets.before) ? plan.previous : undefined;
                 if (found && Number(db.prepare('UPDATE context_deliveries SET plan=? WHERE operation_id=? AND plan=?')
                     .run(JSON.stringify({ line: plan.line, ...found, ...(original ? { previous: { offset: original.offset, identity: original.identity,
                             ...(original.archive ? { archive: original.archive } : {}) } } : {}) }), row['operation_id'], row['plan']).changes) !== 1)
@@ -627,7 +628,7 @@ export function relocateContextDeliveryProjections(path, locate, targets) {
             for (const row of pending) {
                 const value = row['target_identity'];
                 const identities = typeof value === 'string' && value.startsWith('[') ? JSON.parse(value) : [value];
-                if ((value === null || identities.includes(targets.before)) && Number(db.prepare('UPDATE context_deliveries SET target_identity=? WHERE operation_id=?')
+                if ((value === null || identities.some(recorded => typeof recorded === 'string' && sameDurableIdentity(recorded, targets.before))) && Number(db.prepare('UPDATE context_deliveries SET target_identity=? WHERE operation_id=?')
                     .run(JSON.stringify([targets.before, targets.after]), row['operation_id']).changes) !== 1)
                     throw new Error('delivery_archive_changed');
             }

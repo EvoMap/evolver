@@ -22,6 +22,30 @@ export class PublishBindingLedger {
         this.runtimeDomain = runtimeDomain;
         this.runtimeDigest = hub.publishBindingDigest('publish-runtime.v1', runtimeDomain);
     }
+    stageAtomic(receipt, bundle) {
+        hub.assertEvolutionEventPublishBundle(bundle);
+        hub.assertPublishBindingReceipt(bundle, receipt, this.runtimeDigest);
+        // Prepared receipts do not authorize any general publish path until the mailbox transaction commits.
+        this.store.setState(this.stagedAtomicKey(receipt.bundleDigest), JSON.stringify(receipt));
+        return undefined;
+    }
+    recoverAtomic(bundle, verified) {
+        const raw = this.store.getState(this.stagedAtomicKey(hub.publishBundleDigest(bundle)));
+        if (!raw || raw.length > 4096)
+            return undefined;
+        try {
+            const receipt = JSON.parse(raw);
+            hub.assertEvolutionEventPublishBundle(bundle);
+            hub.assertPublishBindingReceipt(bundle, receipt, this.runtimeDigest);
+            if (receipt.inputDigest === verified.inputDigest && receipt.validationDigest === verified.validationDigest
+                && receipt.rootFingerprint === verified.rootFingerprint && receipt.runtimeDigest === verified.runtimeDigest)
+                return receipt;
+        }
+        catch {
+            return undefined;
+        }
+        return undefined;
+    }
     register(receipt, bundle) {
         // 登记时必须看到实际完整内容；只凭 receipt digest 无法推断任何成员授权。
         hub.assertEvolutionEventPublishBundle(bundle);
@@ -239,6 +263,7 @@ export class PublishBindingLedger {
             return undefined;
         }
     }
+    stagedAtomicKey(digest) { return `publish-binding-staged-atomic:v1:${this.runtimeDigest}:${digest}`; }
     key(digest) { return `publish-binding:v1:${this.runtimeDigest}:${digest}`; }
     memberKey(digest) { return `publish-binding-member:v1:${this.runtimeDigest}:${digest}`; }
     parentKey(reference) { return `publish-published-parent:v1:${this.runtimeDigest}:${reference}`; }

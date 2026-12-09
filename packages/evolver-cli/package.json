@@ -1,6 +1,6 @@
 {
   "name": "@evomap/evolver-cli",
-  "version": "2.0.59",
+  "version": "2.0.60",
   "private": false,
   "type": "module",
   "engines": {
@@ -27,12 +27,12 @@
     }
   },
   "dependencies": {
-    "@evomap/evolver-core": "2.0.59",
-    "@evomap/evolver-adapter-public": "2.0.59",
-    "@evomap/evolver-mcp": "2.0.59",
-    "@evomap/evolver-proxy": "2.0.59",
-    "@evomap/evolver-runtime-adapters": "2.0.59",
-    "@evomap/evolver-webui": "2.0.59"
+    "@evomap/evolver-core": "2.0.60",
+    "@evomap/evolver-adapter-public": "2.0.60",
+    "@evomap/evolver-mcp": "2.0.60",
+    "@evomap/evolver-proxy": "2.0.60",
+    "@evomap/evolver-runtime-adapters": "2.0.60",
+    "@evomap/evolver-webui": "2.0.60"
   },
   "repository": {
     "type": "git",

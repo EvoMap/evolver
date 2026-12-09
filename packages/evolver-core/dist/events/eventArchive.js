@@ -218,7 +218,7 @@ export function archiveRootEvents(opts) {
                 const stat = lstatSync(path);
                 if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
                     throw new Error('unsafe_delivery_archive');
-                return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+                return `${stat.ino}:${stat.birthtimeMs}`;
             };
             const originalIdentity = fileIdentity(opts.path);
             durableReplace(`${opts.path}.archive.tmp`, opts.path, serializeLines(tail), () => {

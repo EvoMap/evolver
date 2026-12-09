@@ -44,7 +44,6 @@ export declare class ExperienceJournal {
         nextOperationId?: string;
     }>;
     acknowledge(commit: ExperienceCommit, receipt: unknown, deadlineAt?: number): Promise<void>;
-    private namespace;
     private manifest;
     private verifyMutation;
     private cleanup;

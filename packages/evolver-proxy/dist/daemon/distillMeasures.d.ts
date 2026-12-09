@@ -32,6 +32,14 @@ export interface TrialEffect {
     treated: TrialArm;
     control: TrialArm;
 }
+/** An append-only JSON-lines file that keeps its newest `max` entries. */
+export declare class BoundedJsonl<T> {
+    private readonly path;
+    private readonly max;
+    constructor(path: string, max: number);
+    read(): T[];
+    append(entry: T): void;
+}
 export declare function distillOutcomeOf(result: hubNs.ConversationDistillResult, at: Date): DistillOutcome;
 export declare class DistillOutcomeLog {
     private readonly log;
@@ -45,6 +53,8 @@ export declare class TrialControlLog {
     constructor(assetStoreDir: string);
     /** Records one withholding and names it; the turn that went without the draft reports its control under this id. */
     withheld(assetId: string, at: Date): string;
+    /** Whether this Proxy made the withholding itself; any other the Hub made. */
+    holds(withheldId: string): boolean;
     /** A control counts only against the withholding it names: of that draft, in the last day, and only once. */
     record(entry: TrialControl): 'recorded' | 'duplicate' | 'not_withheld';
     list(): TrialControl[];

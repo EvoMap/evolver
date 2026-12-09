@@ -1171,7 +1171,8 @@ export async function runReview(argv, store, review, deps = {}) {
         process.stdout.write('(no genes)\n'); // no early return: the pending footer below is
     for (const g of genes) { // computed from the full ledger, so it must print
         const id = typeof g['id'] === 'string' ? String(g['id']) : String(g.asset_id);
-        const view = await assetstore.aggregateLearningHistory(s, id);
+        const capsules = await assetstore.readLearningHistoryCapsules(s, id);
+        const view = assetstore.summarizeLearningHistory(id, capsules);
         const cat = String(g['category'] ?? '?');
         const rate = view.total > 0 ? `${Math.round(view.successRate * 100)}%` : '-';
         const state = rev.get(String(g.asset_id))?.state ?? 'eligible'; // no record → eligible by default
@@ -1179,7 +1180,7 @@ export async function runReview(argv, store, review, deps = {}) {
         // For a gene on probation, show its AUTO-PROMOTE eligibility next to the success-rate health label — they are
         // different lenses that can disagree (#306 trial): a gene can read [healthy] by success-rate yet never auto-
         // promote because it has a failure. Route through the SAME predicate auto-promote uses so they never diverge.
-        const promote = state === 'quarantined' ? ` promote:${promoteHint(view)}` : '';
+        const promote = state === 'quarantined' ? ` promote:${promoteHint(assetstore.summarizeReuseLearningHistory(id, capsules))}` : '';
         process.stdout.write(`${id.padEnd(28)} ${cat.padEnd(10)} total=${view.total} succ=${rate} [${reviewStatus(view)}] {${state}}${promote}${auto}\n`);
     }
     if (manualPending > 0)

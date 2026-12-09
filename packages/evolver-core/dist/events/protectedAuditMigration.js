@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, writeSync, writeFileSync, chownSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { durableIdentityOf, sameDurableIdentity } from '../util/durableJournal.js';
 import { openSqliteDatabase } from '../util/sqlite.js';
 import { rootEvent } from './eventSchema.js';
 import { rootEventArchiveDir } from './eventArchive.js';
 const SEGMENT = /^root-events-(\d{16})-(\d{16})\.jsonl$/;
 const MAX_SOURCE_BYTES = 256 * 1024 * 1024;
-const identity = (stat) => `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+const identity = (stat) => `${stat.ino}:${stat.birthtimeMs}`;
 function fail(reason) { throw new Error(`protected_audit_migration: ${reason}`); }
 function statOptional(path) {
     try {
@@ -172,8 +173,8 @@ function migrateDeliveryJournal(sourcePath, destination, oldTarget, newTarget, o
         try {
             const instance = db.prepare('SELECT target, parent_identity, journal_identity FROM context_delivery_instance WHERE id=1').get();
             if (!instance || instance['target'] !== oldTarget
-                || instance['parent_identity'] !== identity(lstatSync(dirname(oldTarget)))
-                || instance['journal_identity'] !== identity(lstatSync(sourcePath)))
+                || typeof instance['parent_identity'] !== 'string' || !sameDurableIdentity(instance['parent_identity'], identity(lstatSync(dirname(oldTarget))))
+                || typeof instance['journal_identity'] !== 'string' || !sameDurableIdentity(instance['journal_identity'], identity(lstatSync(sourcePath))))
                 fail('delivery_namespace_unverified');
             const map = new Map();
             for (const [name, source] of oldFiles) {
@@ -187,14 +188,14 @@ function migrateDeliveryJournal(sourcePath, destination, oldTarget, newTarget, o
                 const plan = value;
                 const file = plan['archive'] === undefined ? oldTarget : join(rootEventArchiveDir(oldTarget), String(plan['archive']));
                 const old = oldFiles.get(file), next = newFiles.get(file);
-                if (!old || !next || old.identity !== plan['identity'] || !Number.isSafeInteger(plan['offset'])
+                if (!old || !next || !sameDurableIdentity(String(plan['identity']), old.identity) || !Number.isSafeInteger(plan['offset'])
                     || typeof plan['line'] !== 'string' || old.bytes.subarray(Number(plan['offset']), Number(plan['offset']) + Buffer.byteLength(plan['line'])).toString('utf8') !== plan['line']) {
                     return value; // Ambiguous locator remains unknown; recovery may only perform exact readback.
                 }
                 const updated = { ...plan, identity: next.identity };
                 if (plan['previous'] && typeof plan['previous'] === 'object' && !Array.isArray(plan['previous'])) {
                     const previous = plan['previous'];
-                    updated['previous'] = { ...previous, identity: map.get(String(previous['identity'])) ?? previous['identity'] };
+                    updated['previous'] = { ...previous, identity: map.get(durableIdentityOf(String(previous['identity']))) ?? previous['identity'] };
                 }
                 return updated;
             };
@@ -248,7 +249,7 @@ function migrateIndex(sourcePath, destination, oldTarget, newTarget, oldFiles, n
                 const source = oldFiles.get(String(row['path']));
                 const replacement = newFiles.get(String(row['path']));
                 const state = JSON.parse(String(row['state']));
-                if (!source || !replacement || state['identity'] !== source.identity || !Number.isSafeInteger(state['offset'])
+                if (!source || !replacement || typeof state['identity'] !== 'string' || !sameDurableIdentity(state['identity'], source.identity) || !Number.isSafeInteger(state['offset'])
                     || Number(state['offset']) < 0 || Number(state['offset']) > source.size)
                     fail('context_cursor_unverified');
                 state['identity'] = replacement.identity;
@@ -368,7 +369,7 @@ function normalizeFenceDirectories(fence) {
         const stat = lstatSync(directory.path), mode = stat.mode & 0o7777;
         const clientState = stat.uid === directory.uid && stat.gid === directory.gid;
         const rootState = stat.uid === 0 && stat.gid === 0;
-        if (!stat.isDirectory() || stat.isSymbolicLink() || identity(stat) !== directory.identity
+        if (!stat.isDirectory() || stat.isSymbolicLink() || !sameDurableIdentity(directory.identity, identity(stat))
             || !((clientState || rootState) && (mode === directory.mode || mode === 0o700))) {
             fail('source_fence_changed');
         }
@@ -380,7 +381,7 @@ function normalizeFenceDirectories(fence) {
             chownSync(directory.path, 0, 0);
         const fenced = lstatSync(directory.path);
         if (fenced.uid !== 0 || fenced.gid !== 0 || (fenced.mode & 0o7777) !== 0o700
-            || identity(fenced) !== directory.identity)
+            || !sameDurableIdentity(directory.identity, identity(fenced)))
             fail('source_fence_changed');
     }
 }
@@ -414,7 +415,7 @@ export function fenceProtectedAuditSources(plan, planPath) {
         fail('source_fence_changed');
     normalizeFenceDirectories(fence);
     const inventory = sourceInventory(plan);
-    if (JSON.stringify(sourceManifest(inventory.files)) !== JSON.stringify(fence.source)
+    if (JSON.stringify(sourceManifest(inventory.files)) !== JSON.stringify(durableManifest(fence.source))
         || inventory.archivePresent !== fence.archivePresent
         || JSON.stringify(inventory.archiveNames) !== JSON.stringify(fence.archiveNames))
         fail('source_changed_during_fence');
@@ -428,25 +429,26 @@ export function unfenceProtectedAuditSources(plan, planPath) {
     // Re-lock partial rollback states before inspecting source files again.
     normalizeFenceDirectories(fence);
     const inventory = sourceInventory(plan);
-    if (JSON.stringify(sourceManifest(inventory.files)) !== JSON.stringify(fence.source)
+    if (JSON.stringify(sourceManifest(inventory.files)) !== JSON.stringify(durableManifest(fence.source))
         || inventory.archivePresent !== fence.archivePresent
         || JSON.stringify(inventory.archiveNames) !== JSON.stringify(fence.archiveNames))
         fail('source_changed_before_unfence');
     for (const directory of [...fence.directories].reverse()) {
         const stat = lstatSync(directory.path);
-        if (!stat.isDirectory() || stat.isSymbolicLink() || identity(stat) !== directory.identity
+        if (!stat.isDirectory() || stat.isSymbolicLink() || !sameDurableIdentity(directory.identity, identity(stat))
             || stat.uid !== 0 || stat.gid !== 0 || (stat.mode & 0o7777) !== 0o700) {
             fail('source_fence_changed');
         }
         chownSync(directory.path, directory.uid, directory.gid);
         chmodSync(directory.path, directory.mode);
         const restored = lstatSync(directory.path);
-        if (!restored.isDirectory() || identity(restored) !== directory.identity
+        if (!restored.isDirectory() || !sameDurableIdentity(directory.identity, identity(restored))
             || restored.uid !== directory.uid || restored.gid !== directory.gid
             || (restored.mode & 0o7777) !== directory.mode)
             fail('source_fence_changed');
     }
 }
+const durableManifest = (recorded) => recorded.map(row => ({ ...row, identity: typeof row?.identity === 'string' ? durableIdentityOf(row.identity) : row?.identity }));
 function sourceManifest(files) {
     return [...files].sort(([a], [b]) => a.localeCompare(b)).map(([path, source]) => ({ path,
         identity: source?.identity ?? null, size: source?.size ?? 0, mtimeMs: source?.mtimeMs ?? 0,
@@ -510,7 +512,7 @@ function verifyPrivateTree(path, plan, exactDestination = true) {
             fail('import_manifest_changed');
         source.set(row.path, readSource(row.path, plan.clientUid));
     }
-    if (JSON.stringify(sourceManifest(source)) !== JSON.stringify(manifest.source))
+    if (JSON.stringify(sourceManifest(source)) !== JSON.stringify(durableManifest(manifest.source)))
         fail('source_drift_since_import');
     const archiveDir = rootEventArchiveDir(plan.rootEventsPath);
     const archive = statOptional(archiveDir);

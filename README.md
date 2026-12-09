@@ -60,6 +60,17 @@ Evolver 将 agent 的运行材料整理为可审核、可追溯的 Gene、Capsul
 npm install -g @evomap/evolver
 ```
 
+### macOS 受保护审计离线迁移
+
+已有审计历史或需升级受保护审计配置时，npm 升级前先通过另一位管理员的独立登录会话完成系统安装。
+
+1. 停止目标账户的 Proxy、AutoExec 等审计写入进程，并暂停自动启动。退出该账户的全部会话。保持账户无法启动进程，确认对目标 UID 执行 `pgrep -u` 返回 1。备份原设置、身份、审计日志及相邻的 SQLite 和 archive 文件，保留权限。
+2. 从 [Evolver Releases](https://github.com/EvoMap/evolver/releases) 的目标版本下载匹配架构的 binary 和安装器。用同一 tag 的校验清单和两个校验文件确认文件内容。
+3. 账户隔离确认后，以另一位管理员执行 `sudo env EVOLVER_PROTECTED_AUDIT_OFFLINE_CONFIRMED=1 sh ./install-protected-audit-service.sh "$binary" "$binary_sha256" "$client_user"`。审计日志位于自定义位置时，追加实际 root-event 和 call-log 的绝对路径。账户、进程、路径和校验值可只读核对。安装器会修改系统状态。
+4. 安装成功后保持后台自动启动暂停。系统级 npm 可先升级，用户目录下的 npm 安装可在重新登录后升级。目标用户重新登录以获取新组成员资格，运行 `evolver doctor` 并核对历史可读后，再恢复后台进程。失败时保持目标账户隔离和 fail-closed 标记，保留安装锁与回执供管理员核对恢复。
+
+### 升级后检查
+
 升级前记录旧版本、安装方式和服务实际使用的可执行文件路径；完成升级后重新核对 PATH。CLI显示新版本不证明后台服务已经重启到同一版本。
 
 ## 先进行只读检查
@@ -123,7 +134,7 @@ shim对 `tools/call` 使用130秒HTTP socket inactivity timeout，其他method�
 | 入口 | V2边界 |
 | --- | --- |
 | Claude Code / Codex | MCP及受支持的SessionStart、UserPromptSubmit hook；仍受runtime的信任与hook审核约束。 |
-| Cursor | 受管理的规则注入；不承诺V1 hooks.json路径或安全自主执行已就绪。 |
+| Cursor | 受管理的 `.cursor/rules/evolver.mdc` 规则注入（`evolver setup-hooks --runtime=cursor`，非设置页 MCP server 注册）；不承诺V1 hooks.json路径或安全自主执行已就绪。 |
 | Antigravity / Kiro / OpenCode | 已有MCP配置入口不自动等于transcript、执行或恢复能力全部可用；逐列查看能力清单。 |
 | OpenClaw | 有 `setup-hooks` 手动入口，返回 `manual` 接线指引，不自动写配置；尚无自动installer或专用runtime执行合同。 |
 
@@ -253,6 +264,12 @@ Credits账单需要按交易类型、时间及请求标识核对。登录附近�
 V2区分来源trust、内容review/quarantine与实际执行证据。新起草的经验不因存在于磁盘而自动可信；MCP recall和本地日志读取不能被写成执行、验证或获得收益的证明。
 
 对外发布必须先脱敏并保持内容身份一致。真实执行需要明确权限、验证和恢复边界；不要通过禁用门禁或提高权限让不受支持的runner“看起来能跑”。本地只读能力可独立于Hub使用，网络发布、订单和认证仍有各自的外部依赖。
+
+本地 Proxy IPC（默认由 `evolver-proxy` 写入 `~/.evolver/settings.json`，包含 `proxy.url` 与 `proxy.token`）仅监听本机回环地址（`127.0.0.1` / `::1`）。所有发往本地 Proxy IPC 的请求必须携带 `Authorization: Bearer <settings.json 中的 proxy.token>`（或 Proxy 通过 `EVOLVER_IPC_TOKEN` 配置的同一令牌）；IPC 服务拒绝非回环来源并返回 `403`，缺失、为空或不匹配的令牌返回 `401`（`code: "unauthorized"`）。V1 的 `EVOLVER_AUTO_PUBLISH=false` 在 V2 中不生效；无策略文件时，节点后台发布策略默认为 `auto`（`{"mode":"auto","backgroundAutoPublish":true}`），可通过以下命令设为手动：
+
+```bash
+echo '{"mode":"manual"}' | evolver publish-policy set --json
+```
 
 ## 公开包与源码入口
 

@@ -50,7 +50,7 @@ export function rootEventReuseTallies(path = events.rootEventsPath()) {
         }
     };
 }
-const TRIAL_NOTICE = '[On trial, not yet verified] ';
+export const TRIAL_NOTICE = '[On trial, not yet verified] ';
 const TRIAL_BAN_FAILURES = 2;
 function recalledAsset(hit, trial) {
     // Only notes recall matched to this project leave the store; a record's own fields cannot carry any.
@@ -114,7 +114,7 @@ function diagnosticsOf(result) {
                 prompt_similarity: result.closest.promptSimilarity, signal_hits: result.closest.signalHits } } : {}),
     };
 }
-/** The local Gene, with its project's notes, that this prompt should get from the local store, or none. */
+/** Local Genes that match this prompt, with any eligible project notes. */
 export async function recallFromLocalStore(store, text, projectDir, onWithheld = () => undefined) {
     const [geneRead, capsuleRead] = await Promise.allSettled([
         Promise.resolve().then(() => store.list('Gene', MAX_LOCAL_RECALL_RECORDS + 1)),
@@ -146,9 +146,9 @@ export async function recallFromLocalStore(store, text, projectDir, onWithheld =
         return { assets: [...rawAssets.keys()], rawAssets, diagnostics: { ...diagnosticsOf(result), ...(truncated ? { truncated } : {}) } };
     };
     const inScope = genes.filter((gene) => !hub.isProjectBoundGene(gene) || isBoundHere(gene, capsules, query.projectFingerprint));
-    return { finish: (eligibility, reuse) => {
+    return { finish: (eligibility, reuse, limit) => {
             const qualified = [...inScope, ...capsules].filter((asset) => assetstore.assetContextEligibilityReason(asset, eligibility) === undefined);
-            const result = assetstore.recallLocalAssets(qualified, query, reuse, contexts);
+            const result = assetstore.recallLocalAssets(qualified, { ...query, limit }, reuse, contexts);
             if (result.hits.length > 0)
                 return outcomeOf(result, false);
             const trial = trialPool(inScope, capsules, eligibility);

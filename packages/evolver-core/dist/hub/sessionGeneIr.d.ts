@@ -1,4 +1,5 @@
 import type { GepCategory } from '../wire/index.js';
+export { isProjectBoundGene, portabilityMarks } from './projectScope.js';
 export declare const SESSION_GENE_IR_VERSION = "session-gene-ir-v1";
 type GeneKind = 'fix' | 'change' | 'investigate' | 'configure' | 'refactor';
 export type IrRejection = 'ir_invalid' | 'ref_unresolved' | 'contract_not_verbatim' | 'repair_missing';
@@ -77,6 +78,3 @@ export declare function compileSessionGene(ir: SessionGeneIr): CompiledSessionGe
 /** What a portable Gene must state without this project's names: everything an agent elsewhere reads and follows. */
 export declare function portableSurface(ir: SessionGeneIr): string[];
 export declare function irQualityMetrics(ir: SessionGeneIr, compiled: CompiledSessionGene): Record<string, number>;
-/** A Gene its distiller declared usable only inside the project it came from. */
-export declare function isProjectBoundGene(gene: Readonly<Record<string, unknown>>): boolean;
-export {};

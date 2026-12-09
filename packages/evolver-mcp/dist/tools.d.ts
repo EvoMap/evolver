@@ -1,5 +1,5 @@
 import { reference, assetstore, mailbox as mb } from '@evomap/evolver-core';
-import { type EvolverProxyClient } from './proxyClient.js';
+import { type ConfirmBounty, type EvolverProxyClient } from './proxyClient.js';
 /** Minimal root_events writer the reuse-feedback path needs (#268). Structural so the stdio server can pass the
  *  real `events.Ingestor` and tests can pass a fake — tools.ts stays decoupled from the concrete class. */
 export interface ReuseHitIngestor {
@@ -39,6 +39,8 @@ export interface EvolverToolDeps {
     /** Server-minted correlation id for this MCP connection (#268). Used as the reuse_hit `cycleId` audit anchor and,
      *  with the agent's optional taskId, as the idempotency key. One stdio process ~ one MCP session. */
     cycleId?: string;
+    bountyConfirmation?: () => ConfirmBounty | undefined;
+    bountySearchEnabled?: () => boolean;
     experienceClient?: () => assetstore.ExperienceClient;
 }
 /**

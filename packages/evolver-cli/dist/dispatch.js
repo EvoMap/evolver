@@ -42,6 +42,7 @@ import { runDashboardCommand } from './dashboard.js';
 import { runIssueReportCommand } from './issueReport.js';
 import { runAssetTrustCommand } from './assetTrust.js';
 import { runAssetHealthCommand } from './assetHealth.js';
+import { runAssetDecision } from './assetDecision.js';
 import { runAssetEvolutionCommand } from './assetEvolution.js';
 import { runAssetRepairCommand } from './assetRepair.js';
 import { runV1FetchCompat, runV1RunCompat, runV1SolidifyCompat, runV1WebuiCompat, runV1ExecCompat } from './v1Compat.js';
@@ -105,6 +106,7 @@ const ASYNC_COMMAND_TABLE = {
     'issue-report': runIssueReportCommand,
     'asset-trust': runAssetTrustCommand,
     'asset-health': runAssetHealthCommand,
+    'asset-decide': runAssetDecision,
     'asset-evolution': runAssetEvolutionCommand,
     'asset-repair': runAssetRepairCommand,
     proxy: runProxyCommand,

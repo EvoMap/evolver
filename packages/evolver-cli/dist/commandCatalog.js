@@ -48,6 +48,7 @@ export const COMMAND_GROUPS = {
     'asset-log': 'Assets',
     'asset-trust': 'Assets',
     'asset-health': 'Assets',
+    'asset-decide': 'Assets',
     'asset-evolution': 'Assets',
     'asset-repair': 'Assets',
     material: 'Assets',

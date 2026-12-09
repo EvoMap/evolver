@@ -1,3 +1,4 @@
+export const DEFAULT_IPC_PORT = 19820;
 export function resolveIpcPort(env) {
     const explicitRaw = env['EVOLVER_IPC_PORT']?.trim();
     const legacyRaw = env['EVOMAP_PROXY_PORT']?.trim();

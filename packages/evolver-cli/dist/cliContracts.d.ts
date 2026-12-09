@@ -56,9 +56,9 @@ interface HubCallResult {
     ok: boolean;
     status: number;
     body?: unknown;
+    validationAvailability?: 'unavailable' | 'unverified';
 }
 interface ContractHubTransport {
-    validationCapabilityOptional?: boolean;
     fetchAssetById(assetId: string): Promise<assetstore.AssetRecord | null>;
     validate(bundle: readonly assetstore.AssetRecord[]): Promise<HubCallResult>;
     publish(bundle: readonly assetstore.AssetRecord[]): Promise<HubCallResult>;
@@ -75,6 +75,7 @@ interface PrivateContractProxy {
     validateAssetBundle(bundle: {
         assets: unknown[];
         expected_hub_mode?: 'private';
+        validator_nonce?: string;
     }): Promise<unknown>;
     submitAssetBundle(bundle: {
         assets: unknown[];

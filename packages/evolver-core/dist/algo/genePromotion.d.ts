@@ -1,5 +1,6 @@
 import type { AssetStoreProvider } from '../assetstore/provider.js';
 import { ReviewLedger, type ReuseQuarantineCommit, type ReviewRecord } from '../assetstore/reviewLedger.js';
+import { type GeneLearningView } from '../assetstore/learningHistory.js';
 import type { ReuseOutcomeSummary } from '../ops/reuseOutcomes.js';
 export interface AutoPromoteOptions {
     /** Min real (value-producing) successes — with ZERO failures — before a quarantined draft is auto-approved. */
@@ -22,6 +23,13 @@ export declare function probationWouldPromote(view: {
     success: number;
     failed: number;
 }, minSuccess?: number): boolean;
+/**
+ * The evidence promotion is judged on: the Gene's reuse outcomes only. The Capsule distillation wrote for the session it
+ * distilled is left out — its failure records how that session ended, so counting it would keep every Gene that came out
+ * of a session with a failing check from ever reaching the zero-failure bar. Every surface that shows promote-eligibility
+ * reads this view, so the listing and the promoter agree.
+ */
+export declare function aggregatePromotionEvidence(store: AssetStoreProvider, geneId: string): Promise<GeneLearningView>;
 /** A quarantined gene's evidence so far, measured against the promote threshold. Read-only: this is what the
  *  daemon's auto-promote tick decides on, surfaced so an operator can SEE the probation pool before flipping
  *  EVOLVER_GENE_PROBATION on. `wouldPromote` is the exact predicate autoPromoteProbationGenes acts on. */

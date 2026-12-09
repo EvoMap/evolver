@@ -1,17 +1,19 @@
 import { type RelatedCapsuleQuery, type RelatedCapsuleResult } from './relatedCapsules.js';
 import { type GeneSnapshotQuery, type GeneReadSnapshot } from './boundedSnapshot.js';
 import { type ReferenceScope } from '../reference/guard.js';
-import { type AssetKind, type AssetRecord, type AssetStoreProvider, type ConditionalPutOptions, type ConditionalPutResult, type PutResult, type SearchQuery, type LocalProjectContextV1 } from './provider.js';
+import { type AssetKind, type AssetRecord, type AssetStoreProvider, type ConditionalPutOptions, type GeneBundleAdmissionV1, type ConditionalPutResult, type PutResult, type SearchQuery, type LocalProjectContextV1 } from './provider.js';
 /** Signal names a record advertises, across the four key spellings the pool uses. */
 export declare function signalsOf(a: AssetRecord): string[];
 export declare class LocalJsonlProvider implements AssetStoreProvider {
     readonly baseDir: string;
     static isBuiltInPromptReader(value: unknown): value is LocalJsonlProvider;
     private readonly index;
+    private readonly geneIndex;
     private readonly lockPath;
     private readonly bundleJournalPath;
     private fileState;
     private loaded;
+    private geneIndexComplete;
     private readonly recentIndex;
     readonly referenceScope: ReferenceScope;
     constructor(baseDir: string);
@@ -45,9 +47,17 @@ export declare class LocalJsonlProvider implements AssetStoreProvider {
     put(asset: AssetRecord): Promise<PutResult>;
     putConditional(asset: AssetRecord, options?: ConditionalPutOptions): Promise<ConditionalPutResult>;
     putBundle(assets: readonly AssetRecord[]): Promise<PutResult[]>;
+    admitGeneBundleV1<T>(admission: GeneBundleAdmissionV1<T>): Promise<T | undefined>;
     putBundleWithLocalContextV1(assets: readonly AssetRecord[], value: LocalProjectContextV1): Promise<PutResult[]>;
     readLocalContextsV1(capsuleAssetIds: readonly string[]): Promise<LocalProjectContextV1[]>;
+    readLocalCapsuleEvidenceV1(capsuleAssetId: string): Promise<readonly string[] | undefined>;
+    private findEvidenceReplay;
+    private geneForLocalEvidence;
+    private prepareBoundEvidence;
     private putBundleRecords;
+    private withBundleLock;
+    private prepareBundle;
+    private putPreparedBundleUnderLock;
     /**
      * 迁移专用(M8-2): 以**冻结 asset_id** 原样写入, 不经 normalizeForPut 重算/校验.
      * 仅 v1→v2 导入用(硬化 A6 存量冻结); 普通写一律走 put(). record 必须自带 asset_id.

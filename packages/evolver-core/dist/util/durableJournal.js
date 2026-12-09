@@ -20,15 +20,15 @@ export function stableJson(value) {
 }
 export const journalDigest = (value) => createHash('sha256').update(stableJson(value)).digest('hex');
 export const bytesDigest = (value) => createHash('sha256').update(value).digest('hex');
-export function journalFileIdentity(path) {
+const stampOf = (stamp, withDevice) => withDevice ? `${stamp.dev}:${stamp.ino}:${stamp.birthtimeNs}` : `${stamp.ino}:${stamp.birthtimeNs}`;
+function journalFileStamp(path) {
     const stat = assertOptionalRegularFile(path);
     if (!stat || stat.nlink !== 1)
         throw new Error('journal_file_untrusted');
-    const identity = captureRegularAssetFileIdentity(path);
-    return `${identity.dev}:${identity.ino}:${identity.birthtimeNs}`;
+    return captureRegularAssetFileIdentity(path);
 }
 const physicalName = (path) => process.platform === 'win32' ? realpathSync.native(path) : realpathSync(path);
-export function journalParentIdentity(path) {
+function journalParentStamp(path) {
     const parent = dirname(path), before = lstatSync(parent, { bigint: true });
     if (before.isSymbolicLink() || !before.isDirectory())
         throw new Error('journal_parent_untrusted');
@@ -41,11 +41,33 @@ export function journalParentIdentity(path) {
             || (process.platform !== 'win32' || before.dev !== 0n) && before.dev !== opened.dev
             || (process.platform !== 'win32' || after.dev !== 0n) && after.dev !== opened.dev)
             throw new Error('journal_parent_untrusted');
-        return `${physicalName(parent)}:${opened.dev}:${opened.ino}:${opened.birthtimeNs}`;
+        return { name: physicalName(parent), dev: opened.dev, ino: opened.ino, birthtimeNs: opened.birthtimeNs };
     }
     finally {
         closeSync(fd);
     }
+}
+/** A persisted identity leaves st_dev out: APFS reassigns it across a reboot while inode and birth time stay (#1736). */
+export const durableFileIdentity = (stat) => stampOf(stat, false);
+export const journalFileIdentity = (path) => stampOf(journalFileStamp(path), false);
+export function journalParentIdentity(path) {
+    const parent = journalParentStamp(path);
+    return `${parent.name}:${stampOf(parent, false)}`;
+}
+/** Identities recorded before #1736 still carry st_dev as the field before inode and birth time. */
+export function durableIdentityOf(recorded) {
+    const fields = recorded.split(':');
+    return fields.length >= 3 && /^\d+$/.test(fields.at(-3)) ? [...fields.slice(0, -3), ...fields.slice(-2)].join(':') : recorded;
+}
+export const sameDurableIdentity = (recorded, live) => recorded === live || durableIdentityOf(recorded) === live;
+export function journalNamespace(path) {
+    return journalDigest({ parent: journalParentIdentity(path), journal: journalFileIdentity(path) });
+}
+export function sameJournalNamespace(recorded, path) {
+    if (recorded === journalNamespace(path))
+        return true;
+    const parent = journalParentStamp(path);
+    return recorded === journalDigest({ parent: `${parent.name}:${stampOf(parent, true)}`, journal: stampOf(journalFileStamp(path), true) });
 }
 export function sqliteTransaction(db, run) {
     db.exec('BEGIN IMMEDIATE');
@@ -84,6 +106,8 @@ function witness(path) {
     return value;
 }
 export const journalInitializationPending = (path) => witness(journalWitnessPath(path))?.phase === 'initializing';
+const namespaceRowMatches = (row, kind, canonical, identity, parent) => row?.['kind'] === kind && row['path'] === canonical && typeof row['identity'] === 'string' && sameDurableIdentity(row['identity'], identity)
+    && typeof row['parent'] === 'string' && sameDurableIdentity(row['parent'], parent);
 function closeJournal(path, owner, failure) {
     try {
         owner.db.close();
@@ -125,7 +149,7 @@ function openJournal(path, kind, write, options) {
     if (!before && !binding && !write)
         return undefined;
     const parent = journalParentIdentity(path);
-    if (binding && (binding.kind !== kind || binding.parent !== parent))
+    if (binding && (binding.kind !== kind || !sameDurableIdentity(binding.parent, parent)))
         throw new Error('journal_namespace_changed');
     if (!before && binding?.identity)
         throw new Error('journal_namespace_changed');
@@ -148,7 +172,7 @@ function openJournal(path, kind, write, options) {
     if (before && before.size > MAX_BYTES)
         throw new Error('journal_file_untrusted');
     const identity = journalFileIdentity(path), canonical = physicalName(path);
-    if (binding?.identity && binding.identity !== identity)
+    if (binding?.identity && !sameDurableIdentity(binding.identity, identity))
         throw new Error('journal_namespace_changed');
     for (const suffix of ['-journal', '-wal', '-shm']) {
         const stat = assertOptionalRegularFile(`${path}${suffix}`, 'temp_file');
@@ -160,8 +184,7 @@ function openJournal(path, kind, write, options) {
             if (journalFileIdentity(path) !== identity || journalParentIdentity(path) !== parent)
                 throw new Error('journal_namespace_changed');
             const namespace = db.prepare('SELECT kind,path,identity,parent,nonce FROM durable_namespace WHERE id=1').get();
-            if (namespace?.['kind'] !== kind || namespace['path'] !== canonical || namespace['identity'] !== identity
-                || namespace['parent'] !== parent || namespace['nonce'] !== binding?.nonce)
+            if (!namespaceRowMatches(namespace, kind, canonical, identity, parent) || namespace['nonce'] !== binding?.nonce)
                 throw new Error('journal_namespace_changed');
         } };
     try {
@@ -183,8 +206,7 @@ function openJournal(path, kind, write, options) {
             });
         }
         const namespace = db.prepare('SELECT kind,path,identity,parent,nonce FROM durable_namespace WHERE id=1').get();
-        if (namespace?.['kind'] !== kind || namespace['path'] !== canonical || namespace['identity'] !== identity
-            || namespace['parent'] !== parent || typeof namespace['nonce'] !== 'string')
+        if (!namespaceRowMatches(namespace, kind, canonical, identity, parent) || typeof namespace['nonce'] !== 'string')
             throw new Error('journal_namespace_changed');
         // A lost pointer may be repaired only from the same, physically stamped existing database, never an empty replacement.
         if (!binding) {

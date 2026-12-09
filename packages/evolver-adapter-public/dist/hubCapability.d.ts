@@ -189,6 +189,7 @@ export declare class PublicHubCapability implements hub.HubCapability {
      * so text must not go there and paid/full fetch must remain an explicit follow-up.
      */
     search(query: hub.HubQuery): Promise<hub.AssetRecord[]>;
+    searchPage(query: hub.HubQuery): Promise<hub.AssetSearchPage>;
     agentDirectory: hub.AgentDirectoryCapability;
     listAccountAssets(opts: AccountAssetListOptions): Promise<AccountAssetListResult>;
     /**
@@ -209,6 +210,8 @@ export declare class PublicHubCapability implements hub.HubCapability {
      * durable caller can prove that no reuse-result POST began.
      */
     recordReuseResult(report: hub.ReuseResultReport): Promise<hub.ReuseResultReceipt>;
+    /** Credential binding and authentication preflight errors are rethrown, as for reuse results; a Hub refusal is terminal. */
+    recordTrialControl(report: hub.TrialControlReport): Promise<hub.TrialControlReceipt>;
     submitAssetReview(assetId: string, review: {
         sender_id?: string;
         rating: number;

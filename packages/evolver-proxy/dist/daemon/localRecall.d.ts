@@ -32,11 +32,12 @@ export interface LocalRecallOutcome {
     diagnostics: LocalRecallDiagnostics;
 }
 interface LocalRecallRead {
-    finish: (eligibility: assetstore.GeneContextEligibility, reuse: ReadonlyMap<string, assetstore.ReuseTally>) => LocalRecallOutcome;
+    finish: (eligibility: assetstore.GeneContextEligibility, reuse: ReadonlyMap<string, assetstore.ReuseTally>, limit?: number) => LocalRecallOutcome;
 }
 /** Per-asset reuse counts the hosts recorded in root_events, active log and rotated archive alike, re-read only
  *  when that history changed. */
 export declare function rootEventReuseTallies(path?: string): ReuseTallies;
-/** The local Gene, with its project's notes, that this prompt should get from the local store, or none. */
+export declare const TRIAL_NOTICE = "[On trial, not yet verified] ";
+/** Local Genes that match this prompt, with any eligible project notes. */
 export declare function recallFromLocalStore(store: assetstore.AssetStoreProvider, text: string, projectDir: unknown, onWithheld?: (assetId: string) => string | undefined): Promise<LocalRecallRead>;
 export {};

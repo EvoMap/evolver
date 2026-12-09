@@ -32,6 +32,8 @@ export function searchQueryToFetchWire(q) {
         out['domain'] = q.domain;
     if (q.limit !== undefined)
         out['limit'] = q.limit;
+    if (q.trialCapable && q.signalsAny && q.signalsAny.length > 0)
+        out['trial_capable'] = true;
     return out;
 }
 /** Free discovery phase on /a2a/fetch. Keep this separate from the paid/full fetch mapper. */
@@ -57,8 +59,9 @@ export function agentEventToOutbound(e) {
  *                hammers the economic endpoint, so a loop consumer MUST back off before retrying.
  *  - recoverable: environment-recoverable, retry-later is correct — 402 credit top-up / 403 node rebind, and
  *                5xx / network (status 0) server-side blips.
- * A one-shot caller (publishRespToReceipt) renders ALL non-2xx as `terminal: true` regardless of class — it
- * does not auto-retry, the human re-acts. A LOOP caller (atpAutoDeliver) applies the class: permanent → give up,
+ * A one-shot caller (publishRespToReceipt) renders every non-2xx but 426 as `terminal: true` — it does not
+ * auto-retry, the human re-acts; a 426 refuses this build, and the Proxy must resend the same bundle once the node
+ * is upgraded instead of replaying a cached refusal. A LOOP caller (atpAutoDeliver) applies the class: permanent → give up,
  * cooldown → backoff, recoverable → retry next tick. Same map, different retry policy per caller.
  */
 export function atpRetryClass(status) {
@@ -96,9 +99,10 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
     // The Hub answers a node's retry of a bundle it already holds from that node with `rejected` + `already_published`
     // ("published successfully, no action needed"); another node's copy comes back as a quarantined duplicate instead.
     const alreadyPublished = decision === 'rejected' && nonBlankString(payload['reason']) === 'already_published';
+    const heldAsCandidate = decision === 'quarantine' && CANDIDATE_HOLDS.has(nonBlankString(payload['reason']) ?? '');
     // The Hub's own accept carries no receipt_id; its bundle_id names the publication just as well.
     const acceptedReceiptId = receiptId ?? bundleId ?? (alreadyPublished ? targetAssetId : undefined);
-    const accepted = decision === 'accepted' || alreadyPublished;
+    const accepted = decision === 'accepted' || alreadyPublished || heldAsCandidate;
     const contradictory = hasDecisionField
         && hasStatusField
         && (explicitDecision === undefined || explicitStatus === undefined || explicitDecision !== explicitStatus);
@@ -132,6 +136,8 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
             terminal: !accepted, // quarantine/rejected 终态不重试
         };
     }
+    if (status === UPGRADE_REQUIRED)
+        return upgradeRequiredReceipt(payload, receiptId, retryAfterMs);
     // M8-1: 按语义而非纯状态码区分(都终态不重试 = money-safety: 不反复打经济端点).
     // 402=creditShortage(余额不足) / 403=node 失效需 rebind / 409=duplicate / 422=payload 须修 / 429=cooldown.
     const reasonByStatus = { 402: 'credit_shortage', 403: 'node_unauthorized', 409: 'duplicate', 422: 'invalid_payload', 429: 'cooldown' };
@@ -165,6 +171,20 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
         };
     }
     return receipt;
+}
+// The Hub stored the bundle as a candidate awaiting its own review or trial (`_publishHoldReason`): published, not refused.
+const CANDIDATE_HOLDS = new Set(['safety_candidate', 'newcomer_candidate', 'gene_trial']);
+const UPGRADE_REQUIRED = 426;
+const UPGRADE_RETRY_MS = 60_000;
+/** The Hub refuses this build, not this bundle: the same bundle goes through once the node is upgraded. */
+function upgradeRequiredReceipt(payload, receiptId, retryAfterMs) {
+    return {
+        receiptId: receiptId ?? 'upgrade_required',
+        status: 'rejected',
+        reason: nonBlankString(payload['error']) ?? 'upgrade_required',
+        terminal: false,
+        rejection: { code: 'upgrade_required', retryAfterMs: retryAfterMs ?? UPGRADE_RETRY_MS },
+    };
 }
 function isRecord(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);

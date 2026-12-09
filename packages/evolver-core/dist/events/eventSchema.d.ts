@@ -13,8 +13,8 @@ export declare const humanNarrative: z.ZodObject<{
     why: z.ZodOptional<z.ZodString>;
     next: z.ZodOptional<z.ZodString>;
     severity: z.ZodDefault<z.ZodEnum<{
-        warn: "warn";
         error: "error";
+        warn: "warn";
         info: "info";
         notice: "notice";
     }>>;
@@ -49,8 +49,8 @@ export declare const rootEvent: z.ZodObject<{
         why: z.ZodOptional<z.ZodString>;
         next: z.ZodOptional<z.ZodString>;
         severity: z.ZodDefault<z.ZodEnum<{
-            warn: "warn";
             error: "error";
+            warn: "warn";
             info: "info";
             notice: "notice";
         }>>;

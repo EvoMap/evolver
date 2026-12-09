@@ -21,6 +21,7 @@ const REVERIFICATION_FAILURE_REASONS = new Set([
         'invalid_validation', 'candidate_changed', 'execution_failed', 'execution_mismatch', 'execution_unsafe',
         'leak_blocked'].map((reason) => `publish_reverification_${reason}`),
 ]);
+const BOUNTY_PREVIEW_TIMEOUT_MS = 5_000;
 export class ProxyReverificationError extends Error {
     recovery;
     constructor(reason, recovery) {
@@ -56,6 +57,7 @@ export class EvolverProxyClient {
             ...(args.kind ? { kind: args.kind } : {}),
             ...(args.category ? { category: args.category } : {}),
             ...(args.gene ? { gene: args.gene } : {}),
+            ...(args.bountySessionId ? { bounty_session_id: args.bountySessionId } : {}),
             ...(args.limit !== undefined ? { limit: args.limit } : {}),
             ...(expectedHubMode ? { expected_hub_mode: expectedHubMode } : {}),
         }, args.timeoutMs);
@@ -168,17 +170,39 @@ export class EvolverProxyClient {
             ...agentDirectoryBody(args),
         }, args.timeoutMs);
     }
-    createBountyFromMiss(args) {
-        const expectedHubMode = args.expectedHubMode ?? this.expectedHubMode;
-        return this.call('POST', '/bounty/from-miss', {
+    async createBountyFromMiss(args, confirm) {
+        if (!confirm)
+            throw new hub.BountyConfirmationError(hub.BOUNTY_CONFIRMATION_REQUIRED);
+        // Refresh before previewing a new request. Never swap endpoints once confirmation starts.
+        this.reloadFromSettings();
+        const connection = this.connectionSnapshot();
+        const body = this.modeBoundBody({
             question: args.question,
-            ...(args.signals !== undefined ? { signals: args.signals } : {}),
-            ...(args.amount !== undefined ? { amount: args.amount } : {}),
+            signals: args.signals,
+            amount: args.amount,
             ...(args.query ? { query: args.query } : {}),
             ...(args.idempotencyKey ? { idempotency_key: args.idempotencyKey } : {}),
-            ...(args.sessionId ? { session_id: args.sessionId } : {}),
-            ...(expectedHubMode ? { expected_hub_mode: expectedHubMode } : {}),
+            session_id: args.sessionId,
+            mode: args.mode,
         });
+        const preparePath = '/bounty/prepare';
+        const prepared = await this.callOnce('POST', preparePath, { ...recordValue(body), ...(args.missId ? { miss_id: args.missId } : {}) }, { signal: AbortSignal.timeout(BOUNTY_PREVIEW_TIMEOUT_MS) }, connection);
+        if (!prepared.ok)
+            throw this.bountyError(prepared, preparePath);
+        const { challenge, preview } = recordValue(prepared.parsed);
+        const parsedPreview = parseBountyPreview(preview, args, this.expectedHubMode ?? 'public');
+        if (typeof challenge !== 'string' || !/^[0-9a-f-]{36}$/.test(challenge) || !parsedPreview) {
+            throw new hub.BountyConfirmationError(hub.BOUNTY_CONFIRMATION_REQUIRED);
+        }
+        await confirm(parsedPreview);
+        // The local challenge binds a single authenticated endpoint; never replay a write on a new connection.
+        const path = '/bounty/from-miss';
+        const created = await this.callOnce('POST', path, {
+            ...recordValue(body), challenge, attestation: hub.attestBountyConfirmation(connection.token, challenge),
+        }, {}, connection);
+        if (!created.ok)
+            throw this.bountyError(created, path);
+        return created.parsed;
     }
     getBountyStatus(args) {
         const expectedHubMode = args.expectedHubMode ?? this.expectedHubMode;
@@ -423,6 +447,13 @@ export class EvolverProxyClient {
         this.token = next.token;
         return true;
     }
+    bountyError(result, path) {
+        if (path === '/bounty/prepare' && result.status === 404)
+            return new hub.BountyConfirmationError(hub.BOUNTY_CONFIRMATION_REQUIRED);
+        const error = this.proxyError(result, path);
+        return error.message === hub.BOUNTY_CONFIRMATION_REQUIRED || error.message === 'bounty_verified_miss_required'
+            ? new hub.BountyConfirmationError(error.message) : error;
+    }
     proxyError(result, path) {
         if (isDiscoveryPath(path))
             return discoveryHttpError(result.status, result.parsed);
@@ -438,6 +469,17 @@ export class EvolverProxyClient {
             : `evolver proxy ${result.status} ${path}`;
         return new Error(message);
     }
+}
+function parseBountyPreview(value, input, hubMode) {
+    const preview = recordValue(value);
+    const request = recordValue(preview['request']);
+    const signals = request['signals'];
+    if (preview['mode'] !== input.mode || preview['hubMode'] !== hubMode || request['question'] !== input.question
+        || request['amount'] !== input.amount || request['query'] !== input.query
+        || !Array.isArray(signals) || signals.length !== input.signals.length
+        || input.signals.some((signal, index) => signals[index] !== signal))
+        return undefined;
+    return { mode: input.mode, hubMode, request: { question: input.question, amount: input.amount, signals: input.signals, ...(input.query ? { query: input.query } : {}) } };
 }
 function agentDirectoryBody(args) {
     return {

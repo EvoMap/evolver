@@ -6,11 +6,13 @@ import { AuthError, HubClientError, HubUnreachableError, isHubAntiAbuseBlock, te
 import { HUB_AUTH_FAILED, HUB_AUTH_STATUS_STATE_KEY, isSupersededHubAuthFailure, recordHubAuthFailure } from './hubAuthFailure.js';
 import { SyncEngine, SYNC_INTERVALS } from '../sync/engine.js';
 import { LifecycleManager } from '../lifecycle/manager.js';
+import { DEFAULT_IPC_PORT } from './ipcConfig.js';
 import { executeForceUpdate } from '../selfUpdate/executor.js';
 import { reportPendingSelfUpdateLastUpdate, reportSelfUpdateLastUpdate } from '../selfUpdate/lastUpdate.js';
 import { backfillProxyTraceUploads } from '../llm/traceBackfill.js';
 import { invokeRecipeIpc, recipeIpcScope } from './recipeExecution.js';
 import { createMailboxBountyBudgetStore, handleBountyRoute } from './bountyRoutes.js';
+import { BountyConsent } from './bountyConsent.js';
 import { hubAuthFailureHint } from './selectHub.js';
 import { CollaborationFacade } from './collaborationFacade.js';
 import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
@@ -20,11 +22,12 @@ import { recallContextOf } from './recallContext.js';
 import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, curationStatus, runCurationTick } from './backgroundCuration.js';
 import { VerificationContextStore, isObservedCheckEvidence, recordObservedReuse, verificationContextOf } from './observedEvidence.js';
 import { DistillOutcomeLog, TrialControlLog, distillOutcomeOf, trialEffect } from './distillMeasures.js';
+import { HubTrialAllocations, hubTrialDelivery, runtimeEnvClass, withTrialAllocation } from './hubTrial.js';
 import { PublishRecallVerifier, resolvePublishRecallConfig, } from './publishRecallVerifier.js';
 const DEFAULT_PUBLISH_EXECUTION_VERIFY_TIMEOUT_MS = 30_000;
 // A host-observed distillation carries the turn's diff (≤256 KiB) beside the conversation itself.
 const MAX_DISTILL_BODY_BYTES = 512 * 1024;
-export const DEFAULT_IPC_PORT = 19820;
+export { DEFAULT_IPC_PORT };
 // V1 local-proxy compatibility contract; independent of the V2 mailbox envelope schema.
 const PROXY_PROTOCOL_VERSION = '0.1.0';
 const PROXY_STATUS_SCHEMA_VERSION = 1;
@@ -36,6 +39,7 @@ const DEFAULT_ASSET_SEARCH_CACHE_TTL_MS = 30_000;
 const DEFAULT_ASSET_SEARCH_CACHE_MAX = 256;
 const DEFAULT_ASSET_SEARCH_STALE_GRACE_MS = 5 * 60_000;
 const MAX_ASSET_SUBMIT_ITEMS = 50;
+const DECISION_LOCAL_RECALL_LIMIT = 3;
 const ASYNC_ASSET_SUBMIT_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const ASYNC_ASSET_SUBMIT_PREFIX = 'async_asset_submit:';
 const OUTBOUND_HUB_MODE_FIELD = '__evolver_hub_mode';
@@ -112,6 +116,7 @@ export class ProxyDaemon {
     referenceStore;
     remoteAssetById;
     reuseResultReporter;
+    trialControlReporter;
     reviewSubmitter;
     reviewHistory;
     reuseNegativeStreaks = new Map();
@@ -129,6 +134,7 @@ export class ProxyDaemon {
     validator;
     atp;
     bountyBudget;
+    bountyConsent = new BountyConsent();
     collaborationFacade;
     publishRecallVerifier;
     proxyHandler;
@@ -161,6 +167,7 @@ export class ProxyDaemon {
     verificationContexts;
     distillOutcomes;
     trialControls;
+    hubTrials;
     lastRouteAt = 0;
     curationTimer;
     lastCurationAt = 0;
@@ -231,6 +238,8 @@ export class ProxyDaemon {
             ? new DistillOutcomeLog(this.assetStore.baseDir) : undefined;
         this.trialControls = this.assetStore instanceof assetstore.LocalJsonlProvider
             ? new TrialControlLog(this.assetStore.baseDir) : undefined;
+        this.hubTrials = this.assetStore instanceof assetstore.LocalJsonlProvider
+            ? new HubTrialAllocations(this.assetStore.baseDir) : undefined;
         const referenceBase = assetStoreDir ?? deps.assetStore?.baseDir;
         this.referenceStore = referenceBase ? new reference.ReferenceStore(join(referenceBase, 'references')) : undefined;
         this.referenceStore?.search({ max_assets: 1 });
@@ -278,6 +287,9 @@ export class ProxyDaemon {
         this.reuseResultReporter = isReuseResultReporter(hubToUse)
             ? hubToUse
             : (!shadow && isReuseResultReporter(deps.hub) ? deps.hub : undefined);
+        this.trialControlReporter = isTrialControlReporter(hubToUse)
+            ? hubToUse
+            : (!shadow && isTrialControlReporter(deps.hub) ? deps.hub : undefined);
         ({ reviewSubmitter: this.reviewSubmitter, reviewHistory: this.reviewHistory } = initReviewSubsystem(deps.hub, hubToUse, this.assetStore, assetStoreDir, shadow, this.now));
         // validate() makes a LIVE POST /a2a/validate to the real hub (content-safety scan over the asset
         // bundle) — it is the dry-run for a publish that shadow suppresses, so it is disabled under shadow
@@ -394,6 +406,7 @@ export class ProxyDaemon {
     async start() {
         if (this.started)
             throw new Error('ProxyDaemon 已启动');
+        this.assertRequiredPublishPolicy();
         if (this.publishAbortController.signal.aborted)
             this.publishAbortController = new AbortController();
         try {
@@ -559,7 +572,39 @@ export class ProxyDaemon {
             onSuccessfulReuse: settle,
         };
     }
+    async publicationScopeError(bundle) {
+        if (hubNs.containsProjectBoundGene(bundle))
+            return 'project_bound_asset';
+        const store = this.assetStore;
+        if (!(store instanceof assetstore.LocalJsonlProvider))
+            return undefined;
+        const parentIds = new Set();
+        for (const asset of bundle) {
+            if (asset['type'] === 'Capsule' && typeof asset['gene'] === 'string')
+                parentIds.add(asset['gene']);
+        }
+        try {
+            for (const id of parentIds) {
+                const parents = /^sha256:[0-9a-f]{64}$/.test(id) ? [await store.get(id)] : await store.findByLogicalId(id, 2, 'Gene');
+                if (parents.some((parent) => parent?.type === 'Gene' && hubNs.isProjectBoundGene(parent)))
+                    return 'project_bound_asset';
+            }
+        }
+        catch {
+            return 'project_scope_unavailable';
+        }
+        return undefined;
+    }
+    assertRequiredPublishPolicy() {
+        if (!this.deps.requirePublishPolicy)
+            return;
+        if (!(this.assetStore instanceof assetstore.LocalJsonlProvider))
+            throw new assetstore.PublishPolicyRequirementError('policy store unavailable');
+        assetstore.assertPublishPolicyManual(this.assetStore.baseDir);
+    }
     publishMode() {
+        if (this.deps.requirePublishPolicy)
+            return 'manual';
         return this.assetStore instanceof assetstore.LocalJsonlProvider ? assetstore.readPublishPolicy(this.assetStore.baseDir).mode : 'auto';
     }
     async enqueueVerifiedDistillation(body, verifiedExecution, validationPlanDigest, commit, expectedGeneAssetId) {
@@ -574,6 +619,8 @@ export class ProxyDaemon {
             expectedGeneAssetId,
             // Distillation verifies the receipt before persistence; only the final review fence may register it.
             registerPublishReceipt: (receipt, bundle) => hubNs.assertPublishBindingReceipt(bundle, receipt, this.publishBindingLedger.runtimeDigest),
+            authorizeAtomicPublishReceipt: (receipt, bundle) => this.publishBindingLedger.stageAtomic(receipt, bundle),
+            recoverAtomicPublishReceipt: (bundle, verified) => this.publishBindingLedger.recoverAtomic(bundle, verified),
             publishSignal: signal,
             ...(this.deps.publishSanitizeEnv ? { publishSanitizeEnv: this.deps.publishSanitizeEnv } : {}),
         });
@@ -613,10 +660,12 @@ export class ProxyDaemon {
         const taskId = input['task_id'];
         const passed = input['passed'];
         const platform = input['platform'];
-        const isId = (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= 200;
         if (!isId(assetId) || !isId(withheldId) || !isId(taskId) || typeof passed !== 'boolean' || (platform !== undefined && !isId(platform))) {
             return [400, { recorded: false, error: 'invalid_trial_control' }];
         }
+        const hubReporter = this.hubWithholdingReporter(withheldId);
+        if (hubReporter)
+            return [200, await this.relayTrialControl(hubReporter, { assetId, withheldId, taskId, passed }, platform)];
         if (!this.trialControls || !this.assetStore)
             return [200, { recorded: false, reason: 'trial_control_unavailable' }];
         if ((await this.assetStore.get(assetId))?.type !== 'Gene')
@@ -626,13 +675,48 @@ export class ProxyDaemon {
         });
         return [200, result === 'recorded' ? { recorded: true } : { recorded: false, reason: result }];
     }
+    /** A withholding this Proxy did not make is the Hub's, so the Hub counts its control. */
+    hubWithholdingReporter(withheldId) {
+        return this.trialControls?.holds(withheldId) ? undefined : this.trialControlReporter;
+    }
+    /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
+    async relayReuseResult(report, platform) {
+        const sent = withTrialAllocation(report, this.hubTrials?.allocationOf(report.assetId, new Date(this.now())), platform);
+        const receipt = await this.reuseResultReporter.recordReuseResult(sent);
+        if (sent.allocationId && (receipt.recorded || receipt.reason === 'duplicate_report'))
+            this.hubTrials?.reported(sent.assetId, sent.allocationId, new Date(this.now()));
+        return receipt;
+    }
+    /** A failure to reach the Hub stays retryable. */
+    async relayTrialControl(reporter, report, platform) {
+        const host = typeof platform === 'string' ? platform : undefined;
+        try {
+            return { ...await reporter.recordTrialControl({ ...report, ...(host ? { platform: host } : {}), env: runtimeEnvClass(host) }) };
+        }
+        catch (e) {
+            return { recorded: false, reason: safeDaemonErrorMessage(e, MAX_PROXY_TICK_ERROR_LENGTH) };
+        }
+    }
     enqueueDistillPublication(body, distill, now) {
         const env = this.distillPublicationEnvelope(body, distill, now);
-        this.registerDistillPublication(env, distill.publish_receipt);
-        const r = this.store.send(env);
+        const register = () => this.registerDistillPublication(env, distill.publish_receipt);
+        const atomic = body['ir_version'] === hubNs.ATOMIC_POINT_VERSION;
+        if (!atomic)
+            register();
+        const r = atomic ? this.store.sendWithState(env, register) : this.store.send(env);
         if (r.stored)
             this.notifyNewOutbound();
-        return { id: env.id, message_id: env.id, receiptId: r.receiptId, status: 'pending', stored: r.stored };
+        const status = atomic && !r.stored ? this.atomicDistillReplayStatus(env, distill.publish_receipt) : env.status;
+        return { id: env.id, message_id: env.id, receiptId: r.receiptId, status, stored: r.stored };
+    }
+    atomicDistillReplayStatus(env, receipt) {
+        const previous = this.store.getById(env.id);
+        if (!previous || previous.type !== env.type || previous.runtimeNamespace !== env.runtimeNamespace
+            || previous.idempotencyKey !== env.idempotencyKey || wire.canonicalize(previous.payload) !== wire.canonicalize(env.payload)) {
+            throw new Error('atomic_distill_submission_conflict');
+        }
+        this.publishBindingLedger.verify(this.submitEnvelopeAssets(previous), receipt);
+        return previous.status;
     }
     registerDistillPublication(envelope, receipt) {
         const bundle = this.submitEnvelopeAssets(envelope);
@@ -646,6 +730,9 @@ export class ProxyDaemon {
         const description = nonEmptyTrimmed(composeMeta['description']) ?? nonEmptyTrimmed(body.summary);
         return mailbox.createEnvelope({
             type: 'asset_submit',
+            ...(body['ir_version'] === hubNs.ATOMIC_POINT_VERSION ? {
+                id: hubNs.publishBindingDigest('atomic-distill-envelope.v1', [this.publishBindingLedger.runtimeDigest, distill.capsule.asset_id]),
+            } : {}),
             payload: {
                 source: 'conversation_distillation',
                 distill_id: distill.distill_id,
@@ -1176,14 +1263,32 @@ export class ProxyDaemon {
         const qualified = this.qualifyAssets(assets, limit);
         ctx.json(200, { results: qualified.assets, ...qualified, query, ...extra, ...(this.benchmark ? { benchmarkId: this.benchmark.benchmarkId } : {}) });
     }
+    recordBountyMiss(sessionId, lookup, nodeId) {
+        if (!this.hub.bounties || this.shadowMode || nodeId !== this.feedbackNodeId())
+            return undefined;
+        const hasText = !!lookup.text?.trim();
+        const hasSignals = !!lookup.signalsAny?.some((item) => item.trim());
+        if (hasText === hasSignals)
+            return undefined;
+        const scope = hubNs.sanitizeBountyLookupScope(lookup, this.deps.publishSanitizeEnv ?? process.env);
+        return scope ? this.bountyConsent.recordMiss(sessionId, scope, this.now(), nodeId) : undefined;
+    }
     qualifyFetch(ids, assets, missing, admission, rawAssets, verification) {
         const status = admission.review.unavailable ? REVIEW_UNAVAILABLE_FETCH : {};
         const qualified = this.qualifyAssets(assets, assets.length, rawAssets, admission);
         const missingIds = this.benchmark ? ids.filter((id) => !qualified.assets.some((asset) => assetMatchesId(asset, id))) : [...missing];
-        const returned = verification && !admission.review.unavailable && qualified.assets.filter((asset) => rawAssets?.get(asset)?.type === 'Gene' && asRecord(asset['recall'])['trial'] !== true && !admission.withheld.has(asset));
-        const raw = returned && returned.length === 1 ? rawAssets?.get(returned[0]) : undefined;
-        const verified = verification && raw && raw.asset_id === verification.gene_asset_id && wire.verifyAssetId(raw);
+        const matches = verification && !admission.review.unavailable && qualified.assets.filter((asset) => {
+            const raw = rawAssets?.get(asset);
+            return raw?.type === 'Gene' && raw.asset_id === verification.gene_asset_id
+                && asRecord(asset['recall'])['trial'] !== true && !admission.withheld.has(asset);
+        });
+        const raw = matches && matches.length === 1 ? rawAssets?.get(matches[0]) : undefined;
+        const verified = raw && wire.verifyAssetId(raw);
         return { ...qualified, missing: missingIds, ...status, ...(verified ? { decision_verification: verification } : {}) };
+    }
+    /** A Hub trial needs this Proxy to relay the turn's control report and to name the injection in its reuse report. */
+    runsHubTrials() {
+        return !this.benchmark && this.trialControlReporter !== undefined && this.hubTrials !== undefined;
     }
     async recallAssets(query, options) {
         const hub = this.deps.hub;
@@ -1208,7 +1313,7 @@ export class ProxyDaemon {
             }, () => { });
         }
     }
-    async localRecall(text, projectDir, beforeFinish = Promise.resolve()) {
+    async localRecall(text, projectDir, { limit, beforeFinish = Promise.resolve() }) {
         const store = this.assetStore, provenance = this.sourceProvenance, review = this.sourceReview;
         if (!store)
             return undefined;
@@ -1253,7 +1358,7 @@ export class ProxyDaemon {
                 throw new Error('local_recall_timeout');
             // Take fresh approval only after asynchronous history work, with no await before ranking.
             const outcome = read.finish({ provenance: provenance.snapshotNow(), review: review.snapshotNow(),
-                referenceScope: store.referenceScope, ...(this.benchmark ? { benchmark: this.benchmark } : {}) }, reuse);
+                referenceScope: store.referenceScope, ...(this.benchmark ? { benchmark: this.benchmark } : {}) }, reuse, limit);
             if (performance.now() >= deadline)
                 throw new Error('local_recall_timeout');
             return outcome;
@@ -1713,6 +1818,9 @@ export class ProxyDaemon {
             shadowMode: this.shadowMode,
             referenceScope: this.referenceStore?.scope,
             budget: this.bountyBudget,
+            consent: this.bountyConsent,
+            ipcToken: this.deps.ipcToken,
+            nodeId: () => this.feedbackNodeId(),
             sanitizeEnv: this.deps.publishSanitizeEnv ?? process.env,
             now: this.now,
             hubAuthFailed: () => this.hubAuthFailed(),
@@ -1780,7 +1888,7 @@ export class ProxyDaemon {
                 } : {}),
                 recipe_execution_scope: recipeIpcScope(this.hub.recipes?.execution),
                 ...(this.verificationContexts && this.sourceReview ? {
-                    background_curation: curationStatus(this.verificationContexts, this.sourceReview, this.deps.publishVerifierForRoot !== undefined, this.publishMode()),
+                    background_curation: curationStatus(this.verificationContexts, this.sourceReview, this.deps.publishVerifierForRoot !== undefined, this.publishMode(), this.deps.requirePublishPolicy),
                 } : {}),
                 ...(this.distillOutcomes ? { distillation: this.distillOutcomes.summary(new Date(this.now())) } : {}),
                 ...(this.trialControls && this.assetStore ? { trial_effect: await trialEffect(this.assetStore, this.trialControls) } : {}),
@@ -1919,10 +2027,17 @@ export class ProxyDaemon {
             }
             try {
                 let remoteFailure;
+                let authoritativeMiss = false;
+                const nodeId = this.feedbackNodeId();
+                const unfiltered = body.kind === undefined && body.category === undefined && body.gene === undefined;
+                const wantsMiss = unfiltered && typeof body.bounty_session_id === 'string'
+                    && !!body.bounty_session_id.trim() && body.bounty_session_id.length <= 128;
                 const results = await this.searchAssets(query, (error) => {
                     remoteFailure = error;
-                });
-                this.respondAssetSearch(ctx, body, results, limit, remoteFailure === undefined ? {} : assetSearchDegradedResponse(remoteFailure));
+                }, wantsMiss ? (miss) => { authoritativeMiss = miss; } : undefined);
+                const missId = unfiltered && authoritativeMiss && results.length === 0
+                    ? this.recordBountyMiss(body.bounty_session_id, query, nodeId) : undefined;
+                this.respondAssetSearch(ctx, body, results, limit, remoteFailure === undefined ? (missId ? { bounty_miss_id: missId } : {}) : assetSearchDegradedResponse(remoteFailure));
             }
             catch (error) {
                 if (isAuthLikeError(error)) {
@@ -2035,6 +2150,7 @@ export class ProxyDaemon {
             const recallSignals = Array.isArray(body.signals) ? body.signals.filter((s) => typeof s === 'string') : [];
             const recallByContent = ids.length === 0 && (recallText !== undefined || recallSignals.length > 0);
             const verification = decisionEvidence === undefined ? undefined : assetstore.evaluateRecallDecision(decisionEvidence);
+            const localLimit = verification ? DECISION_LOCAL_RECALL_LIMIT : undefined;
             if (decisionEvidence !== undefined && (!verification || !recallByContent || recallText === undefined)) {
                 ctx.json(400, { error: 'invalid_decision_evidence' });
                 return true;
@@ -2055,7 +2171,7 @@ export class ProxyDaemon {
             }
             if (authFailed) {
                 if (recallByContent) {
-                    const local = await this.localRecall([recallText ?? '', ...recallSignals].join('\n'), body.project_dir);
+                    const local = await this.localRecall([recallText ?? '', ...recallSignals].join('\n'), body.project_dir, { limit: localLimit });
                     const admission = this.recallAdmission();
                     const assets = (local?.assets ?? []).filter((asset) => admission.retain(asset, 'qualified'));
                     ctx.json(200, {
@@ -2083,10 +2199,11 @@ export class ProxyDaemon {
                     ...(recallText !== undefined && recallContext !== undefined ? { context: recallContext } : {}),
                     ...(recallSignals.length > 0 ? { signalsAny: recallSignals } : {}),
                     ...(typeof body.limit === 'number' ? { limit: body.limit } : {}),
+                    ...(this.runsHubTrials() ? { trialCapable: true } : {}),
                 }, hubOptions);
                 const [recalled, local] = await Promise.all([
                     recalledPage,
-                    this.localRecall([recallText ?? '', ...recallSignals].join('\n'), body.project_dir, recalledPage),
+                    this.localRecall([recallText ?? '', ...recallSignals].join('\n'), body.project_dir, { limit: localLimit, beforeFinish: recalledPage }),
                 ]);
                 const admission = this.recallAdmission();
                 const { retain, withheld } = admission;
@@ -2118,19 +2235,32 @@ export class ProxyDaemon {
                     return true;
                 }
                 const localIds = new Set(localAssets.map((asset) => asset.asset_id));
-                const remoteEligible = recalled.assets.filter((asset) => !localIds.has(asset.asset_id) && retain(asset, 'hub'));
-                const merged = withinRecallLimit([...localAssets, ...remoteEligible], body.limit, withheld);
+                const delivery = hubTrialDelivery(recalled);
+                const remoteEligible = delivery.assets.filter((asset) => !localIds.has(asset.asset_id) && retain(asset, 'hub'));
+                const trialGene = delivery.injected && !localIds.has(delivery.injected.asset.asset_id) && retain(delivery.injected.asset, 'hub')
+                    ? delivery.injected : undefined;
+                const merged = [...withinRecallLimit([...localAssets, ...remoteEligible], body.limit, withheld), ...(trialGene ? [trialGene.asset] : [])];
                 const qualified = this.qualifyFetch([], merged, [], admission, local?.rawAssets, verification);
                 for (const asset of qualified.assets) {
                     if (!localIds.has(asset.asset_id))
                         this.rememberDeliveredReviewAsset(asset.asset_id, reviewSender);
                 }
+                if (trialGene && qualified.assets.includes(trialGene.asset)) {
+                    this.hubTrials?.injected(trialGene.asset.asset_id, trialGene.allocationId, new Date(this.now()));
+                }
+                const localComplete = !local || (!local.diagnostics.error && !local.diagnostics.truncated && !local.diagnostics.trial_withheld);
+                const unfiltered = body.context === undefined && (body.limit === undefined || (Number.isSafeInteger(body.limit) && Number(body.limit) > 0));
+                const missId = unfiltered && recalled.assets.length === 0 && recalled.verifiedMiss && localComplete
+                    && !local?.assets.length && !withheld.size && !delivery.withheld
+                    ? this.recordBountyMiss(body.bounty_session_id, { ...(recallText ? { text: recallText } : {}), signalsAny: recallSignals }, reviewSender) : undefined;
                 ctx.json(200, {
                     ...qualified,
                     query: body,
                     recalled_by: recalledBy,
                     ...localRecall,
+                    ...(delivery.withheld ? { trial_withheld: delivery.withheld } : {}),
                     ...(qualified.assets.length === 0 && recalled.bountyFallback ? { bounty_fallback: recalled.bountyFallback } : {}),
+                    ...(missId ? { bounty_miss_id: missId } : {}),
                 });
                 return true;
             }
@@ -2220,6 +2350,11 @@ export class ProxyDaemon {
                 ctx.json(400, { error: `asset submit accepts at most ${MAX_ASSET_SUBMIT_ITEMS} items` });
                 return true;
             }
+            const scopeError = outboundBundle && await this.publicationScopeError(outboundBundle);
+            if (scopeError) {
+                ctx.json(scopeError === 'project_bound_asset' ? 422 : 503, { error: scopeError, stored: false, queued: false });
+                return true;
+            }
             const requestedMode = ctx.url.searchParams.get('mode');
             const mode = requestedMode ?? (bundle ? 'sync' : 'async');
             if (mode !== 'sync' && mode !== 'async') {
@@ -2290,6 +2425,10 @@ export class ProxyDaemon {
             });
             return true;
         }
+        if (ctx.route === 'POST /asset/submit-candidate') {
+            await this.submitDraftCandidate(ctx, asRecord(await ctx.readJson()));
+            return true;
+        }
         if (ctx.route === 'POST /asset/validate') {
             // Pre-publish dry-run against the hub's quality + content-safety gate (nothing stored, no credits).
             // Same {assets:[…]} bundle shape as /asset/submit; the adapter wraps it in a GEP-A2A envelope.
@@ -2305,20 +2444,25 @@ export class ProxyDaemon {
                 ctx.json(400, { valid: false, error: 'assets or asset is required' });
                 return true;
             }
+            const scopeError = await this.publicationScopeError(bundle);
+            if (scopeError) {
+                ctx.json(200, { valid: false, reason: scopeError });
+                return true;
+            }
             const sanitized = hubNs.sanitizeBundle(bundle, { env: typeof process !== 'undefined' ? process.env : {} });
             if (sanitized.blocked) {
                 ctx.json(200, { valid: false, reason: 'leak_blocked' });
                 return true;
             }
             if (!this.validator) {
-                ctx.json(200, { valid: false, reason: 'validate_not_configured' });
+                ctx.json(200, validatorUnavailableReceipt(body.validator_nonce));
                 return true;
             }
             try {
-                ctx.json(200, await this.validator.validate(sanitized.bundle));
+                ctx.json(200, configuredValidationReceipt(await this.validator.validate(sanitized.bundle)));
             }
             catch (e) {
-                ctx.json(200, { valid: false, reason: errorMessage(e) });
+                ctx.json(200, configuredValidationReceipt({ valid: false, reason: errorMessage(e) }));
             }
             return true;
         }
@@ -2376,7 +2520,7 @@ export class ProxyDaemon {
             try {
                 const receipt = expectedDestination !== undefined
                     ? await boundFeedback.recordReuseResultBound(parsed.report, adapterDestination)
-                    : await this.reuseResultReporter.recordReuseResult(parsed.report);
+                    : await this.relayReuseResult(parsed.report, parsed.platform);
                 this.afterReuseResultRecorded(parsed.report, receipt, expectedDestination);
                 ctx.json(200, receipt);
             }
@@ -2410,6 +2554,11 @@ export class ProxyDaemon {
                     }
                     return normalized.record;
                 });
+                const scopeError = await this.publicationScopeError(bundle);
+                if (scopeError) {
+                    ctx.json(scopeError === 'project_bound_asset' ? 422 : 503, { ok: false, error: scopeError, binding_verified: false });
+                    return true;
+                }
                 const authorization = this.publishBindingLedger.verify(bundle);
                 // binding_exempt 只表示 ledger 按 parent 规则放行，不是宿主执行回执。
                 ctx.json(200, { ok: true, binding_verified: authorization !== undefined,
@@ -2532,6 +2681,8 @@ export class ProxyDaemon {
                 store: this.assetStore,
                 ...(verifiedExecution ? { verifiedExecution } : {}),
                 registerPublishReceipt: (receipt, bundle) => this.publishBindingLedger.register(receipt, bundle),
+                authorizeAtomicPublishReceipt: (receipt, bundle) => this.publishBindingLedger.stageAtomic(receipt, bundle),
+                recoverAtomicPublishReceipt: (bundle, verified) => this.publishBindingLedger.recoverAtomic(bundle, verified),
                 ...(publishRequested ? { publishSignal: AbortSignal.any([this.publishAbortController.signal, ...(ctx.signal ? [ctx.signal] : [])]) } : {}),
                 ...(this.deps.publishSanitizeEnv ? { publishSanitizeEnv: this.deps.publishSanitizeEnv } : {}),
             });
@@ -2669,7 +2820,7 @@ export class ProxyDaemon {
             return true;
         }
     }
-    async searchAssets(query, onRemoteFailure) {
+    async searchAssets(query, onRemoteFailure, onAuthoritativeMiss) {
         const limit = Math.max(1, Math.min(Number(query.limit ?? 5), 25));
         const local = this.assetStore ? await this.assetStore.search(query) : [];
         if (query.kind === 'AntiGene')
@@ -2677,7 +2828,9 @@ export class ProxyDaemon {
         const localSafe = local.filter((asset) => asset.type !== 'AntiGene');
         let remote;
         try {
-            remote = await this.searchRemoteAssets(query, limit);
+            const result = await this.searchRemoteAssets(query, limit, onAuthoritativeMiss !== undefined);
+            remote = result.value;
+            onAuthoritativeMiss?.(!!result.verifiedMiss && result.verifiedMiss.nodeId === this.feedbackNodeId());
         }
         catch (error) {
             if (isAuthLikeError(error))
@@ -2707,15 +2860,15 @@ export class ProxyDaemon {
         }
         return out;
     }
-    async searchRemoteAssets(query, limit) {
+    async searchRemoteAssets(query, limit, needsFreshMiss) {
         const key = assetSearchCacheKey(this.deps.runtimeNamespace, query, limit);
         const now = this.now();
         const cached = this.assetSearchCache.get(key);
-        if (cached && cached.expiresAt > now)
-            return cached.value;
+        if (cached && cached.expiresAt > now && (!needsFreshMiss || cached.value.length > 0))
+            return cached;
         if (now < this.assetSearchCooldownUntil) {
             if (cached && cached.staleUntil > now)
-                return cached.value;
+                return { value: cached.value };
             if (cached)
                 this.assetSearchCache.delete(key);
             throw new HubClientError(429, { error: 'rate_limited', source: 'asset_search_client_cooldown' }, this.assetSearchCooldownUntil - now);
@@ -2725,11 +2878,13 @@ export class ProxyDaemon {
             return inflight;
         const request = (async () => {
             try {
-                const value = (await this.deps.hub.search(query))
-                    .filter((asset) => asset.type !== 'AntiGene')
-                    .slice(0, limit);
-                this.cacheRemoteAssetSearch(key, value, this.now());
-                return value;
+                const nodeId = this.feedbackNodeId();
+                const page = this.deps.hub.searchPage
+                    ? await this.deps.hub.searchPage(query) : { assets: await this.deps.hub.search(query) };
+                const result = { value: page.assets.filter((asset) => asset.type !== 'AntiGene').slice(0, limit),
+                    ...(page.verifiedMiss === true && page.assets.length === 0 && nodeId === this.feedbackNodeId() ? { verifiedMiss: { nodeId } } : {}) };
+                this.cacheRemoteAssetSearch(key, result, this.now());
+                return result;
             }
             catch (error) {
                 const retryAfterMs = assetSearchRetryAfterMs(error, this.assetSearchCacheTtlMs);
@@ -2738,7 +2893,7 @@ export class ProxyDaemon {
                     this.assetSearchCooldownUntil = Math.max(this.assetSearchCooldownUntil, rateLimitedAt + retryAfterMs);
                     const stale = this.assetSearchCache.get(key);
                     if (stale && stale.staleUntil > rateLimitedAt)
-                        return stale.value;
+                        return { value: stale.value };
                 }
                 throw error;
             }
@@ -2751,7 +2906,7 @@ export class ProxyDaemon {
         void request.then(clearInflight, clearInflight);
         return request;
     }
-    cacheRemoteAssetSearch(key, value, now) {
+    cacheRemoteAssetSearch(key, result, now) {
         if (this.assetSearchCache.size >= this.assetSearchCacheMax && !this.assetSearchCache.has(key)) {
             const oldest = this.assetSearchCache.keys().next().value;
             if (oldest !== undefined)
@@ -2759,10 +2914,44 @@ export class ProxyDaemon {
         }
         this.assetSearchCache.delete(key);
         this.assetSearchCache.set(key, {
-            value,
+            value: result.value,
             expiresAt: now + this.assetSearchCacheTtlMs,
             staleUntil: now + this.assetSearchCacheTtlMs + this.assetSearchStaleGraceMs,
         });
+    }
+    /** A stored draft goes to the Hub's trial as Gene + a no-claim Capsule; its own trace never leaves this node. */
+    async submitDraftCandidate(ctx, body) {
+        if (hubModeMismatch(body['expected_hub_mode'], this.deps.hubMode))
+            return ctx.json(409, { error: 'proxy_hub_mode_mismatch' });
+        let pair;
+        try {
+            pair = hubNs.draftPairOf(body['assets']);
+        }
+        catch {
+            return ctx.json(422, { error: 'candidate_submit_invalid', publish_status: 'failed', queued: false });
+        }
+        const refusal = await this.draftCandidateRefusal(pair);
+        if (refusal)
+            return ctx.json(refusal.status, { error: refusal.error, publish_status: 'failed', queued: false });
+        if (this.hubAuthFailed())
+            return ctx.json(401, this.hubAuthFailureBody({ publish_status: 'failed', queued: false, stored: false }));
+        if (ctx.signal?.aborted || this.publishAbortController.signal.aborted) {
+            return ctx.json(503, { error: 'proxy_shutting_down', publish_status: 'failed', queued: false });
+        }
+        const candidate = hubNs.candidateCapsuleOf(pair);
+        const envelope = this.createSynchronousAssetSubmitEnvelope([pair.gene, candidate], 'draft_candidate', ctx.now);
+        this.writeSynchronousAssetSubmitOutcome(ctx, await this.publishSynchronousBundle(envelope), { message_id: envelope.id, candidate_capsule_id: candidate.asset_id });
+    }
+    async draftCandidateRefusal({ gene, capsule }) {
+        if (!this.assetStore)
+            return { status: 503, error: 'asset_store_unavailable' };
+        const stored = await Promise.all([this.assetStore.get(gene.asset_id), this.assetStore.get(capsule.asset_id)]);
+        if (stored.some((record) => !record))
+            return { status: 404, error: 'candidate_draft_not_stored' };
+        if (hubNs.isProjectBoundGene(gene))
+            return { status: 422, error: 'candidate_project_bound' };
+        const retracted = [gene, capsule].some((asset) => this.sourceReview?.get(asset.asset_id)?.state === 'rejected');
+        return retracted ? { status: 409, error: 'candidate_draft_retracted' } : undefined;
     }
     async publishAssetSubmitSynchronously(ctx, items, composeRecipe = true, composeMeta = {}) {
         const abortSynchronousPublish = () => {
@@ -3154,12 +3343,12 @@ export class ProxyDaemon {
             ...failure,
         }, this.now());
     }
-    writeSynchronousAssetSubmitOutcome(ctx, outcome) {
+    writeSynchronousAssetSubmitOutcome(ctx, outcome, extra = {}) {
         if (outcome.kind === 'accepted') {
-            ctx.json(200, withSynchronousPublishStatus(outcome.receipt, 'accepted'));
+            ctx.json(200, { ...withSynchronousPublishStatus(outcome.receipt, 'accepted'), ...extra });
         }
         else if (outcome.kind === 'failed') {
-            ctx.json(outcome.statusCode, withSynchronousPublishStatus(outcome.body, 'failed'));
+            ctx.json(outcome.statusCode, { ...withSynchronousPublishStatus(outcome.body, 'failed'), ...extra });
         }
         else {
             ctx.json(202, {
@@ -3168,6 +3357,7 @@ export class ProxyDaemon {
                 durable: true,
                 publish_status: 'pending',
                 queued: true,
+                ...extra,
             });
         }
     }
@@ -3285,6 +3475,9 @@ function localRecallReport(local) {
 }
 function isAssetByIdFetcher(value) {
     return Boolean(value && typeof value === 'object' && typeof value.fetchAssetById === 'function');
+}
+function isTrialControlReporter(value) {
+    return Boolean(value && typeof value === 'object' && typeof value.recordTrialControl === 'function');
 }
 function isReuseResultReporter(value) {
     return Boolean(value && typeof value === 'object' && typeof value.recordReuseResult === 'function');
@@ -3532,6 +3725,16 @@ function privateFeedbackDestinationId(adapterDestination, nodeId, namespace) {
     return `sha256:${createHash('sha256').update(JSON.stringify([
         'private', adapterDestination, nodeId, namespace,
     ])).digest('hex')}`;
+}
+function validatorUnavailableReceipt(nonce) {
+    const supported = typeof nonce === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(nonce);
+    return { valid: false, reason: 'validate_not_configured', ...(supported ? { validator_nonce: nonce } : {}) };
+}
+function configuredValidationReceipt(receipt) {
+    const body = asRecord(receipt);
+    const reason = body['reason'] ?? asRecord(body['payload'])['reason'];
+    // Keep the absence marker reserved for the Proxy, including for legacy clients.
+    return reason === 'validate_not_configured' ? { valid: false, reason: 'validation_failed' } : receipt;
 }
 function isValidator(value) {
     return Boolean(value && typeof value === 'object' && typeof value.validate === 'function');
@@ -3803,7 +4006,8 @@ async function resolveVerifiedExecutionAfterPreflight(verifier, input, timeoutMs
     if (parentSignals.some((signal) => signal.aborted))
         return undefined;
     const preflight = await hubNs.distillConversation(input, { persist: false, ...(genePolicy ? { genePolicy } : {}) });
-    if (parentSignals.some((signal) => signal.aborted) || !preflight.ok || !preflight.quality.ok)
+    if (parentSignals.some((signal) => signal.aborted) || !preflight.ok || !preflight.quality.ok
+        || hubNs.isProjectBoundGene(preflight.gene))
         return undefined;
     const validation = declaredValidationCommands(input);
     if (!validation)
@@ -4127,34 +4331,39 @@ function submittedAssetIds(result, fallback) {
     }
     return fallback.map((asset) => asset.asset_id);
 }
-function mapSynchronousPublishFailure(error) {
-    if (error instanceof hubNs.PublishRejectedError) {
-        const status = publishRejectionStatus(error.status);
-        if (status === 'cooldown') {
-            return {
-                statusCode: 429,
-                body: {
-                    error: 'hub_rate_limited',
-                    ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}),
-                },
-            };
-        }
-        if (status === 'credit_shortage') {
-            return { statusCode: 402, body: { error: 'hub_payment_required' } };
-        }
+function publishRejectionFailure(error) {
+    const status = publishRejectionStatus(error.status);
+    if (status === 'cooldown') {
         return {
-            statusCode: error.terminal ? 422 : 503,
+            statusCode: 429,
             body: {
-                error: 'publish_rejected',
-                status,
-                terminal: error.terminal,
-                reason: status === 'leak_blocked'
-                    ? 'sensitive data detected before publish'
-                    : 'Hub did not accept the publish',
+                error: 'hub_rate_limited',
                 ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}),
             },
         };
     }
+    if (status === 'credit_shortage') {
+        return { statusCode: 402, body: { error: 'hub_payment_required' } };
+    }
+    if (status === 'upgrade_required') {
+        return { statusCode: 426, body: { error: 'hub_upgrade_required', ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}) } };
+    }
+    return {
+        statusCode: error.terminal ? 422 : 503,
+        body: {
+            error: 'publish_rejected',
+            status,
+            terminal: error.terminal,
+            reason: status === 'leak_blocked'
+                ? 'sensitive data detected before publish'
+                : 'Hub did not accept the publish',
+            ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}),
+        },
+    };
+}
+function mapSynchronousPublishFailure(error) {
+    if (error instanceof hubNs.PublishRejectedError)
+        return publishRejectionFailure(error);
     if (error instanceof AuthError || errorName(error) === 'AuthError') {
         return {
             statusCode: 401,
@@ -4196,6 +4405,7 @@ function publishRejectionStatus(value) {
         || value === 'leak_blocked'
         || value === 'cooldown'
         || value === 'credit_shortage'
+        || value === 'upgrade_required'
         ? value
         : 'rejected';
 }
@@ -4264,6 +4474,8 @@ function optionalNonNegativeNumberBody(body, keys, error) {
     return { value };
 }
 const REUSE_RESULT_OUTCOMES = new Set(['success', 'failed', 'mismatched', 'stale', 'unsafe']);
+const isId = (value) => typeof value === 'string' && value.trim().length > 0 && value.length <= 200;
+/** `platform` names the host the turn ran on; it stays with the Proxy and never goes to the Hub as a report field. */
 function parseReuseResultReport(value) {
     const body = asRecord(value);
     const assetId = stringBody(body, 'assetId') ?? stringBody(body, 'asset_id');
@@ -4285,7 +4497,11 @@ function parseReuseResultReport(value) {
     const evidence = optionalEvidenceBody(body);
     if ('error' in evidence)
         return { error: evidence.error };
+    const platform = body['platform'];
+    if (platform !== undefined && !isId(platform))
+        return { error: 'invalid_platform' };
     return {
+        ...(platform ? { platform } : {}),
         report: {
             assetId,
             outcome,

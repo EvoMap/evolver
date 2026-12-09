@@ -142,6 +142,7 @@ const LEGACY_BEARER_POST_PATHS = new Set([
     '/a2a/bounty/from-miss',
     '/a2a/trigger-feedback',
     '/a2a/trigger-feedback/get',
+    '/a2a/trial-control',
 ]);
 function requestHeaderName(headers, name) {
     const normalized = name.toLowerCase();

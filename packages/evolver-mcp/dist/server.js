@@ -41,6 +41,8 @@ export class EvolverMcpServer {
             if (name.startsWith('evolver_experience_') && e instanceof assetstore.ExperienceError && e.code === 'ACTIVITY_NOT_ADMITTED') {
                 return { ok: false, error: e.message, code: e.code };
             }
+            if (e instanceof hub.BountyConfirmationError)
+                return { ok: false, error: e.code, code: e.code };
             if (e instanceof hub.RecipeExecutionError || e instanceof DiscoveryError)
                 return { ok: false, error: e.code, code: e.code, status: e.status, ...(e.retryAfterMs !== undefined ? { retryAfterMs: e.retryAfterMs } : {}) };
             if (name === 'evolver_recipe_search')

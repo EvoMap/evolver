@@ -19,7 +19,7 @@ export interface PublishReceipt {
     terminal?: boolean;
     /** Adapter-owned structured rejection metadata; callers must not infer policy from free-form `reason`. */
     rejection?: {
-        code: 'invalid_request' | 'credit_shortage' | 'node_unauthorized' | 'not_found' | 'duplicate' | 'invalid_payload' | 'cooldown' | 'hub_rejected';
+        code: 'invalid_request' | 'credit_shortage' | 'node_unauthorized' | 'not_found' | 'duplicate' | 'invalid_payload' | 'cooldown' | 'upgrade_required' | 'hub_rejected';
         retryAfterMs?: number;
     };
     /** M8-1: 公版经济侧只读回执(core 不解释经济语义, 仅透传供观测/UI). private hub 多为空. */
@@ -48,7 +48,43 @@ export interface PublishOptions {
     idempotencyKey?: string;
 }
 /** 资产查询. 复用 assetstore SearchQuery, 不发明第二套查询 DSL. */
-export type HubQuery = SearchQuery;
+export type HubQuery = SearchQuery & {
+    /** The caller reports how a turn ended when the Hub holds a trial Gene back from it, so the Hub may run a trial on this recall. */
+    trialCapable?: boolean;
+};
+/** The environment class a reuse ran in; the Hub records it for the trial rounds it counts. */
+export interface RuntimeEnvClass {
+    host?: string;
+    platform?: string;
+    arch?: string;
+    node_major?: number;
+    model_family?: string;
+}
+/** The one trial Gene a recall can carry: injected into the results, or held back so the turn serves as its control. */
+export type FetchTrial = {
+    arm: 'inject';
+    assetId: string;
+    allocationId: string;
+} | {
+    arm: 'holdout';
+    assetId: string;
+    withheldId: string;
+};
+/** How a turn ended that a trial Gene was held back from. */
+export interface TrialControlReport {
+    assetId: string;
+    withheldId: string;
+    taskId: string;
+    passed: boolean;
+    platform?: string;
+    env?: RuntimeEnvClass;
+}
+/** `duplicate` means the control was taken before; `not_withheld` and a terminal rejection never succeed on resend. */
+export interface TrialControlReceipt {
+    recorded: boolean;
+    reason?: string;
+    terminal?: true;
+}
 /** task 子系统事件(订阅流元素). 公版含经济上下文(bounty/credit), 私有仅 workflow. */
 export interface TaskEvent {
     taskId: string;
@@ -128,6 +164,8 @@ export interface ReuseResultReport {
     reason?: string;
     /** Caller-produced evidence. Adapters may omit local-only provenance; the Hub owns its schema and weighting. */
     evidence?: Record<string, unknown>;
+    /** The trial allocation that injected this asset into the turn. */
+    allocationId?: string;
     /**
      * Stable logical identity of THIS reuse report. The Hub derives
      * asset_feedback_event.event_id from (asset_id, reporter_node_id,
@@ -252,6 +290,8 @@ export interface ValidateReceipt {
     /** hub 原始 payload 透传(target_asset_id / content_safety_warning / privacy_guidance 等); core 不解释. */
     raw?: unknown;
 }
+/** A transport success is insufficient without an affirmative Hub validation verdict. */
+export declare function hasExplicitValidatePass(body: unknown): boolean;
 export type RecipeAssetType = 'Gene' | 'Capsule';
 /** A recipe step references an owned Gene/Capsule asset by content id. */
 export interface RecipeStep {
@@ -414,11 +454,18 @@ export type FetchPage = {
     assets: AssetRecord[];
     confirmRequired: false;
     bountyFallback?: BountyFallbackHint;
+    verifiedMiss?: true;
+    trial?: FetchTrial;
 } | {
     assets: [];
     confirmRequired: true;
     creditCostPreview: Record<string, unknown>;
 };
+export interface AssetSearchPage {
+    assets: AssetRecord[];
+    /** Set only when the adapter can establish a completed lookup with zero matches. */
+    verifiedMiss?: true;
+}
 export interface HubCapability {
     triggerFeedback?: import('./triggerFeedback.js').TriggerFeedbackCapability;
     references?: import('../reference/decoder.js').ReferenceCapability;
@@ -435,10 +482,13 @@ export interface HubCapability {
     fetchPage?(query: HubQuery, options?: HubRequestOptions): Promise<FetchPage>;
     /** 搜索资产. 与 fetch 同 shape, 差异在 hub 侧召回策略. */
     search(query: HubQuery): Promise<AssetRecord[]>;
+    searchPage?(query: HubQuery): Promise<AssetSearchPage>;
     /** 可选: 按 content-addressed asset_id 拉单个 full asset. private adapter/proxy 用它保证只 fetch 一个 winner. */
     fetchAssetById?(assetId: string, options?: FetchAssetByIdOptions): Promise<AssetRecord | null>;
     /** 可选: 报告某个资产被复用后的结果. PHub/enterprise adapter 实现; 不支持时 runtime 应明确降级. */
     recordReuseResult?(report: ReuseResultReport): Promise<ReuseResultReceipt>;
+    /** Optional: report the control round of a trial Gene the Hub held back. Only a Hub that runs trials implements it. */
+    recordTrialControl?(report: TrialControlReport): Promise<TrialControlReceipt>;
     /** 可选: 对已拉取并复用的外部资产提交 1-5 星客观评价(POST /a2a/assets/:assetId/reviews). */
     submitAssetReview?(assetId: string, review: {
         sender_id?: string;

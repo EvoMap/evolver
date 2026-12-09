@@ -21,8 +21,19 @@ export interface GeneLearningView {
     avgScore: number;
     recentCapsuleIds: string[];
 }
+export interface LearningHistoryOptions {
+    /**
+     * Leave out the Capsule distillation wrote for the session it distilled (marked by `content.capsule_origin`): it records
+     * how that session ended, not how a reuse of the Gene went, so reuse evidence — promotion — must not count it.
+     */
+    excludeDistillationSession?: boolean;
+}
 /** 扫该 gene 关联的 Capsule, 派生学习视图(只读, 不落库). */
-export declare function aggregateLearningHistory(provider: AssetStoreProvider, geneId: string, recentN?: number): Promise<GeneLearningView>;
+export declare function aggregateLearningHistory(provider: AssetStoreProvider, geneId: string, recentN?: number, opts?: LearningHistoryOptions): Promise<GeneLearningView>;
+/** One read shared by callers that need multiple views of a Gene's evidence. */
+export declare function readLearningHistoryCapsules(provider: AssetStoreProvider, geneId: string): Promise<AssetRecord[]>;
+/** Reuse evidence excludes the original distillation session outcome. */
+export declare function summarizeReuseLearningHistory(geneId: string, eligibleCapsules: readonly AssetRecord[], recentN?: number): GeneLearningView;
 /** The same view over Capsules the caller already selected for this gene and checked for execution eligibility. */
 export declare function summarizeLearningHistory(geneId: string, caps: readonly AssetRecord[], recentN?: number): GeneLearningView;
 /** M3-5: 校验 agent 提交的 proof_of_work(zod). 返回规范化值或抛. */

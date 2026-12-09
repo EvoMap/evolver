@@ -16,7 +16,7 @@ function namedIdentity(path) {
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)
         throw new AuditWriteSkipped('path_changed');
-    return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    return `${stat.ino}:${stat.birthtimeMs}`;
 }
 function descriptorMatchesPath(stat, path) {
     // Windows admission holds a no-delete-share HANDLE and verifies its native
@@ -31,13 +31,14 @@ function targetMatches(expected, actual) {
     if (expected === null)
         return true;
     if (!expected.startsWith('['))
-        return expected === actual;
+        return sameDurableIdentity(expected, actual);
     const values = JSON.parse(expected);
-    return Array.isArray(values) && values.length === 2 && values.every(value => typeof value === 'string') && values.includes(actual);
+    return Array.isArray(values) && values.length === 2 && values.every(value => typeof value === 'string') && values.some(value => sameDurableIdentity(value, actual));
 }
 import { appendExperienceAudit, recoverExperienceAuditUnderLock, isExperienceAuditKey } from './experienceAuditJournal.js';
 import { RootOperationError, assertNoPendingRootOperation, confirmRootOperation, readRootOperationHistory, repairRootOperation, rootOperationPrefixHash, rootOperationFileIdentity, rootOperationRootOwned, rootOperationRequestHash, rootOperationEventHash, snapshotRootOperation, validateRootOperationId, validateRootOperationReceipt, validateRootOperationTicket, withRootOperationJournal } from './rootEventOperations.js';
 import { rootEvent, parseRootEvent, EVENT_SCHEMA_VERSION } from './eventSchema.js';
+import { sameDurableIdentity } from '../util/durableJournal.js';
 /** 单行字节上限, 保 O_APPEND+write 在 ext4 的原子性 (军杰 §3.2). */
 export const MAX_LINE_BYTES = 4096;
 export const MAX_PROTECTED_HISTORY_BYTES = 256 * 1024 * 1024;
@@ -576,7 +577,7 @@ export class EventStore {
                         continue;
                     const path = archive ? join(rootEventArchiveDir(opts.path), archive) : opts.path;
                     try {
-                        if (namedIdentity(path) !== locator.identity)
+                        if (!sameDurableIdentity(locator.identity, namedIdentity(path)))
                             continue;
                     }
                     catch (error) {
@@ -587,14 +588,14 @@ export class EventStore {
                     // Existing-only handles: absence never creates a new log or grants permission to replay.
                     const handle = await openAuditFile(path, auditFileLimit(), budget, true);
                     const found = await withAuditCleanup(async () => {
-                        if (!descriptorMatchesPath(await handle.stat(), path) || namedIdentity(path) !== locator.identity)
+                        if (!descriptorMatchesPath(await handle.stat(), path) || !sameDurableIdentity(locator.identity, namedIdentity(path)))
                             return false;
                         const bytes = Buffer.from(plan.line), actual = Buffer.alloc(bytes.length);
                         const read = await handle.read(actual, 0, actual.length, locator.offset);
                         if (read.bytesRead !== bytes.length || !actual.equals(bytes))
                             return false;
                         await handle.sync();
-                        if (!descriptorMatchesPath(await handle.stat(), path) || namedIdentity(path) !== locator.identity)
+                        if (!descriptorMatchesPath(await handle.stat(), path) || !sameDurableIdentity(locator.identity, namedIdentity(path)))
                             return false;
                         authority.projected();
                         return true;
@@ -612,7 +613,7 @@ export class EventStore {
             if (saved.targetIdentity) {
                 try {
                     const named = lstatSync(opts.path);
-                    if (!targetMatches(saved.targetIdentity, `${named.dev}:${named.ino}:${named.birthtimeMs}`) || named.isSymbolicLink() || named.nlink !== 1) {
+                    if (!targetMatches(saved.targetIdentity, `${named.ino}:${named.birthtimeMs}`) || named.isSymbolicLink() || named.nlink !== 1) {
                         authority.unknown('target_changed');
                         return 'unknown';
                     }

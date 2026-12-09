@@ -686,8 +686,10 @@ export class UnionReadStore {
     // keeps the union exactly as capable as the pool it writes to.
     putConditional;
     putBundle;
+    admitGeneBundleV1;
     putBundleWithLocalContextV1;
     readLocalContextsV1;
+    readLocalCapsuleEvidenceV1;
     putFrozen;
     putFrozenConditional;
     // Conditional for the same reason, on the read side: cliContracts.findLogicalAsset and
@@ -754,11 +756,16 @@ export class UnionReadStore {
         const { putBundle, putConditional, putFrozen, putFrozenConditional, putBundleWithLocalContextV1, readLocalContextsV1 } = primary;
         if (putBundle)
             this.putBundle = (assets) => putBundle.call(primary, assets);
+        // A local case must be attached to a Gene owned by the same writable pool.
+        if (primary.admitGeneBundleV1)
+            this.admitGeneBundleV1 = primary.admitGeneBundleV1.bind(primary);
         if (putBundleWithLocalContextV1)
             this.putBundleWithLocalContextV1 = (assets, context) => putBundleWithLocalContextV1.call(primary, assets, context);
         // Project context belongs to the writable local pool, never a foreign source.
         if (readLocalContextsV1)
             this.readLocalContextsV1 = (ids) => readLocalContextsV1.call(primary, ids);
+        if (primary.readLocalCapsuleEvidenceV1)
+            this.readLocalCapsuleEvidenceV1 = primary.readLocalCapsuleEvidenceV1.bind(primary);
         if (putConditional)
             this.putConditional = (asset, options) => putConditional.call(primary, asset, options);
         if (putFrozen)

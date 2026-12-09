@@ -35,6 +35,7 @@ export declare const COMMAND_GROUPS: {
     readonly 'asset-log': "Assets";
     readonly 'asset-trust': "Assets";
     readonly 'asset-health': "Assets";
+    readonly 'asset-decide': "Assets";
     readonly 'asset-evolution': "Assets";
     readonly 'asset-repair': "Assets";
     readonly material: "Assets";

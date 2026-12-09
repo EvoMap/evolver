@@ -3,13 +3,23 @@ import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { assetstore, events, exec as execCore, mailbox } from '@evomap/evolver-core';
+import { fileURLToPath } from 'node:url';
+import { assetstore, bootstrap, events, exec as execCore, mailbox, util } from '@evomap/evolver-core';
 import { buildEvolverTools } from './tools.js';
 import { buildEvolverPrimer } from './primer.js';
 import { EvolverMcpServer, UnknownToolError } from './server.js';
 import { proxyClientFromEnv } from './proxyClient.js';
 import { loadEnvFileFromEnvOrThrow } from './envFile.js';
-import { bootstrap } from '@evomap/evolver-core';
+import { BountyElicitation, supportsBountyElicitation } from './bountyElicitation.js';
+function isEvolverMcpPackage(pkg) {
+    return pkg.name === '@evomap/evolver-mcp' || pkg.name === '@evomap/evolver';
+}
+const buildVersion = process.env.EVOLVER_CLI_VERSION?.trim();
+const serverVersion = util.resolveRuntimeVersion({
+    startDir: dirname(fileURLToPath(import.meta.url)),
+    isPackage: isEvolverMcpPackage,
+    ...(buildVersion && buildVersion !== '0.0.0' ? { fallback: buildVersion } : {}),
+});
 try {
     loadEnvFileFromEnvOrThrow(process.env);
 }
@@ -53,13 +63,26 @@ const connId = `mcp-${randomUUID()}`;
 // clientInfo is a caller-supplied display label, never authenticated host identity.
 let clientName = 'MCP client';
 let initialized = false;
+let formElicitation = false;
+let inputEnded = false;
+const bountyCalls = new Map();
+let bountySignal;
+const bountyElicitation = new BountyElicitation(send);
 const experienceClient = () => ({ connectionId: connId, transport: 'mcp_stdio', clientName,
     ...(process.env['EVOLVER_ONBOARDING_RUNTIME'] ? { runtime: process.env['EVOLVER_ONBOARDING_RUNTIME'] } : {}),
 });
 const triggerFeedback = execCore.createTriggerFeedbackLocalFacade(process.env);
 const server = new EvolverMcpServer(buildEvolverTools({ store, mailbox: mailboxStore, ingestor, cycleId: connId, experienceClient,
+    bountySearchEnabled: () => formElicitation && !inputEnded,
+    bountyConfirmation: () => {
+        const signal = bountySignal;
+        return formElicitation && !inputEnded && signal && !signal.aborted
+            ? (preview) => bountyElicitation.confirm(preview, signal) : undefined;
+    },
     ...(proxy ? { proxy } : {}), ...(triggerFeedback ? { triggerFeedback } : {}) }), { instructions: buildEvolverPrimer({ proxy: !!proxy }) });
 function send(message) {
+    if (closing)
+        return;
     process.stdout.write(`${JSON.stringify(message)}\n`);
 }
 function ok(id, result) {
@@ -71,7 +94,7 @@ function fail(id, code, message) {
 function asRecord(value) {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
-async function handle(req) {
+async function handle(req, confirmationSignal) {
     const id = req.id ?? null;
     const method = req.method;
     if (!method)
@@ -88,12 +111,13 @@ async function handle(req) {
             return fail(id, -32600, 'MCP session already initialized');
         initialized = true;
         const params = asRecord(req.params);
+        formElicitation = supportsBountyElicitation(params);
         const info = asRecord(params['clientInfo']);
         clientName = typeof info['name'] === 'string' ? info['name'] : 'MCP client';
         ok(id, {
             protocolVersion: typeof params['protocolVersion'] === 'string' ? params['protocolVersion'] : '2024-11-05',
             capabilities: { tools: {} },
-            serverInfo: { name: 'evolver-mcp', version: '0.0.0' },
+            serverInfo: { name: 'evolver-mcp', version: serverVersion },
             // Quiet mechanism primer (#mcp-onboarding): keep tool workflow available without encouraging user-visible
             // narration of routine Evolver checks.
             ...(server.instructions ? { instructions: server.instructions } : {}),
@@ -112,6 +136,7 @@ async function handle(req) {
         const params = asRecord(req.params);
         const name = typeof params['name'] === 'string' ? params['name'] : '';
         const args = asRecord(params['arguments']);
+        bountySignal = confirmationSignal;
         try {
             const r = await server.callTool(name, args);
             ok(id, {
@@ -123,6 +148,9 @@ async function handle(req) {
             const message = err instanceof UnknownToolError ? err.message : (err instanceof Error ? err.message : String(err));
             fail(id, err instanceof UnknownToolError ? -32601 : -32603, message);
         }
+        finally {
+            bountySignal = undefined;
+        }
         return;
     }
     fail(id, -32601, `unknown method: ${method}`);
@@ -131,37 +159,74 @@ let resolveStdioLifetime;
 export const stdioLifetime = new Promise((resolve) => { resolveStdioLifetime = resolve; });
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 let requestQueue = Promise.resolve();
-async function processLine(line) {
+function enqueue(work) {
+    requestQueue = requestQueue.then(work).catch(() => undefined);
+}
+function receiveClientResponse(req) {
+    // Client responses must be delivered while tools/call awaits the correlated form.
+    if (bountyElicitation.receive(req))
+        return true;
+    if (req['jsonrpc'] === '2.0' && req['method'] === 'notifications/cancelled' && req['id'] === undefined) {
+        const cancelled = asRecord(req['params'])['requestId'];
+        if (typeof cancelled === 'string' || typeof cancelled === 'number')
+            bountyCalls.get(cancelled)?.abort();
+        return true;
+    }
+    return !Object.hasOwn(req, 'method') && (Object.hasOwn(req, 'result') || Object.hasOwn(req, 'error'));
+}
+function queueRequest(req) {
+    const id = req['id'];
+    const isBounty = req['jsonrpc'] === '2.0' && req['method'] === 'tools/call'
+        && asRecord(req['params'])['name'] === 'evolver_bounty_from_miss';
+    const key = isBounty && (typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id))) ? id : undefined;
+    if (key !== undefined && bountyCalls.has(key)) {
+        enqueue(() => fail(key, -32600, 'duplicate request ID'));
+        return;
+    }
+    const cancellation = key === undefined ? undefined : new AbortController();
+    if (key !== undefined && cancellation)
+        bountyCalls.set(key, cancellation);
+    enqueue(async () => {
+        try {
+            await handle(req, cancellation?.signal);
+        }
+        catch (err) {
+            fail(typeof id === 'string' || typeof id === 'number' ? id : null, -32603, err instanceof Error ? err.message : String(err));
+        }
+        finally {
+            if (key !== undefined)
+                bountyCalls.delete(key);
+        }
+    });
+}
+rl.on('line', (line) => {
     const raw = line.trim();
     if (!raw)
         return;
-    let req;
     try {
-        req = JSON.parse(raw);
+        const req = asRecord(JSON.parse(raw));
+        if (!receiveClientResponse(req))
+            queueRequest(req);
     }
     catch (err) {
-        fail(null, -32700, err instanceof Error ? err.message : String(err));
-        return;
+        enqueue(() => fail(null, -32700, err instanceof Error ? err.message : String(err)));
     }
-    try {
-        await handle(req);
-    }
-    catch (err) {
-        fail(req.id ?? null, -32603, err instanceof Error ? err.message : String(err));
-    }
-}
-rl.on('line', (line) => {
-    const next = requestQueue.then(() => processLine(line), () => processLine(line));
-    requestQueue = next.catch(() => undefined);
 });
 function finishStdio() {
     if (closing)
         return;
     closing = true;
+    for (const call of bountyCalls.values())
+        call.abort();
     box?.close();
     resolveStdioLifetime();
     setImmediate(() => process.exit(0));
 }
-rl.on('close', () => { void requestQueue.finally(finishStdio); });
+rl.on('close', () => {
+    inputEnded = true;
+    for (const call of bountyCalls.values())
+        call.abort();
+    void requestQueue.finally(finishStdio);
+});
 process.on('SIGINT', finishStdio);
 process.on('SIGTERM', finishStdio);

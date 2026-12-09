@@ -27,6 +27,7 @@ export interface ProxySearchArgs {
     limit?: number;
     timeoutMs?: number;
     expectedHubMode?: 'public' | 'private';
+    bountySessionId?: string;
 }
 export interface ProxyRecipeSearchArgs {
     q?: string;
@@ -101,15 +102,12 @@ export interface ProxyAgentDiscoverArgs extends ProxyAgentSearchArgs {
     title: string;
     description?: string;
 }
-export interface ProxyBountyFromMissArgs {
-    question: string;
-    signals?: string[];
-    amount?: number;
-    query?: string;
-    idempotencyKey?: string;
-    sessionId?: string;
-    expectedHubMode?: 'public' | 'private';
+export interface ProxyBountyFromMissArgs extends hub.SanitizedBountyFromMissRequest {
+    sessionId: string;
+    mode: hub.BountyPreview['mode'];
+    missId?: string;
 }
+export type ConfirmBounty = (preview: hub.BountyPreview) => Promise<void>;
 export interface ProxyBountyStatusArgs {
     bountyId: string;
     fetchAsset?: boolean;
@@ -143,7 +141,7 @@ export declare class EvolverProxyClient {
     searchAgents(args: ProxyAgentSearchArgs): Promise<unknown>;
     getAgentProfile(agentId: string, timeoutMs?: number): Promise<unknown>;
     discoverAgentsForTask(args: ProxyAgentDiscoverArgs): Promise<unknown>;
-    createBountyFromMiss(args: ProxyBountyFromMissArgs): Promise<unknown>;
+    createBountyFromMiss(args: ProxyBountyFromMissArgs, confirm?: ConfirmBounty): Promise<unknown>;
     getBountyStatus(args: ProxyBountyStatusArgs): Promise<unknown>;
     private discover;
     submitAsset(asset: unknown): Promise<unknown>;
@@ -157,7 +155,9 @@ export declare class EvolverProxyClient {
     private verificationSignal;
     /** Pre-publish dry-run: the hub runs its quality + content-safety gate but stores nothing and charges no credits. */
     validateAsset(asset: unknown): Promise<unknown>;
-    validateAssetBundle(bundle: ProxyAssetBundle): Promise<unknown>;
+    validateAssetBundle(bundle: ProxyAssetBundle & {
+        validator_nonce?: string;
+    }): Promise<unknown>;
     distillConversation(input: unknown): Promise<unknown>;
     recordReuseResult(args: ProxyReuseResultArgs): Promise<unknown>;
     triggerFeedback(action: 'sync' | 'get', runId: string, remote?: boolean): Promise<unknown>;
@@ -171,6 +171,7 @@ export declare class EvolverProxyClient {
     private callOnce;
     private connectionSnapshot;
     private reloadFromSettings;
+    private bountyError;
     private proxyError;
 }
 export declare function proxyClientFromEnv(env?: Record<string, string | undefined>): EvolverProxyClient | undefined;

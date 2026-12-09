@@ -2118,7 +2118,31 @@ export async function runIdleTranscriptDistillForBeat(beat, guarded, write = (me
  * autoExecPass on an interval. Real agent execution only happens for repos the operator has allowlisted in
  * <home>/autoexec/config.json (allowedRoots) — empty by default = nothing runs.
  */
-export async function runAutoExec(argv) {
+/** The startup gate for `--require-publish-policy manual` / `EVOLVER_REQUIRE_PUBLISH_POLICY=manual`; true means refuse to start. */
+function refusesWithoutManualPublishPolicy(requiredByFlag) {
+    try {
+        if ((requiredByFlag ?? assetstore.resolveRequiredPublishPolicy(process.env)) === undefined)
+            return false;
+        assetstore.assertPublishPolicyManual(events.assetsDir());
+        return false;
+    }
+    catch (error) {
+        process.stderr.write(`evolver autoexec: ${error instanceof Error ? error.message : String(error)}\n`);
+        return true;
+    }
+}
+export async function runAutoExec(rawArgv) {
+    let argv;
+    let requiredByFlag;
+    try {
+        const taken = assetstore.takeRequirePublishPolicyFlag(rawArgv);
+        argv = taken.rest;
+        requiredByFlag = taken.required;
+    }
+    catch (error) {
+        process.stderr.write(`evolver autoexec: ${error instanceof Error ? error.message : String(error)}\n`);
+        return 1;
+    }
     // Load EVOLVER_ENV_FILE into process.env FIRST (PORT v1 #10 fix): the first-run prompt below and ALL ATP
     // home/consent resolution (EVOLVER_ATP_AUTOBUY / EVOLVER_HOME / EVOMAP_DIR / EVOMAP_HOME) read process.env, so an
     // env-file-only setting must be merged before the prompt runs — otherwise the prompt can fire when it should skip,
@@ -2130,6 +2154,9 @@ export async function runAutoExec(argv) {
         process.stderr.write(ENV_FILE_UNAVAILABLE_DIAGNOSTIC);
         return 1;
     }
+    // Before any directory is created or lock taken: the daemon must not exist at all unless the node is manual.
+    if (refusesWithoutManualPublishPolicy(requiredByFlag))
+        return 1;
     const home = argv.find((a) => !a.startsWith('-')) ?? join(events.evomapHome(), 'autoexec');
     const dirs = ensureAutoExecDirs(home);
     const cfg = readAutoExecConfig(home);

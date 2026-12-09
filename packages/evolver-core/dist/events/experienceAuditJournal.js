@@ -4,7 +4,7 @@ import { monotonicFactory } from 'ulid';
 import { AuditBudget, withAuditLock } from './boundedAudit.js';
 import { rootEventArchiveDir } from './eventArchive.js';
 import { assertOpenedRegularAssetFile, assertOptionalRegularFile, createBufferDurableExclusive } from '../assetstore/assetStoreStorage.js';
-import { bytesDigest, journalDigest, journalFileIdentity, journalInitializationPending, journalParentIdentity, journalWitnessPath, stableJson, sqliteTransaction, withDurableJournal } from '../util/durableJournal.js';
+import { bytesDigest, durableFileIdentity, journalDigest, journalFileIdentity, journalInitializationPending, journalNamespace, journalWitnessPath, sameDurableIdentity, sameJournalNamespace, stableJson, sqliteTransaction, withDurableJournal } from '../util/durableJournal.js';
 import { rootEvent } from './eventSchema.js';
 const makeId = monotonicFactory();
 const suffix = '.experience-audit.sqlite';
@@ -13,10 +13,7 @@ export function isExperienceAuditKey(value) {
     return value !== undefined && /^experience-(?:request|completion|recovery)-[a-f0-9]{64}$/.test(value);
 }
 const retainedFiles = new Map();
-const descriptorIdentity = (fd) => {
-    const stat = fstatSync(fd, { bigint: true });
-    return `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
-};
+const descriptorIdentity = (fd) => durableFileIdentity(fstatSync(fd, { bigint: true }));
 function retryFileCleanup(path) {
     const owner = retainedFiles.get(path);
     if (!owner)
@@ -128,7 +125,7 @@ function settle(path, saved, check = () => undefined) {
     for (const locator of [saved.locator, ...(saved.previous ? [saved.previous] : [])]) {
         check();
         const target = locationPath(path, locator);
-        if (assertOptionalRegularFile(target) === null || journalFileIdentity(target) !== locator.identity)
+        if (assertOptionalRegularFile(target) === null || !sameDurableIdentity(locator.identity, journalFileIdentity(target)))
             continue;
         const projected = saved.state === 'projected';
         const result = ownedFile(path, target, projected ? constants.O_RDONLY : constants.O_RDWR | constants.O_APPEND, fd => {
@@ -161,7 +158,7 @@ function settle(path, saved, check = () => undefined) {
             if (!projected)
                 fsyncSync(fd);
             assertOpenedRegularAssetFile(fd, target);
-            if (journalFileIdentity(target) !== locator.identity)
+            if (!sameDurableIdentity(locator.identity, journalFileIdentity(target)))
                 return fail();
             if (!projected)
                 database(path, true, db => db.prepare("UPDATE experience_audit SET state='projected' WHERE key=? AND hash=?").run(saved.key, saved.hash));
@@ -260,10 +257,9 @@ export async function appendExperienceAudit(path, raw, key, options) {
         return fail('EXPERIENCE_AUDIT_ID_INVALID');
     if (options.expectedNamespace !== undefined && !/^[a-f0-9]{64}$/.test(options.expectedNamespace))
         return fail('EXPERIENCE_AUDIT_UNKNOWN');
-    const namespaceIdentity = () => journalDigest({ parent: journalParentIdentity(`${path}${suffix}`), journal: journalFileIdentity(`${path}${suffix}`) });
     const assertExpectedNamespace = () => {
         if (options.expectedNamespace !== undefined && (assertOptionalRegularFile(`${path}${suffix}`) === null
-            || namespaceIdentity() !== options.expectedNamespace))
+            || !sameJournalNamespace(options.expectedNamespace, `${path}${suffix}`)))
             return fail('EXPERIENCE_AUDIT_NAMESPACE_CHANGED');
     };
     // Refuse foreign namespaces before lock recovery can touch their bookkeeping.
@@ -293,9 +289,8 @@ export async function appendExperienceAudit(path, raw, key, options) {
         // Recovery has already initialized or repaired an existing operation namespace.
         if (!present)
             database(path, true, () => undefined);
-        const namespace = namespaceIdentity();
-        if (options.expectedNamespace !== undefined && namespace !== options.expectedNamespace)
-            return fail('EXPERIENCE_AUDIT_NAMESPACE_CHANGED');
+        assertExpectedNamespace();
+        const namespace = options.expectedNamespace ?? journalNamespace(`${path}${suffix}`);
         if (prior)
             return settle(path, projection(prior), check);
         const capacity = database(path, false, db => {
@@ -363,7 +358,7 @@ export function relocateExperienceAudit(path, locate) {
                 return fail();
             let previous = saved.locator;
             const original = locationPath(path, previous);
-            if ((assertOptionalRegularFile(original) === null || journalFileIdentity(original) !== previous.identity) && saved.previous)
+            if ((assertOptionalRegularFile(original) === null || !sameDurableIdentity(previous.identity, journalFileIdentity(original))) && saved.previous)
                 previous = saved.previous;
             return { saved, next, previous };
         });

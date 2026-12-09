@@ -1,6 +1,7 @@
 import type { AssetRecord, AssetStoreProvider } from '../assetstore/provider.js';
 import { type ObservedCheck } from '../verify/sandboxedValidation.js';
 import { type ProjectProvenance } from './projectTerms.js';
+import type { PointRejection } from './atomicPoint.js';
 import type { IrRejection } from './sessionGeneIr.js';
 import { type PublishBindingReceipt, type PublishVerificationEvidence, type PublishVerificationRequest } from './publishBinding.js';
 import { type GepCategory } from '../wire/index.js';
@@ -86,7 +87,7 @@ interface NormalizedConversation {
     model: string;
     source_thread: string;
 }
-export type QualityRejection = 'insufficient_reusable_signal' | 'not_portable' | 'too_project_specific' | 'answer_leak' | IrRejection;
+export type QualityRejection = 'insufficient_reusable_signal' | 'not_portable' | 'too_project_specific' | 'answer_leak' | 'duplicate' | IrRejection | PointRejection;
 export interface QualityGate {
     ok: boolean;
     score: number;
@@ -97,6 +98,8 @@ export interface QualityGate {
     terms?: string[];
     /** Where in the IR an `ir_invalid` or `ref_unresolved` rejection points. */
     field?: string;
+    /** The stored Gene a `duplicate` atomic point states the same fact as. */
+    duplicate_of?: string;
     metrics?: Record<string, number>;
 }
 export interface ConversationDistillOptions {
@@ -110,6 +113,10 @@ export interface ConversationDistillOptions {
     verifiedExecution?: ConversationDistillVerifiedExecution;
     /** 宿主 durable ledger 登记必须先于资产持久化；不得从请求体传入。 */
     registerPublishReceipt?: (receipt: PublishBindingReceipt, bundle: readonly AssetRecord[]) => void | Promise<void>;
+    /** Stage the host receipt synchronously without authorizing egress before local admission commits. */
+    authorizeAtomicPublishReceipt?: (receipt: PublishBindingReceipt, bundle: readonly AssetRecord[]) => undefined;
+    /** Recover only the host-staged receipt for the already committed wire bundle. */
+    recoverAtomicPublishReceipt?: (bundle: readonly AssetRecord[], verified: PublishBindingReceipt) => PublishBindingReceipt | undefined;
     /** 受信任适配器在验证前声明的 Gene 策略；进入 request digest 与最终资产。 */
     genePolicy?: ConversationGenePolicy;
     /** Host-only binding for the exact replay plan, never taken from the request body. */
@@ -149,6 +156,7 @@ export type ConversationDistillResult = {
     reason: string;
     quality?: QualityGate;
     signals?: string[];
+    merged?: boolean;
 } | ({
     ok: true;
     status: 'stored' | 'draft';

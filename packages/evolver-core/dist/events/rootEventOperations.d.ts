@@ -42,7 +42,7 @@ export declare function snapshotRootOperation(raw: RawEvent): RawEvent;
 export declare function rootOperationRequestHash(raw: RawEvent): string;
 export declare function rootOperationEventHash(event: RootEvent): string;
 export declare function validateRootOperationReceipt(value: unknown, raw: RawEvent, admission: IdempotentEventAdmission): RootEvent;
-export declare function rootOperationFileIdentity(path: string): string;
+export declare const rootOperationFileIdentity: (path: string) => string;
 export declare class RootOperationJournal {
     private readonly db;
     private readonly target;

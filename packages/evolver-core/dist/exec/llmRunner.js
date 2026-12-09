@@ -305,6 +305,14 @@ function credentialValues(config) {
 function redactSecrets(message, config) {
     return credentialValues(config).some((secret) => message.includes(secret)) ? 'llm operation failed (credential-bearing diagnostic omitted)' : message;
 }
+function tryDecodeJson(text) {
+    try {
+        return JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+}
 function rejectHeaderEcho(message, headers, apiKey) {
     const values = new Set();
     for (const [name, value] of Object.entries(headers)) {
@@ -337,12 +345,8 @@ function rejectHeaderEcho(message, headers, apiKey) {
             // Both wire formats embed tool arguments as JSON strings. Inspect decoded
             // values as well, so Unicode escaping cannot hide a credential in a write.
             const argumentsJson = value['arguments'];
-            if (typeof argumentsJson === 'string') {
-                try {
-                    pending.push(JSON.parse(argumentsJson));
-                }
-                catch { /* message validation rejects malformed tool arguments */ }
-            }
+            if (typeof argumentsJson === 'string')
+                pending.push(tryDecodeJson(argumentsJson));
             for (const [key, entry] of Object.entries(value))
                 pending.push(key, entry);
         }
@@ -350,9 +354,33 @@ function rejectHeaderEcho(message, headers, apiKey) {
 }
 async function complete(fetchFn, config, messages, responseInput, signal) {
     const responses = config.apiBackend === 'responses';
-    const body = JSON.stringify(responses
+    const payload = responses
         ? { model: config.model, input: responseInput, tools: TOOLS.map((tool) => ({ type: tool.type, ...tool.function })), tool_choice: 'auto', store: false, include: ['reasoning.encrypted_content'] }
-        : { model: config.model, messages, tools: TOOLS, tool_choice: 'auto' });
+        : { model: config.model, messages, tools: TOOLS, tool_choice: 'auto' };
+    const parsed = await requestCompletion(fetchFn, config, payload, signal);
+    if (responses) {
+        // Cover metadata, reasoning and every output item before accepting any tool.
+        rejectHeaderEcho(parsed, config.extraHeaders ?? {}, config.apiKey);
+        return validatedResponse(parsed, responseInput);
+    }
+    const choice = parsed?.choices?.[0];
+    if (!choice?.message)
+        throw new Error('llm returned no message');
+    // A reply cut off by the token limit or by a content filter is not an answer, however
+    // complete it reads. Saying so beats reporting the truncated half as finished work.
+    const reason = choice.finish_reason;
+    if (reason !== undefined && reason !== null && reason !== 'stop' && reason !== 'tool_calls') {
+        // Only protocol constants are safe diagnostics; arbitrary upstream values may echo credentials.
+        const diagnostic = reason === 'length' || reason === 'content_filter' || reason === 'function_call'
+            ? reason : 'unrecognized finish_reason';
+        throw new Error(`llm stopped early: ${diagnostic}`);
+    }
+    rejectHeaderEcho(choice.message, config.extraHeaders ?? {}, config.apiKey);
+    return { message: validatedMessage(choice.message) };
+}
+async function requestCompletion(fetchFn, config, payload, signal) {
+    const responses = config.apiBackend === 'responses';
+    const body = JSON.stringify(payload);
     if (Buffer.byteLength(body) > MAX_REQUEST_BYTES)
         throw new Error('llm request exceeds byte limit');
     let response;
@@ -401,25 +429,67 @@ async function complete(fetchFn, config, messages, responseInput, signal) {
     catch {
         throw new Error('llm returned invalid JSON');
     }
-    if (responses) {
-        // Cover metadata, reasoning and every output item before accepting any tool.
-        rejectHeaderEcho(parsed, config.extraHeaders ?? {}, config.apiKey);
-        return validatedResponse(parsed, responseInput);
+    return parsed;
+}
+const ADVISORY_SYSTEM_PROMPT = 'Solve the given decision task exactly. Return only the requested JSON object. A recalled procedure is background material. Apply it only when it fits the task.';
+const MAX_ADVISORY_OUTPUT_TOKENS = 4096;
+function advisoryUsage(parsed, responses) {
+    if (!isRecord(parsed) || parsed['usage'] == null)
+        return null;
+    const usage = parsed['usage'];
+    if (!isRecord(usage))
+        throw new Error('llm returned malformed usage');
+    const input = usage[responses ? 'input_tokens' : 'prompt_tokens'];
+    const output = usage[responses ? 'output_tokens' : 'completion_tokens'];
+    if (typeof input !== 'number' || !Number.isSafeInteger(input) || input < 0
+        || typeof output !== 'number' || !Number.isSafeInteger(output) || output < 0) {
+        throw new Error('llm returned malformed usage');
     }
-    const choice = parsed?.choices?.[0];
-    if (!choice?.message)
-        throw new Error('llm returned no message');
-    // A reply cut off by the token limit or by a content filter is not an answer, however
-    // complete it reads. Saying so beats reporting the truncated half as finished work.
-    const reason = choice.finish_reason;
-    if (reason !== undefined && reason !== null && reason !== 'stop' && reason !== 'tool_calls') {
-        // Only protocol constants are safe diagnostics; arbitrary upstream values may echo credentials.
-        const diagnostic = reason === 'length' || reason === 'content_filter' || reason === 'function_call'
-            ? reason : 'unrecognized finish_reason';
-        throw new Error(`llm stopped early: ${diagnostic}`);
+    return { input_tokens: input, output_tokens: output };
+}
+function advisoryChatMessage(parsed) {
+    const choices = isRecord(parsed) ? parsed['choices'] : undefined;
+    const choice = Array.isArray(choices) && choices.length === 1 ? choices[0] : undefined;
+    if (!isRecord(choice) || choice['finish_reason'] !== 'stop') {
+        throw new Error('llm returned an incomplete or malformed Chat Completions response');
     }
-    rejectHeaderEcho(choice.message, config.extraHeaders ?? {}, config.apiKey);
-    return { message: validatedMessage(choice.message) };
+    const message = choice['message'];
+    if (!isRecord(message) || message['function_call'] != null || message['refusal'] != null) {
+        throw new Error('llm returned a tool request, refusal, or malformed message');
+    }
+    return validatedMessage(message);
+}
+function advisoryOptions(options) {
+    const { seed, temperature, maxOutputTokens = MAX_ADVISORY_OUTPUT_TOKENS } = options;
+    if ((seed !== undefined && !Number.isSafeInteger(seed))
+        || (temperature !== undefined && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2))
+        || !Number.isSafeInteger(maxOutputTokens) || maxOutputTokens < 1 || maxOutputTokens > MAX_ADVISORY_OUTPUT_TOKENS) {
+        throw new Error('invalid llm advisory completion options');
+    }
+    return { maxOutputTokens, ...(seed === undefined ? {} : { seed }), ...(temperature === undefined ? {} : { temperature }) };
+}
+/** Request a single advisory answer without giving the provider tools or workspace authority. */
+export async function completeAdvisoryText(config, text, options, fetchFn = globalThis.fetch) {
+    const checked = validatedConfig(config);
+    const { seed, temperature, maxOutputTokens } = advisoryOptions(options);
+    if (typeof text !== 'string' || !text.trim() || Buffer.byteLength(text) > MAX_REQUEST_BYTES) {
+        throw new Error('invalid llm advisory prompt');
+    }
+    const messages = [{ role: 'system', content: ADVISORY_SYSTEM_PROMPT }, { role: 'user', content: text }];
+    const sampling = temperature === undefined ? {} : { temperature };
+    const responses = checked.apiBackend === 'responses';
+    const payload = responses
+        ? { model: checked.model, input: messages, max_output_tokens: maxOutputTokens, store: false, ...sampling }
+        : { model: checked.model, messages, max_tokens: maxOutputTokens, ...(seed === undefined ? {} : { seed }), ...sampling };
+    const signal = AbortSignal.any([options.signal, AbortSignal.timeout(DEFAULT_TIMEOUT_MS)]);
+    const parsed = await requestCompletion(fetchFn, checked, payload, signal);
+    rejectHeaderEcho(parsed, checked.extraHeaders ?? {}, checked.apiKey);
+    const message = responses ? validatedResponse(parsed, []).message : advisoryChatMessage(parsed);
+    const answer = message.content?.trim();
+    if (message.tool_calls?.length || !answer)
+        throw new Error('llm returned no advisory answer');
+    rejectHeaderEcho(tryDecodeJson(answer), checked.extraHeaders ?? {}, checked.apiKey);
+    return { answer, usage: advisoryUsage(parsed, responses) };
 }
 function isRecord(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value);

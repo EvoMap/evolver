@@ -3,7 +3,7 @@ import { assertNoExperienceTransaction } from './assetStoreStorage.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { closeSync, constants, fsyncSync, fstatSync, ftruncateSync, openSync, readSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { bytesDigest, journalDigest, journalFileIdentity, journalParentIdentity, journalWitnessPath, stableJson, sqliteTransaction, withDurableJournal } from '../util/durableJournal.js';
+import { bytesDigest, durableFileIdentity, journalDigest, journalFileIdentity, journalNamespace, journalWitnessPath, sameDurableIdentity, sameJournalNamespace, stableJson, sqliteTransaction, withDurableJournal } from '../util/durableJournal.js';
 import { appendUtf8Durable, assertAssetStoreDirectory, assertOpenedRegularAssetFile, assertOptionalRegularFile, createBufferDurableExclusive, ensureAssetStoreDirectory, EXPERIENCE_BUNDLE_SCHEMA, fsyncDirectoryBestEffort, readRegularBuffer, readUtf8Regular, replaceUtf8Durable, withAssetStoreLock } from './assetStoreStorage.js';
 const FILE = 'experience-operations.sqlite';
 const MAX_OPERATIONS = 4096;
@@ -133,7 +133,6 @@ export class ExperienceJournal {
             db.prepare("UPDATE experience_operations SET completion='acknowledged', audit_receipt=? WHERE operation_id=?").run(stableJson(receipt), commit.operationId);
         }));
     }
-    namespace() { return journalDigest({ parent: journalParentIdentity(this.path), journal: journalFileIdentity(this.path) }); }
     manifest() {
         const raw = readUtf8Regular(this.marker, 4 * 1024 * 1024);
         if (raw === null)
@@ -141,7 +140,7 @@ export class ExperienceJournal {
         const value = JSON.parse(raw);
         if (value.schema !== EXPERIENCE_BUNDLE_SCHEMA)
             return error('ASSET_BUNDLE_RECOVERY_REQUIRED');
-        if (!Array.isArray(value.mutations) || value.mutations.length > MAX_MUTATIONS || value.namespace !== this.namespace())
+        if (!Array.isArray(value.mutations) || value.mutations.length > MAX_MUTATIONS || !sameJournalNamespace(value.namespace, this.path))
             return error('EXPERIENCE_RECOVERY_UNKNOWN');
         for (const m of value.mutations) {
             if (!Object.hasOwn(limits, m.file) || typeof m.append !== 'string' || Buffer.byteLength(m.append) > MAX_METADATA
@@ -156,13 +155,13 @@ export class ExperienceJournal {
     }
     verifyMutation(m, complete) {
         const path = join(this.baseDir, m.file);
-        if (journalFileIdentity(path) !== m.identity)
+        if (!sameDurableIdentity(m.identity, journalFileIdentity(path)))
             return error('EXPERIENCE_RECOVERY_UNKNOWN');
         const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
         try {
             assertOpenedRegularAssetFile(fd, path);
             const stat = fstatSync(fd, { bigint: true }), size = Number(stat.size), suffix = Buffer.from(m.append);
-            if (`${stat.dev}:${stat.ino}:${stat.birthtimeNs}` !== m.identity || size < m.beforeBytes || size > limits[m.file]
+            if (!sameDurableIdentity(m.identity, durableFileIdentity(stat)) || size < m.beforeBytes || size > limits[m.file]
                 || size > m.beforeBytes + suffix.length || complete && size !== m.beforeBytes + suffix.length)
                 return error('EXPERIENCE_RECOVERY_UNKNOWN');
             const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(64 * 1024);
@@ -180,7 +179,7 @@ export class ExperienceJournal {
                 offset += read;
             }
             assertOpenedRegularAssetFile(fd, path);
-            if (hash.digest('hex') !== m.beforeHash || fstatSync(fd).size !== size || journalFileIdentity(path) !== m.identity)
+            if (hash.digest('hex') !== m.beforeHash || fstatSync(fd).size !== size || !sameDurableIdentity(m.identity, journalFileIdentity(path)))
                 return error('EXPERIENCE_RECOVERY_UNKNOWN');
         }
         finally {
@@ -220,7 +219,7 @@ export class ExperienceJournal {
                 const fd = openSync(path, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0));
                 try {
                     assertOpenedRegularAssetFile(fd, path);
-                    if (journalFileIdentity(path) !== m.identity)
+                    if (!sameDurableIdentity(m.identity, journalFileIdentity(path)))
                         return error('EXPERIENCE_RECOVERY_UNKNOWN');
                     ftruncateSync(fd, m.beforeBytes);
                     fsyncSync(fd);
@@ -302,7 +301,7 @@ export class ExperienceJournal {
                     createBufferDurableExclusive(path, Buffer.alloc(0));
                 return { file, identity: journalFileIdentity(path), beforeBytes: raw.length, beforeHash: bytesDigest(raw), append };
             });
-            const manifest = { schema: EXPERIENCE_BUNDLE_SCHEMA, operationId: id, requestHash: hash, namespace: this.namespace(), mutations };
+            const manifest = { schema: EXPERIENCE_BUNDLE_SCHEMA, operationId: id, requestHash: hash, namespace: journalNamespace(this.path), mutations };
             const body = stableJson(manifest);
             if (Buffer.byteLength(body) > MAX_METADATA || mutations.some((m) => Buffer.byteLength(m.append) > MAX_METADATA))
                 return error('EXPERIENCE_JOURNAL_CAPACITY');

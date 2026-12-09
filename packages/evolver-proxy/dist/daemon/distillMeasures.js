@@ -10,7 +10,7 @@ const HOLDOUT_BUCKETS = 5;
 const MAX_EFFECT_ROWS = 10;
 const MAX_LISTED_CAPSULES = 20_000;
 /** An append-only JSON-lines file that keeps its newest `max` entries. */
-class BoundedJsonl {
+export class BoundedJsonl {
     path;
     max;
     constructor(path, max) {
@@ -87,6 +87,10 @@ export class TrialControlLog {
         const id = randomUUID();
         this.withholdings.append({ id, asset_id: assetId, at: at.toISOString() });
         return id;
+    }
+    /** Whether this Proxy made the withholding itself; any other the Hub made. */
+    holds(withheldId) {
+        return this.withholdings.read().some((known) => known.id === withheldId);
     }
     /** A control counts only against the withholding it names: of that draft, in the last day, and only once. */
     record(entry) {

@@ -27,6 +27,7 @@ import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, parse as parsePath, relative, resolve as resolvePath, win32 } from 'node:path';
 import { assetstore, bootstrap as coreBootstrap, ops, util } from '@evomap/evolver-core';
+import { DEFAULT_IPC_PORT, resolveIpcPort } from '../daemon/ipcConfig.js';
 import { SELF_UPDATE_FAILURE_CODES } from './failureCodes.js';
 import { resolveSelfUpdatePublicKey } from './builtinKey.js';
 import { downloadReleaseArtifact, releaseAssetName, resolveGithubReleaseManifest, } from './releaseBinary.js';
@@ -1311,11 +1312,17 @@ const IPC_RELEASE_PROBE_TIMEOUT_MS = 1_000;
 // its processes; re-migration needs those processes proven gone and the port itself unclaimed. The
 // receipt is deliberately not bound to the migration intentId: `evolver lifecycle bootstrap` can
 // legitimately re-register the service under a newer transaction, and the port probe covers any
-// older service that might still listen regardless of which transaction started it.
+// older service that might still listen regardless of which transaction started it. With no marker,
+// readiness or journal left, `lifecycle remove-service` already unloaded the committed service; the
+// port this proxy is about to bind is then the only IPC owner left to prove released.
 async function attestedServiceReleasedIpc(env, options) {
     const stateDir = resolveBootstrapStateDir(env);
     const markerRaw = readTrustedMigrationStateText(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_SUCCESS_FILE), options);
     const readinessRaw = readTrustedMigrationStateText(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_READINESS_FILE), options);
+    if (markerRaw === undefined && readinessRaw === undefined) {
+        return !lifecycleBootstrapJournalPresent(stateDir)
+            && await loopbackPortRefusesConnections(configuredIpcUrl(env));
+    }
     const marker = markerRaw === undefined ? undefined : coreBootstrap.parseLifecycleBootstrapMarkerJson(markerRaw);
     const readiness = readinessRaw === undefined
         ? undefined
@@ -1327,6 +1334,18 @@ async function attestedServiceReleasedIpc(env, options) {
         { pid: readiness.supervisorPid, processStartIdentity: readiness.supervisorProcessStartIdentity },
     ].every((owner) => EXITED_PROCESS_STATUSES.has(util.inspectFileLockOwnerProcess(owner)));
     return processesExited && await loopbackPortRefusesConnections(readiness.ipcUrl);
+}
+function lifecycleBootstrapJournalPresent(stateDir) {
+    try {
+        lstatSync(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_JOURNAL_FILE));
+        return true;
+    }
+    catch (error) {
+        return !isErrno(error, 'ENOENT');
+    }
+}
+function configuredIpcUrl(env) {
+    return `http://127.0.0.1:${resolveIpcPort(env) ?? DEFAULT_IPC_PORT}`;
 }
 function loopbackPortRefusesConnections(ipcUrl) {
     let port;

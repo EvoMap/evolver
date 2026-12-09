@@ -6,9 +6,10 @@
 export interface ProjectProvenance {
     readonly paths: readonly string[];
     readonly identifiers: ReadonlySet<string>;
+    readonly root?: string;
 }
 export interface PortabilityFindings {
-    /** Absolute, home and tool-directory paths, and this project's own paths: none may stay on a portable surface. */
+    /** Paths only this machine or this project has: none may stay on a portable surface. */
     readonly local: string[];
     /** Names this project's diff declared that the surface repeats. */
     readonly identifiers: string[];
@@ -20,6 +21,7 @@ export declare function projectProvenance(input: {
     root?: unknown;
 }): ProjectProvenance;
 /**
+ * A machine path is one under a user's home, mount or temp directory, an editor's own directory, or this project's root.
  * `verbatim` texts (an IR's exact contracts) keep the project's own paths and names, as a command must, but still may not
  * name this machine.
  */

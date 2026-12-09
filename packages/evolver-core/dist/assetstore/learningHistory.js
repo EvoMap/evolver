@@ -1,11 +1,22 @@
 import { isExecutionEligible } from '../reference/guard.js';
 import { normalizeProofOfWork, parseProofOfWork } from '../schema/proofOfWork.js';
 import { proofIndicatesOutput } from '../algo/solidify.js';
-import { isHostObservedCapsule } from '../algo/hostObservedEvidence.js';
+import { isDistillationSessionCapsule, isHostObservedCapsule } from '../algo/hostObservedEvidence.js';
 /** 扫该 gene 关联的 Capsule, 派生学习视图(只读, 不落库). */
-export async function aggregateLearningHistory(provider, geneId, recentN = 10) {
-    const caps = (await provider.search({ kind: 'Capsule', gene: geneId, limit: 10_000 })).filter((item) => isExecutionEligible(item, provider.referenceScope));
-    return summarizeLearningHistory(geneId, caps, recentN);
+export async function aggregateLearningHistory(provider, geneId, recentN = 10, opts = {}) {
+    const capsules = await readLearningHistoryCapsules(provider, geneId);
+    return opts.excludeDistillationSession
+        ? summarizeReuseLearningHistory(geneId, capsules, recentN)
+        : summarizeLearningHistory(geneId, capsules, recentN);
+}
+/** One read shared by callers that need multiple views of a Gene's evidence. */
+export async function readLearningHistoryCapsules(provider, geneId) {
+    return (await provider.search({ kind: 'Capsule', gene: geneId, limit: 10_000 }))
+        .filter((item) => isExecutionEligible(item, provider.referenceScope));
+}
+/** Reuse evidence excludes the original distillation session outcome. */
+export function summarizeReuseLearningHistory(geneId, eligibleCapsules, recentN = 10) {
+    return summarizeLearningHistory(geneId, eligibleCapsules.filter((item) => !isDistillationSessionCapsule(item)), recentN);
 }
 /** The same view over Capsules the caller already selected for this gene and checked for execution eligibility. */
 export function summarizeLearningHistory(geneId, caps, recentN = 10) {

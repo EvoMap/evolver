@@ -89,6 +89,31 @@ export interface LocalProjectContextV1 {
     readonly notes: readonly string[];
     readonly projectFingerprint?: string;
 }
+/** Local evidence is read by Capsule content ID. It is never part of a wire asset or prompt context. */
+export interface LocalCapsuleEvidenceV1 {
+    readonly version: 1;
+    readonly capsuleAssetId: string;
+    readonly geneAssetId: string;
+    readonly eventAssetId: string;
+    readonly requestDigest: string;
+    readonly quotes: readonly string[];
+}
+export interface GeneBundleAdmissionV1<T> {
+    /** Exact local replay after the outbound projection has removed the quotes. */
+    replay?: {
+        requestDigest: string;
+        result(gene: AssetRecord, bundle?: readonly [AssetRecord, AssetRecord, AssetRecord]): T;
+    };
+    matches(gene: Readonly<AssetRecord>): boolean;
+    plan(match: AssetRecord | undefined): {
+        result(writes: readonly PutResult[]): T;
+        assets: readonly AssetRecord[];
+        context?: LocalProjectContextV1;
+        localEvidence?: LocalCapsuleEvidenceV1;
+        /** Synchronous local authorization. Must never re-enter the asset store or dispatch asynchronous work. */
+        beforeWrite?: () => undefined;
+    };
+}
 export interface AssetStoreProvider {
     readonly referenceScope?: ReferenceScope;
     /** Async read-only Gene + own qualification snapshot. Never loads optional Capsule/event pools.
@@ -114,9 +139,12 @@ export interface AssetStoreProvider {
      * 需要持久化相关资产组的调用方必须先确认此能力存在，不得退回顺序单条写入。
      * 返回结果按唯一 asset_id 各一条（同 bundle 内重复条目按幂等去重），调用方必须按 asset_id 键控消费结果，不得按索引与输入条目对齐。 */
     putBundle?(assets: readonly AssetRecord[]): Promise<PutResult[]>;
+    /** Decide and persist against the same writable Gene pool. Undefined means it could not be fully searched. */
+    admitGeneBundleV1?<T>(admission: GeneBundleAdmissionV1<T>): Promise<T | undefined>;
     /** Atomic local context + asset transaction. Never emulate with two separate writes. */
     putBundleWithLocalContextV1?(assets: readonly AssetRecord[], context: LocalProjectContextV1): Promise<PutResult[]>;
     readLocalContextsV1?(capsuleAssetIds: readonly string[]): Promise<LocalProjectContextV1[]>;
+    readLocalCapsuleEvidenceV1?(capsuleAssetId: string): Promise<readonly string[] | undefined>;
     /** Optional atomic capability; use supportsAtomicConditionalPut() before calling through this interface. */
     putConditional?(asset: AssetRecord, options?: ConditionalPutOptions): Promise<ConditionalPutResult>;
     get(assetId: string): Promise<AssetRecord | null>;
