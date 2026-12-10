@@ -9,6 +9,9 @@ export const CURATION_IDLE_MS = 2 * 60_000;
 // Host relays reach the Proxy every minute or two; checking only at each interval boundary would almost always land
 // inside their activity, so the quiet window is polled for and a run still starts at most once per interval.
 export const CURATION_POLL_MS = 30_000;
+export const PROXY_ADMISSION = 'proxy-admission';
+// Proxies before admission approved its distillations wrote this hold; it is released like a fresh admission.
+const LEGACY_ADMISSION_HOLD = 'host-observed distillation — on trial until promoted';
 function geneDigest(gene) {
     return wire.canonicalize(gene);
 }
@@ -146,8 +149,14 @@ async function curateOne(deps, context, gene) {
         return 'verification_plan_changed';
     return enqueueCurrentVerification(deps, context, body, verified, before);
 }
+function releaseLegacyAdmissionHolds(review, mayRelease) {
+    return review.records()
+        .filter((record) => record.state === 'quarantined' && record.by === undefined && record.reason === LEGACY_ADMISSION_HOLD
+        && mayRelease(record.assetId) && review.approveIfCurrent(record, PROXY_ADMISSION, 'admitted by Proxy distillation'))
+        .map((record) => record.assetId);
+}
 /**
- * One idle pass: resolve reuse holds, then promote earned drafts and publish at most one verified Gene.
+ * One idle pass: resolve reuse holds, then release legacy admission holds and publish at most one verified Gene.
  * Every refusal leaves the Gene local and is retried on a later pass.
  */
 export async function runCurationTick(deps) {
@@ -197,7 +206,7 @@ export async function runCurationTick(deps) {
     const mayCurate = (assetId) => !deps.hasPendingReuseHold?.(assetId) && !held.has(assetId)
         && (summaryComplete || deps.hasSuccessfulReuse?.(assetId) === true);
     const currentDeps = { ...deps, hasPendingReuseHold: (assetId) => !mayCurate(assetId) };
-    base.promoted = await algo.autoPromoteProbationGenes(deps.store, deps.review, { by: 'proxy-auto-promote', mayPromote: mayCurate });
+    base.promoted = releaseLegacyAdmissionHolds(deps.review, mayCurate);
     if (!deps.verifierForRoot || deps.publishMode?.() === 'manual')
         return base;
     const candidate = await pendingCandidate(currentDeps);
@@ -207,7 +216,7 @@ export async function runCurationTick(deps) {
     saveCurrentObservation(deps.contexts, candidate.context, { lastAttempt: { at: deps.now().toISOString(), result } });
     return { ...base, attempted: { geneAssetId: candidate.context.geneAssetId, result } };
 }
-/** Why promoted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
+/** Why admitted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
 export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto', required) {
     const all = contexts.list();
     const latest = all.filter((context) => context.lastAttempt)

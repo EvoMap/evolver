@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2.0.60",
-  "releaseTag": "v2.0.60",
+  "version": "2.0.61",
+  "releaseTag": "v2.0.61",
   "channel": "latest",
   "publicRepo": "EvoMap/evolver",
   "publicBranch": "v2-beta"

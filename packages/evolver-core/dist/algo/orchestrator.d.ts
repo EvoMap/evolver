@@ -47,8 +47,6 @@ export interface RunCycleOptions {
     provenance?: ProvenanceStore;
     /** Review-first selection (#89/#91): exclude quarantined/rejected auto-distilled drafts. */
     review?: ReviewLedger;
-    /** Probation (#306, gated): let a quarantined draft be TRIED to earn evidence (rejected stays out). Default off. */
-    includeProbation?: boolean;
     /**
      * Reuse-before-solve hub candidates (#110): already-resolved hub assets (the adapter's free search →
      * pure score → paid fetch flow) injected to compete in the SAME selection pool as local genes. Core stays

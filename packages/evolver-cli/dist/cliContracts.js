@@ -769,7 +769,7 @@ function checkValidationCommands(original) {
     for (const cmd of validation) {
         if (typeof cmd !== 'string')
             continue;
-        const rejection = verify.validationCommandRejection(cmd);
+        const rejection = verify.validationCommandPublishRejection(cmd);
         if (rejection) {
             unsafeCommands.push(cmd);
             reasons.add(rejection);

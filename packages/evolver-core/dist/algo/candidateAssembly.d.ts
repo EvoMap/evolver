@@ -15,13 +15,6 @@ export interface AssembleOptions {
     includeUntrusted?: boolean;
     review?: ReviewLedger;
     /**
-     * Probation (gated, #306): when true, a quarantined auto-distilled gene is allowed into the candidate pool so it
-     * can be TRIED and earn outcome evidence (its empty learning history keeps it ranked below proven genes; the
-     * always-on safety gates + the 2-strike failure ban contain a bad one). An explicitly REJECTED gene is still
-     * never a candidate. Absent/false (default) = today's behavior: a quarantined draft waits for approval first.
-     */
-    includeProbation?: boolean;
-    /**
      * Reuse-before-solve (#110): hub candidates already resolved by the adapter's two-phase
      * search→score→fetch flow, injected to compete in the SAME pool as local genes. The
      * orchestration that triggers the free hub search + paid fetch lives in the adapter (so core's

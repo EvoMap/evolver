@@ -132,13 +132,6 @@ export interface AutoExecDeps {
     /** Optional review-state gate: withhold an unreviewed (auto-distilled) gene's strategy from the agent prompt. */
     review?: ReviewLedger;
     /**
-     * Probation (#306, gated): when set, a quarantined auto-distilled gene is BOTH selectable and embeddable, so it
-     * is tried with its own strategy and its outcome becomes real evidence for auto-promote. Forwarded to selection
-     * (includeProbation) AND to makeSafeExecute (the resolver embeds the probation strategy). Omit (default) → today's
-     * behavior: quarantined drafts wait for human approval. Bad probation strategies are contained by the exec gates.
-     */
-    includeProbation?: boolean;
-    /**
      * Optional reuse-before-solve seam (#110): when set, it is called before the cycle to pull hub candidates
      * that compete in the SAME pool as local genes (trust-first — a trusted local gene wins on a geneId
      * collision). Omit to disable (zero hub calls, exactly today's behavior). Injected by the composition layer

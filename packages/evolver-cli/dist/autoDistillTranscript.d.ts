@@ -52,7 +52,7 @@ export declare function shouldTranscriptDistill(turns: readonly signals.SignalSo
 export declare function buildTranscriptDistillPrompt(turns: readonly signals.SignalSourceTurn[]): string;
 /**
  * Run the LLM-over-transcript distill for ONE session. Default OFF. Gated by shouldTranscriptDistill. The output
- * gene is QUARANTINED (review/probation decides), never auto-trusted. Best-effort and side-effect-safe; persistent
+ * gene is QUARANTINED (review decides), never auto-trusted. Best-effort and side-effect-safe; persistent
  * per-session idempotency is the producer's job (#319 slice 2), so this is single-shot.
  */
 export declare function autoDistillTranscript(options: AutoDistillTranscriptOptions): Promise<AutoDistillTranscriptResult>;

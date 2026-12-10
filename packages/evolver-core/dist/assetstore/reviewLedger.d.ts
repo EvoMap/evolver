@@ -48,12 +48,15 @@ export declare class ReviewLedger {
      * Returns the surviving record (the existing decision, or the new quarantine).
      */
     quarantineIfAbsent(assetId: string, reason?: string): ReviewRecord;
+    /** Approve ONLY if the asset has no record yet, so an earlier decision or reuse hold always stands. */
+    approveIfAbsent(assetId: string, by: string, reason: string): ReviewRecord;
+    private markIfAbsent;
     /** Human mutation with an atomic review/provenance fence; stale UI confirmations never override a later decision. */
     markIfCurrent(rec: Omit<ReviewRecord, 'at'>, expected: ReviewRecord | null, provenanceRevision: string): ReviewRecord;
     /** Explicit, audited approval (who/why) — flips a draft to eligible. */
     approve(assetId: string, by: string, reason: string): ReviewRecord;
-    /** Auto-promotion must never supersede a later review decision or a reuse-prune hold. */
-    approveProbationIfCurrent(expected: ReviewRecord, by: string, reason: string): boolean;
+    /** Approve only the unchanged draft quarantine the caller observed, so a decision or reuse hold always stands. */
+    approveIfCurrent(expected: ReviewRecord, by: string, reason: string): boolean;
     /** Write an automatic reuse decision only for the current review observation. */
     quarantineReuseIfCurrent(assetId: string, expected: ReviewRecord | null, reason: string, commit?: ReuseQuarantineCommit): ReviewRecord | null;
     /** Release only the unchanged automatic reuse quarantine presented to the operator. */

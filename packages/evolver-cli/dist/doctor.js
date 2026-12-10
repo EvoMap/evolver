@@ -199,13 +199,6 @@ const ENV_CATALOG_DEFINITIONS = [
         requiredFor: 'reuse quality tuning',
     },
     {
-        name: 'EVOLVER_GENE_PROBATION',
-        group: 'autoexec-reuse',
-        purpose: 'Enables probation promotion/demotion loop.',
-        requiredFor: 'probation rollout',
-        defaultValue: '0',
-    },
-    {
         name: 'EVOLVER_AUTO_DISTILL',
         group: 'distill',
         purpose: 'Controls structural distillation from completed evolution cycles.',

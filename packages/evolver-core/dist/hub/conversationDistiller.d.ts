@@ -124,7 +124,7 @@ export interface ConversationDistillOptions {
     onObservedValidationPlan?: (checks: readonly ObservedCheck[]) => void;
     /**
      * Host-only, for a background publication: the Gene that was tried and verified. A re-derived Gene that differs (the
-     * distiller changed since) is refused before anything is stored, so only the Gene that earned its promotion is sent.
+     * distiller changed since) is refused before anything is stored, so only the Gene that was verified is sent.
      */
     expectedGeneAssetId?: string;
     publishSanitizeEnv?: Record<string, string | undefined>;

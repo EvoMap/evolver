@@ -236,6 +236,11 @@ export function validationCommandRejection(cmd) {
     const rule = TOOL_RULES[invocation.executable];
     return rule ? rule(invocation.args) : 'unsupported_executable';
 }
+/** Why a validation command keeps its Gene from publishing: an executable outside the allowlist is never run, but does not block. */
+export function validationCommandPublishRejection(cmd) {
+    const rejection = validationCommandRejection(cmd);
+    return rejection === 'unsupported_executable' ? null : rejection;
+}
 export function isValidationCommandAllowed(cmd) {
     return validationCommandRejection(cmd) === null;
 }

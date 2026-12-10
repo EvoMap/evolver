@@ -3,6 +3,9 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rea
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { algo, assetstore, events, exec, hub, signals, verify } from '@evomap/evolver-core';
+const { NO_EXECUTABLE_VALIDATION } = algo;
+// Same placeholder shapes kautoValidator rejects: a `--version`/`-v` identity check is not evidence of behavior.
+const IDENTITY_VERIFIER_RE = /^(?:node|python3?|ruby|deno|bun|go|java|npm|pnpm|yarn)\s+(?:--?v(?:ersion)?|-V)\s*$/i;
 import { runRequiredSandboxedValidation } from './requiredSandboxValidation.js';
 const DEFAULT_MIN_CAPSULES = 10;
 const DEFAULT_MAX_CAPSULES = 24;
@@ -92,6 +95,9 @@ export function p3Decide(mode, rec, nowMs, opts = {}) {
         return 'failed_exhausted';
     const lastAttempt = Date.parse(rec?.last_attempt_at ?? '');
     if ((rec?.failed_attempts ?? 0) > 0 && lastAttempt > 0 && nowMs - lastAttempt < (opts.cooldownMs ?? DEFAULT_COOLDOWN_MS))
+        return 'p3_cooldown';
+    const unverified = Date.parse(rec?.unverified_at ?? '');
+    if (unverified > 0 && nowMs - unverified < (opts.cooldownMs ?? DEFAULT_COOLDOWN_MS))
         return 'p3_cooldown';
     return 'spawn';
 }
@@ -194,7 +200,7 @@ function buildDistillPrompt(input, redact = true) {
         '- Produce a single Gene object.',
         '- Prefer generic reusable signals, not one-off file names or secrets.',
         '- Strategy steps must be concrete, defensive, and reusable.',
-        '- Validation must be light. Prefer ["node --version"]. Do not use test suites, node --test, jest, mocha, or node -e.',
+        '- Validation must be a real check that runs. Omit the field when nothing light can run (intake marks it "no executable validation"). Do not use identity checks like node --version, test suites, node --test, jest, mocha, or node -e.',
         '- Avoid duplicating existing genes.',
         // Scope facets are matched against LIVE retrieval signals, so a facet naming a signal that does not exist is
         // dead on arrival. Reuse a signal from OBSERVED_SIGNALS below when it names the scope you mean; only invent a
@@ -392,13 +398,24 @@ function isLightValidationCommand(cmd, cwd) {
 export function normalizeValidation(candidate, cwd = process.cwd()) {
     const original = candidate.validation?.map(String) ?? [];
     const dropped = [];
-    const kept = original.filter((cmd) => {
+    const kept = [];
+    for (const cmd of original) {
+        // An identity check (e.g. `node --version`) is not evidence of anything: it proves the interpreter exists,
+        // not that the method's claim holds. Treat it as no validation at all so a "real check + identity check"
+        // pattern cannot hide a vacuous pass behind the real one. Only a check that was DROPPED counts as injected;
+        // a placeholder left behind by the producer counts as "was never there".
+        if (IDENTITY_VERIFIER_RE.test(cmd))
+            continue;
         const keep = isLightValidationCommand(cmd, cwd);
-        if (!keep)
+        if (!keep) {
             dropped.push(cmd);
-        return keep;
-    });
-    const validation = kept.length > 0 ? kept : ['node --version'];
+            continue;
+        }
+        kept.push(cmd);
+    }
+    // An empty validation list is the honest outcome when nothing runnable is left: the gene says it has no
+    // executable check rather than pretending one always passes.
+    const validation = kept.length > 0 ? kept : [NO_EXECUTABLE_VALIDATION];
     return { candidate: { ...candidate, validation }, dropped, injected: kept.length === 0 };
 }
 export async function runClaudeDistill(prompt, ctx) {
@@ -597,6 +614,13 @@ export async function autoDistillLlm(options) {
     if (!intake.ok || !intake.gene) {
         patchState(statePath, input.dataHash, { failed_attempts_inc: true }, hashCap);
         return { ok: false, mode, reason: 'validation_failed', dataHash: input.dataHash };
+    }
+    // A gene that has no executable check must not pass through a trivially-passing placeholder. Skip it as
+    // "no executable validation" without bumping failed_attempts: the model produced a usable lesson but nothing
+    // runnable, so the same data may be distilled again, after the cooldown rather than on every idle beat.
+    if (intake.gene.validation.length === 1 && intake.gene.validation[0] === NO_EXECUTABLE_VALIDATION) {
+        patchState(statePath, input.dataHash, { unverified_at: new Date(now).toISOString() }, hashCap);
+        return { ok: false, mode, reason: 'no_executable_validation', dataHash: input.dataHash };
     }
     const validation = await runRequiredSandboxedValidation(intake.gene.validation, cwd, {
         timeoutMs: options.validationTimeoutMs ?? envInt(env, 'EVOLVE_DISTILL_VALIDATION_TIMEOUT_MS', DEFAULT_VALIDATION_TIMEOUT_MS),

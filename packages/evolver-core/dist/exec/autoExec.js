@@ -146,7 +146,7 @@ async function landHubAssetIfPresent(deps, candidate) {
 async function hasTrustedResolvedStrategy(deps, candidate) {
     if (!deps.provenance)
         return false;
-    const resolveGene = makeTrustedGeneResolver(deps.store, deps.provenance, deps.review, false, deps.benchmark);
+    const resolveGene = makeTrustedGeneResolver(deps.store, deps.provenance, deps.review, deps.benchmark);
     const ids = candidate.hubAsset
         ? [candidate.assetId].filter((id) => typeof id === 'string' && id.length > 0)
         : [candidate.geneId, candidate.assetId].filter((id) => typeof id === 'string' && id.length > 0);
@@ -399,7 +399,6 @@ export async function runAutoExecTask(deps, rawTask, safety) {
         ...(deps.provenance ? { provenance: deps.provenance } : {}),
         ...(deps.benchmark ? { benchmark: deps.benchmark } : {}),
         ...(deps.review ? { review: deps.review } : {}),
-        ...(deps.includeProbation ? { includeProbation: true } : {}),
         ...(task.validationCmds ? { validationCmds: task.validationCmds } : {}),
         ...(observingValidate ? { validate: observingValidate } : {}),
         ...(deps.personality ? { personality: deps.personality } : {}),
@@ -514,7 +513,6 @@ export async function runAutoExecTask(deps, rawTask, safety) {
             ...(deps.benchmark ? { benchmark: deps.benchmark } : {}),
             ...(deps.provenance ? { provenance: deps.provenance } : {}),
             ...(deps.review ? { review: deps.review } : {}),
-            ...(deps.includeProbation ? { includeProbation: true } : {}),
             ...(hubCandidates.length > 0 ? { hubCandidates } : {}),
             ...(deps.solidifyPermit ? { solidifyPermit: deps.solidifyPermit } : {}),
             ...(binding ? { executionBinding: binding } : {}),

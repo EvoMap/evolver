@@ -90,10 +90,6 @@ export declare function runDistill(argv: readonly string[], store?: assetstore.A
 export declare function runIngest(argv: readonly string[], store?: assetstore.AssetStoreProvider, deps?: IngestDeps, review?: assetstore.ReviewLedger): Promise<number>;
 /** Health label for a gene from its learning view (curation hint, not a hard gate). */
 export declare function reviewStatus(v: assetstore.GeneLearningView): string;
-/** Auto-promote eligibility of a quarantined (probation) gene, shown beside the health label so "[healthy] but
- *  never promotes" is not confusing (#306). Uses the SAME predicate as auto-promote (probationWouldPromote), so a
- *  single failure reads as blocked here exactly as it blocks promotion. */
-export declare function promoteHint(v: assetstore.GeneLearningView): string;
 /**
  * review: curate the gene pool. Default is a read-only listing (derived learning view + the review-state of each
  * gene); `--approve`/`--reject <id>` is the audited human act that lifts an auto-distilled draft out of (or

@@ -11,7 +11,7 @@
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { acquireLock } from '../util/fileLock.js';
-import { isProbationQuarantine, isReusePruneQuarantine, resolveReviewRecord } from './reviewRecordResolution.js';
+import { isDraftQuarantine, isReusePruneQuarantine, resolveReviewRecord } from './reviewRecordResolution.js';
 import { appendUtf8Durable, assertAssetStoreDirectory, ensureAssetStoreDirectory, readUtf8Regular, regularFileFingerprint, withAssetStoreLock, } from './assetStoreStorage.js';
 import { assertTrustSidecarHealthy, parseReviewRecord, parseSidecarJsonl, } from './assetSidecarRecords.js';
 export { forgivenReusePruneReason } from './reviewRecordResolution.js';
@@ -105,18 +105,17 @@ export class ReviewLedger {
      * Returns the surviving record (the existing decision, or the new quarantine).
      */
     quarantineIfAbsent(assetId, reason = 'auto-distilled — review before use') {
+        return this.markIfAbsent({ assetId, state: 'quarantined', reason });
+    }
+    /** Approve ONLY if the asset has no record yet, so an earlier decision or reuse hold always stands. */
+    approveIfAbsent(assetId, by, reason) {
+        return this.markIfAbsent({ assetId, state: 'approved', by, reason });
+    }
+    markIfAbsent(rec) {
         assertAssetStoreDirectory(dirname(this.path));
         return withAssetStoreLock(this.lockPath, () => {
             this.refreshUnderLock();
-            const existing = this.index.get(assetId);
-            if (existing)
-                return existing;
-            return this.appendUnderLock({
-                assetId,
-                state: 'quarantined',
-                reason,
-                at: new Date(this.now()).toISOString(),
-            });
+            return this.index.get(rec.assetId) ?? this.appendUnderLock({ ...rec, at: new Date(this.now()).toISOString() });
         });
     }
     /** Human mutation with an atomic review/provenance fence; stale UI confirmations never override a later decision. */
@@ -136,10 +135,12 @@ export class ReviewLedger {
     approve(assetId, by, reason) {
         return this.mark({ assetId, state: 'approved', by, reason });
     }
-    /** Auto-promotion must never supersede a later review decision or a reuse-prune hold. */
-    approveProbationIfCurrent(expected, by, reason) {
+    /** Approve only the unchanged draft quarantine the caller observed, so a decision or reuse hold always stands. */
+    approveIfCurrent(expected, by, reason) {
+        if (!isDraftQuarantine(expected))
+            return false;
         return this.withFreshRead((index) => {
-            if (!isProbationQuarantine(expected) || !isDeepStrictEqual(index.get(expected.assetId), expected))
+            if (!isDeepStrictEqual(index.get(expected.assetId), expected))
                 return false;
             this.appendUnderLock({ assetId: expected.assetId, state: 'approved', at: new Date(this.now()).toISOString(), by, reason });
             return true;

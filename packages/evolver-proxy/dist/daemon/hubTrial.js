@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { BoundedJsonl } from './distillMeasures.js';
-import { TRIAL_NOTICE } from './localRecall.js';
+export const TRIAL_NOTICE = '[On trial, not yet verified] ';
 const MAX_ALLOCATIONS = 5_000;
 // The Hub matches a reuse report to an injection of the last day only.
 const ALLOCATION_TTL_MS = 24 * 3_600_000;
@@ -39,7 +39,7 @@ const onTrial = (gene) => ({
     ...(typeof gene['summary'] === 'string' ? { summary: `${TRIAL_NOTICE}${gene['summary']}` } : {}),
     recall: { source: 'hub', trial: true },
 });
-/** The Hub appends its trial Gene beyond what the caller asked for, so it is labelled like a local trial draft and kept apart from the limit. */
+/** The Hub appends its trial Gene beyond what the caller asked for, so it is labelled as on trial and kept apart from the limit. */
 export function hubTrialDelivery(page) {
     const trial = page.trial;
     if (trial?.arm === 'holdout')

@@ -1,6 +1,6 @@
 import type { ReviewRecord } from './reviewLedger.js';
 export declare const isReusePruneQuarantine: (rec: ReviewRecord) => boolean;
-export declare const isProbationQuarantine: (rec: ReviewRecord) => boolean;
+export declare const isDraftQuarantine: (rec: ReviewRecord) => boolean;
 /** Return the prior `reuse-prune:` reason forgiven when an asset transitioned from `quarantined` to `approved`. */
 export declare function forgivenReusePruneReason(record: {
     reason?: string;

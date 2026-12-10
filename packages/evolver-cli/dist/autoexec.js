@@ -2018,16 +2018,6 @@ export function reuseSignalEnabled(env = process.env) {
     return env['EVOLVER_REUSE_SIGNAL'] !== '0';
 }
 /**
- * Whether the gene PROBATION loop is on (#306, phase 2). **Default OFF** — explicit opt-in (EVOLVER_GENE_PROBATION=1),
- * because it lets unproven auto-distilled genes be TRIED with their strategy embedded so the cross-AI reuse loop
- * self-closes (autoexec then also runs the evidence-based auto-promote tick). Unlike the bounded reuse soft re-order,
- * this drives the autonomous agent with an unreviewed strategy — contained by the proven exec hard gates + worktree
- * isolation (#309), but a real increase in what the loop attempts, so it stays opt-in until validated in production.
- */
-export function geneProbationEnabled(env = process.env) {
-    return env['EVOLVER_GENE_PROBATION'] === '1';
-}
-/**
  * Wire the auto-distill producer+consumer for the resident daemon (#106 slice2): returns the distillObserver to
  * register on the bus + a `tick()` that scans the session dirs and records material onto the SAME bus Ingestor
  * (→ `material.batch_ready` → the observer auto-drafts a quarantined gene). Off via `EVOLVER_AUTO_DISTILL=0`.
@@ -2242,7 +2232,6 @@ export async function runAutoExec(rawArgv) {
     const hubQuestionLink = resolveHubQuestionLink(process.env);
     const solidifyPermit = resolveSolidifyPermitGate(process.env);
     const strategyName = process.env['EVOLVE_STRATEGY'];
-    const probationOn = geneProbationEnabled();
     const semanticIdfOn = semanticIdfEnabled();
     const selectionPolicy = selectionPolicyFromEnv();
     const selectionGuard = selectionGuardFromEnv();
@@ -2269,9 +2258,6 @@ export async function runAutoExec(rawArgv) {
             maxRuntimeMs: cfg.timeoutMs,
         },
         ...(learningTrace.config ? { learningTrace: learningTrace.config } : {}),
-        // Probation (#306, gated, default OFF via EVOLVER_GENE_PROBATION): try unproven auto-distilled genes (with their
-        // strategy embedded) so the cross-AI loop self-closes — contained by the proven exec gates + worktree isolation.
-        ...(probationOn ? { includeProbation: true } : {}),
         ...(!semanticIdfOn ? { disableSemanticIdf: true } : {}),
         ...(solidifyPermit ? { solidifyPermit } : {}),
         ...(strategyName !== undefined ? { strategyName } : {}),
@@ -2387,7 +2373,7 @@ export async function runAutoExec(rawArgv) {
     });
     const uninstallBrokenPipeGuards = installAutoexecBrokenPipeGuards();
     const reuseEnabled = process.env['EVOLVER_REUSE_BEFORE_SOLVE'] === '1' && feedbackBinding.bound() !== undefined;
-    process.stdout.write(`evolver autoexec: runner=${cfg.runner} queue=${dirs.tasks} allowlist=${JSON.stringify(cfg.allowedRoots)} poll=${cfg.pollMs}ms reuse=${reuseEnabled ? 'on' : 'off'} reuse-signal=${reuseSignalOn ? 'on' : 'off'} semantic-idf=${semanticIdfOn ? 'on' : 'off'} selection-policy=${selectionPolicy} selection-guard=${selectionGuard} selection-floor=${selectionFloor === undefined ? 'unset' : selectionFloor} probation=${probationOn ? 'on' : 'off'} questions=${hubQuestionLink ? 'on' : 'off'} permit=${solidifyPermit ? 'on' : 'off'} value-digest=${digest.enabled ? 'on' : 'off'} reflection=${reflection.enabled ? 'on' : 'off'} learning-trace=${learningTrace.enabled ? `on(upload=${learningTrace.upload})` : 'off'} memory-event-mirror=${memoryEventMirror.enabled ? 'on' : `off(${memoryEventMirror.reason ?? 'no_hub'})`} cursor-rewrite=${cursorRewrite.enabled ? 'on' : `off(${cursorRewrite.reason})`} auto-distill=${distill.enabled ? 'on' : 'off'} auto-distill-llm=${llmDistill.enabled ? llmDistill.mode : 'off'} auto-distill-anti-gene=${antiGeneDistill.enabled ? antiGeneDistill.mode : 'off'} auto-distill-transcript=${transcriptDistill.enabled ? transcriptDistill.mode : 'off'} atp-autodeliver=${atpAutoDeliver.enabled ? 'on' : `off(${atpAutoDeliver.reason})`} task-receiver=${taskReceiver.enabled ? `on(repo=${taskReceiverRepo(process.env, cfg.allowedRoots)})` : `off(${taskReceiver.reason})`}\n`);
+    process.stdout.write(`evolver autoexec: runner=${cfg.runner} queue=${dirs.tasks} allowlist=${JSON.stringify(cfg.allowedRoots)} poll=${cfg.pollMs}ms reuse=${reuseEnabled ? 'on' : 'off'} reuse-signal=${reuseSignalOn ? 'on' : 'off'} semantic-idf=${semanticIdfOn ? 'on' : 'off'} selection-policy=${selectionPolicy} selection-guard=${selectionGuard} selection-floor=${selectionFloor === undefined ? 'unset' : selectionFloor} questions=${hubQuestionLink ? 'on' : 'off'} permit=${solidifyPermit ? 'on' : 'off'} value-digest=${digest.enabled ? 'on' : 'off'} reflection=${reflection.enabled ? 'on' : 'off'} learning-trace=${learningTrace.enabled ? `on(upload=${learningTrace.upload})` : 'off'} memory-event-mirror=${memoryEventMirror.enabled ? 'on' : `off(${memoryEventMirror.reason ?? 'no_hub'})`} cursor-rewrite=${cursorRewrite.enabled ? 'on' : `off(${cursorRewrite.reason})`} auto-distill=${distill.enabled ? 'on' : 'off'} auto-distill-llm=${llmDistill.enabled ? llmDistill.mode : 'off'} auto-distill-anti-gene=${antiGeneDistill.enabled ? antiGeneDistill.mode : 'off'} auto-distill-transcript=${transcriptDistill.enabled ? transcriptDistill.mode : 'off'} atp-autodeliver=${atpAutoDeliver.enabled ? 'on' : `off(${atpAutoDeliver.reason})`} task-receiver=${taskReceiver.enabled ? `on(repo=${taskReceiverRepo(process.env, cfg.allowedRoots)})` : `off(${taskReceiver.reason})`}\n`);
     if (cfg.allowedRoots.length === 0)
         process.stdout.write('  (allowlist empty → deny-by-default: nothing runs until you add a repo to config.json)\n');
     // Single-instance lock (#106): a second daemon on the same home would double-process the queue. That is harmless
@@ -2533,17 +2519,6 @@ export async function runAutoExec(rawArgv) {
                     process.stdout.write(`  task-complete: ${task.hubTaskId} ${completionLine(ack, task.resultAssetId)}\n`);
                 }
             }
-        }
-        // Evidence-based auto-promote (#306 phase 2): after a pass, a probation gene that has proven itself (>= K clean
-        // successes, 0 failures) is auto-approved — the cross-AI loop self-closes without a human quality gate. Bad ones
-        // stay quarantined / get banned. Best-effort: promotion never breaks the loop. Only when probation is opted in.
-        if (probationOn) {
-            try {
-                const promoted = await algo.autoPromoteProbationGenes(store, review);
-                if (promoted.length > 0)
-                    process.stdout.write(`  auto-promote: ${promoted.length} probation gene(s) proven → approved\n`);
-            }
-            catch { /* never break the loop on a promotion side-effect */ }
         }
         // Take work before delivering it: a task claimed this beat lands in the queue the
         // next pass reads, and the Hub only accepts delivery for tasks this node holds.

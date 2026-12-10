@@ -3,7 +3,7 @@ import { type ValidationResult } from './validation.js';
 import type { ObservedCheck } from './observedCheck.js';
 export { treeFingerprint } from './validationTreeFingerprint.js';
 export { normalizeObservedCheck, rerunChecksOf, type ObservedCheck } from './observedCheck.js';
-export { validationCommandRejection, type ValidationCommandRejection } from './validationCommandPolicy.js';
+export { validationCommandPublishRejection, validationCommandRejection, type ValidationCommandRejection } from './validationCommandPolicy.js';
 export type SandboxedValidationSkipReason = 'missing_script' | 'script_outside_root' | 'script_symlink' | 'script_unresolvable';
 export interface SandboxedValidationSkippedCommand {
     cmd: string;

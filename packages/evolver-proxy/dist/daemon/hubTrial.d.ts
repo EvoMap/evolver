@@ -11,6 +11,7 @@ export interface HubTrialDelivery {
         withheld_id: string;
     };
 }
+export declare const TRIAL_NOTICE = "[On trial, not yet verified] ";
 /** The injections the Hub's trials made into this node's turns, so each turn's reuse report names its allocation. */
 export declare class HubTrialAllocations {
     private readonly log;
@@ -22,7 +23,7 @@ export declare class HubTrialAllocations {
 }
 /** The environment class of a turn on this machine; the host is the agent product, when the caller named one. */
 export declare function runtimeEnvClass(host?: string): hubNs.RuntimeEnvClass;
-/** The Hub appends its trial Gene beyond what the caller asked for, so it is labelled like a local trial draft and kept apart from the limit. */
+/** The Hub appends its trial Gene beyond what the caller asked for, so it is labelled as on trial and kept apart from the limit. */
 export declare function hubTrialDelivery(page: {
     assets: assetstore.AssetRecord[];
     trial?: hubNs.FetchTrial;

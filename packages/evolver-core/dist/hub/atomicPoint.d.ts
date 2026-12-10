@@ -1,7 +1,7 @@
 import type { RecordLine } from './sessionGeneIr.js';
 export declare const ATOMIC_POINT_VERSION = "atomic-point-v1";
 export type PointScope = 'portable' | 'project_bound';
-export type PointRejection = 'ir_invalid' | 'evidence_not_verbatim' | 'not_novel';
+export type PointRejection = 'ir_invalid' | 'evidence_not_verbatim';
 /** One non-obvious fact about a tool, as the plugin's distiller stated it, with the record lines that prove it. */
 export interface AtomicPoint {
     scope: PointScope;

@@ -1,6 +1,6 @@
 const isHumanDecision = (state) => state === 'approved' || state === 'rejected';
 export const isReusePruneQuarantine = (rec) => rec.state === 'quarantined' && typeof rec.reason === 'string' && rec.reason.startsWith('reuse-prune:');
-export const isProbationQuarantine = (rec) => rec.state === 'quarantined' && rec.by === undefined && !isReusePruneQuarantine(rec);
+export const isDraftQuarantine = (rec) => rec.state === 'quarantined' && rec.by === undefined && !isReusePruneQuarantine(rec);
 const FORGIVEN_REUSE_PRUNE = new WeakMap();
 /** Return the prior `reuse-prune:` reason forgiven when an asset transitioned from `quarantined` to `approved`. */
 export function forgivenReusePruneReason(record) {

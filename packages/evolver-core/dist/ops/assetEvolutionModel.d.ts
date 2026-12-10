@@ -64,11 +64,6 @@ export interface AssetSummary {
         observed: number;
     };
     deliveries: DeliveryStats;
-    promotion: {
-        successes: number;
-        needed: number;
-        blockedBy: number;
-    } | null;
     parents: number;
     children: number;
     bornAt: string | null;

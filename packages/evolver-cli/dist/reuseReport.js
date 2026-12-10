@@ -9,10 +9,6 @@
 // operator runs it deliberately and a human still owns the final call, so it acts on a self-reported (weak)
 // signal safely WITHOUT needing an A/B first. Autonomous (daemon, no human-per-gene) quarantine is a later step.
 //
-// `--promote` is the read-only counterpart for the PROBATION pool (#306): it lists every quarantined gene with its
-// cycle evidence and whether it would auto-promote now (same bar the daemon acts on). It never mutates — it exists
-// so an operator can watch the gated auto-promote machinery before flipping EVOLVER_GENE_PROBATION on.
-//
 // `--anti-gene` is the read-only operator view for #326: it surfaces local AntiGene assets, review state, shadow
 // observations, and whether approved warnings have actually appeared in selection decisions.
 import { events, ops, assetstore, algo } from '@evomap/evolver-core';
@@ -23,13 +19,11 @@ const NUMERIC_FLAG_KEYS = {
     '--min-unsafe': 'minUnsafe',
 };
 function parseFlags(argv) {
-    const flags = { quarantine: false, promote: false, antiGene: false, minNegative: 3, minStale: 2, minUnsafe: 1 };
+    const flags = { quarantine: false, antiGene: false, minNegative: 3, minStale: 2, minUnsafe: 1 };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i] ?? '';
         if (a === '--quarantine')
             flags.quarantine = true;
-        else if (a === '--promote')
-            flags.promote = true;
         else if (a === '--anti-gene')
             flags.antiGene = true;
         else if (a === '--unquarantine')
@@ -41,36 +35,6 @@ function parseFlags(argv) {
         }
     }
     return flags;
-}
-/**
- * `--promote`: read-only visibility into the PROBATION pool (#306). Lists every quarantined gene with its cycle
- * evidence so far and whether it would auto-promote right now, against the SAME bar the daemon acts on
- * (scanProbationGenes). This NEVER promotes — the daemon's auto-promote tick does, when EVOLVER_GENE_PROBATION=1.
- * It exists so an operator can SEE the gated machinery working (and tune) before flipping the default on.
- */
-async function reportProbation(deps, log) {
-    const statuses = deps.scanProbation
-        ? await deps.scanProbation()
-        : await algo.scanProbationGenes(deps.store ?? new assetstore.LocalJsonlProvider(events.assetsDir()), new assetstore.ReviewLedger(events.assetsDir()));
-    const first = statuses[0];
-    if (!first) {
-        log('probation: no genes on probation (none quarantined awaiting evidence).');
-        return 0;
-    }
-    log(`probation: ${statuses.length} gene(s) on probation (promote bar: >=${first.minSuccess} clean success, 0 fail)`);
-    for (const s of statuses) {
-        const note = s.wouldPromote
-            ? 'READY (auto-promotes on the next daemon tick when EVOLVER_GENE_PROBATION=1)'
-            : s.failed > 0
-                ? `blocked by ${s.failed} failure(s)`
-                : `needs ${Math.max(1, s.minSuccess - s.success)} more clean success`;
-        log(`  ${s.geneId}  success=${s.success} fail=${s.failed} inert=${s.inert} total=${s.total}  ${note}`);
-    }
-    const ready = statuses.filter((s) => s.wouldPromote).map((s) => s.geneId);
-    log(ready.length > 0
-        ? `ready to promote now: ${ready.join(', ')} (read-only view; the daemon performs the promotion)`
-        : 'none ready to promote yet.');
-    return 0;
 }
 function reviewState(review, assetId) {
     return reviewRecord(review, assetId)?.state ?? 'unreviewed';
@@ -251,10 +215,6 @@ export async function runReuseReport(argv, deps = {}) {
         err('usage: evolver reuse-report --unquarantine <gene-id>');
         return 1;
     }
-    // `--promote` is a standalone, read-only probation view (review-ledger + cycle evidence), not derived from the
-    // reuse-outcome rollup below — handle it first and return.
-    if (flags.promote)
-        return reportProbation(deps, log);
     if (flags.antiGene)
         return reportAntiGenes(deps, log);
     if (flags.unquarantine)

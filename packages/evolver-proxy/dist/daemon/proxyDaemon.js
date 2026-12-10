@@ -19,9 +19,9 @@ import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
 import { LOCAL_RECALL_STALE_MS, LOCAL_RECALL_TIMEOUT_MS, MAX_OUTSTANDING_LOCAL_READS, recallFromLocalStore, rootEventReuseTallies } from './localRecall.js';
 import { PublishBindingLedger } from './publishBindingLedger.js';
 import { recallContextOf } from './recallContext.js';
-import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, curationStatus, runCurationTick } from './backgroundCuration.js';
+import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, PROXY_ADMISSION, curationStatus, runCurationTick } from './backgroundCuration.js';
 import { VerificationContextStore, isObservedCheckEvidence, recordObservedReuse, verificationContextOf } from './observedEvidence.js';
-import { DistillOutcomeLog, TrialControlLog, distillOutcomeOf, trialEffect } from './distillMeasures.js';
+import { DistillOutcomeLog, distillOutcomeOf } from './distillMeasures.js';
 import { HubTrialAllocations, hubTrialDelivery, runtimeEnvClass, withTrialAllocation } from './hubTrial.js';
 import { PublishRecallVerifier, resolvePublishRecallConfig, } from './publishRecallVerifier.js';
 const DEFAULT_PUBLISH_EXECUTION_VERIFY_TIMEOUT_MS = 30_000;
@@ -166,7 +166,6 @@ export class ProxyDaemon {
     started = false;
     verificationContexts;
     distillOutcomes;
-    trialControls;
     hubTrials;
     lastRouteAt = 0;
     curationTimer;
@@ -236,8 +235,6 @@ export class ProxyDaemon {
             ? new VerificationContextStore(this.assetStore.baseDir) : undefined;
         this.distillOutcomes = this.assetStore instanceof assetstore.LocalJsonlProvider
             ? new DistillOutcomeLog(this.assetStore.baseDir) : undefined;
-        this.trialControls = this.assetStore instanceof assetstore.LocalJsonlProvider
-            ? new TrialControlLog(this.assetStore.baseDir) : undefined;
         this.hubTrials = this.assetStore instanceof assetstore.LocalJsonlProvider
             ? new HubTrialAllocations(this.assetStore.baseDir) : undefined;
         const referenceBase = assetStoreDir ?? deps.assetStore?.baseDir;
@@ -562,12 +559,7 @@ export class ProxyDaemon {
                         this.auditUnobserved.set(assetId, revision);
                 });
             },
-            onQuarantineSettled: (assetId, reviewHold) => {
-                // Ordinary quarantines can still be admitted for a bounded trial.
-                if (reviewHold?.state === 'quarantined' && reviewHold.reason?.startsWith('reuse-prune:') !== true)
-                    return;
-                this.clearAuditObservationHold(assetId, overlays.get(assetId));
-            },
+            onQuarantineSettled: (assetId) => this.clearAuditObservationHold(assetId, overlays.get(assetId)),
             onQuarantined: settle,
             onSuccessfulReuse: settle,
         };
@@ -641,7 +633,7 @@ export class ProxyDaemon {
             assetIds: [distill.gene.asset_id, distill.capsule.asset_id, distill.event.asset_id] };
     }
     trackStoredDraft(body, gene, capsule, checks) {
-        this.sourceReview?.quarantineIfAbsent(gene.asset_id, 'host-observed distillation — on trial until promoted');
+        this.sourceReview?.approveIfAbsent(gene.asset_id, PROXY_ADMISSION, 'admitted by Proxy distillation');
         // A Gene its distiller bound to this project is never published, so it never needs a verification copy.
         if (hubNs.isProjectBoundGene(gene))
             return;
@@ -652,7 +644,7 @@ export class ProxyDaemon {
         if (context)
             this.verificationContexts?.put(context);
     }
-    /** The control arm of a trial draft: a turn that ran its checks with the draft withheld. */
+    /** The control arm of a Hub trial: a turn that ran its checks with the Hub's trial Gene withheld. */
     async recordTrialControl(body) {
         const input = asRecord(body);
         const assetId = input['asset_id'];
@@ -663,21 +655,9 @@ export class ProxyDaemon {
         if (!isId(assetId) || !isId(withheldId) || !isId(taskId) || typeof passed !== 'boolean' || (platform !== undefined && !isId(platform))) {
             return [400, { recorded: false, error: 'invalid_trial_control' }];
         }
-        const hubReporter = this.hubWithholdingReporter(withheldId);
-        if (hubReporter)
-            return [200, await this.relayTrialControl(hubReporter, { assetId, withheldId, taskId, passed }, platform)];
-        if (!this.trialControls || !this.assetStore)
+        if (!this.trialControlReporter)
             return [200, { recorded: false, reason: 'trial_control_unavailable' }];
-        if ((await this.assetStore.get(assetId))?.type !== 'Gene')
-            return [200, { recorded: false, reason: 'not_local' }];
-        const result = this.trialControls.record({
-            asset_id: assetId, withheld_id: withheldId, task_id: taskId, passed, ...(platform ? { platform } : {}), at: new Date(this.now()).toISOString(),
-        });
-        return [200, result === 'recorded' ? { recorded: true } : { recorded: false, reason: result }];
-    }
-    /** A withholding this Proxy did not make is the Hub's, so the Hub counts its control. */
-    hubWithholdingReporter(withheldId) {
-        return this.trialControls?.holds(withheldId) ? undefined : this.trialControlReporter;
+        return [200, await this.relayTrialControl(this.trialControlReporter, { assetId, withheldId, taskId, passed }, platform)];
     }
     /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
     async relayReuseResult(report, platform) {
@@ -1341,7 +1321,7 @@ export class ProxyDaemon {
         const expire = () => controller.abort(new Error('local_recall_timeout'));
         timer = setTimeout(expire, this.localRecallTimeoutMs);
         const recall = (async () => {
-            const read = await recallFromLocalStore(store, text, projectDir, (id) => this.trialControls?.withheld(id, new Date(this.now())));
+            const read = await recallFromLocalStore(store, text, projectDir);
             clearTimeout(timer);
             const remaining = this.localRecallTimeoutMs - (performance.now() - preparationStarted);
             controller.signal.throwIfAborted();
@@ -1416,10 +1396,9 @@ export class ProxyDaemon {
         const withheld = new Set();
         return {
             review, withheld,
-            retain: (asset, source) => {
-                const trial = source === 'qualified' && asRecord(asset['recall'])['trial'] === true;
+            retain: (asset) => {
                 if (!review.unavailable && !deferred.has(asset.asset_id) && !this.hasAuditObservationHold(asset.asset_id)
-                    && !isAssetReuseQuarantined(asset.asset_id, review.snapshot, this.pendingRealtimeQuarantines, this.pendingAuditQuarantines, trial))
+                    && !isAssetReuseQuarantined(asset.asset_id, review.snapshot, this.pendingRealtimeQuarantines, this.pendingAuditQuarantines))
                     return true;
                 if (!this.benchmark)
                     return false;
@@ -1891,7 +1870,6 @@ export class ProxyDaemon {
                     background_curation: curationStatus(this.verificationContexts, this.sourceReview, this.deps.publishVerifierForRoot !== undefined, this.publishMode(), this.deps.requirePublishPolicy),
                 } : {}),
                 ...(this.distillOutcomes ? { distillation: this.distillOutcomes.summary(new Date(this.now())) } : {}),
-                ...(this.trialControls && this.assetStore ? { trial_effect: await trialEffect(this.assetStore, this.trialControls) } : {}),
                 outbound_pending: this.store.countPending('proxy', this.deps.runtimeNamespace),
                 inbound_pending: this.store.countPending('agent', this.deps.runtimeNamespace) + this.store.countPending('core', this.deps.runtimeNamespace),
                 last_sync_at: this.store.getState('sync:last_sync_at') ?? null,
@@ -2248,7 +2226,7 @@ export class ProxyDaemon {
                 if (trialGene && qualified.assets.includes(trialGene.asset)) {
                     this.hubTrials?.injected(trialGene.asset.asset_id, trialGene.allocationId, new Date(this.now()));
                 }
-                const localComplete = !local || (!local.diagnostics.error && !local.diagnostics.truncated && !local.diagnostics.trial_withheld);
+                const localComplete = !local || (!local.diagnostics.error && !local.diagnostics.truncated);
                 const unfiltered = body.context === undefined && (body.limit === undefined || (Number.isSafeInteger(body.limit) && Number(body.limit) > 0));
                 const missId = unfiltered && recalled.assets.length === 0 && recalled.verifiedMiss && localComplete
                     && !local?.assets.length && !withheld.size && !delivery.withheld
@@ -3468,10 +3446,9 @@ function withinRecallLimit(assets, limit, withheld) {
     });
 }
 function localRecallReport(local) {
-    const withheld = local?.diagnostics.trial_withheld;
-    if (!local || (local.diagnostics.considered === 0 && !local.diagnostics.error && !withheld))
+    if (!local || (local.diagnostics.considered === 0 && !local.diagnostics.error))
         return {};
-    return { local_recall: local.diagnostics, ...(withheld ? { trial_withheld: withheld } : {}) };
+    return { local_recall: local.diagnostics };
 }
 function isAssetByIdFetcher(value) {
     return Boolean(value && typeof value === 'object' && typeof value.fetchAssetById === 'function');
@@ -3514,7 +3491,7 @@ const MAX_REVIEW_DELIVERY_IDENTITIES = 500;
 function isWithheldReview(record) {
     return record?.state === 'rejected' || record?.state === 'quarantined';
 }
-function isAssetReuseQuarantined(assetId, snapshot, realtime, audit, allowTrial) {
+function isAssetReuseQuarantined(assetId, snapshot, realtime, audit) {
     const rec = snapshot?.get(assetId);
     const auditAttempt = audit.get(assetId);
     if (auditAttempt && !reuseAttemptSuperseded(auditAttempt, rec))
@@ -3522,8 +3499,6 @@ function isAssetReuseQuarantined(assetId, snapshot, realtime, audit, allowTrial)
     const realtimeAttempt = realtime.get(assetId);
     if (realtimeAttempt && !reuseAttemptSuperseded(realtimeAttempt, rec))
         return true;
-    if (allowTrial && rec?.state === 'quarantined' && rec.reason?.startsWith('reuse-prune:') !== true)
-        return false;
     return isWithheldReview(rec);
 }
 function reuseAttemptSuperseded(attempt, current) {

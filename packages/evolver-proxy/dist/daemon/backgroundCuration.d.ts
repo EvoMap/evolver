@@ -3,6 +3,7 @@ import { type VerificationContextStore } from './observedEvidence.js';
 export declare const CURATION_INTERVAL_MS: number;
 export declare const CURATION_IDLE_MS: number;
 export declare const CURATION_POLL_MS = 30000;
+export declare const PROXY_ADMISSION = "proxy-admission";
 export type ExecutionVerifier = (input: hubNs.ConversationDistillInput, signal: AbortSignal) => Promise<hubNs.ConversationDistillVerifiedExecution | null>;
 export interface CuratedPublication {
     queued: boolean;
@@ -50,7 +51,7 @@ export interface CurationReport {
     };
 }
 /**
- * One idle pass: resolve reuse holds, then promote earned drafts and publish at most one verified Gene.
+ * One idle pass: resolve reuse holds, then release legacy admission holds and publish at most one verified Gene.
  * Every refusal leaves the Gene local and is retried on a later pass.
  */
 export declare function runCurationTick(deps: CurationDeps): Promise<CurationReport>;
@@ -68,5 +69,5 @@ export interface CurationStatus {
         at: string;
     };
 }
-/** Why promoted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
+/** Why admitted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
 export declare function curationStatus(contexts: VerificationContextStore, review: assetstore.ReviewLedger, verifierAvailable: boolean, publishMode?: assetstore.PublishMode, required?: assetstore.RequiredPublishPolicy): CurationStatus;

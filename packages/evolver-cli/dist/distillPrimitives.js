@@ -405,7 +405,8 @@ export function assessGeneDraft(turns, sigs, agent) {
                 'A live agent conversation explicitly described a reusable capability.',
                 'The same conversation included validation or successful tool evidence.',
             ],
-            validation: ['node --version'],
+            // No check was observed on this path: say so rather than pretend `node --version` ran.
+            validation: [algo.NO_EXECUTABLE_VALIDATION],
             generation_meta: { source: 'distilled' },
         });
     }

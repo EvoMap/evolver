@@ -19,11 +19,6 @@ export interface LocalRecallDiagnostics {
     error?: string;
     /** The store held more records of a kind than one recall reads; the rest were not considered. */
     truncated?: boolean;
-    /** A trial draft this recall would have returned, held back so the turn can serve as its control. */
-    trial_withheld?: {
-        asset_id: string;
-        withheld_id?: string;
-    };
 }
 export interface LocalRecallOutcome {
     assets: assetstore.AssetRecord[];
@@ -37,7 +32,6 @@ interface LocalRecallRead {
 /** Per-asset reuse counts the hosts recorded in root_events, active log and rotated archive alike, re-read only
  *  when that history changed. */
 export declare function rootEventReuseTallies(path?: string): ReuseTallies;
-export declare const TRIAL_NOTICE = "[On trial, not yet verified] ";
 /** Local Genes that match this prompt, with any eligible project notes. */
-export declare function recallFromLocalStore(store: assetstore.AssetStoreProvider, text: string, projectDir: unknown, onWithheld?: (assetId: string) => string | undefined): Promise<LocalRecallRead>;
+export declare function recallFromLocalStore(store: assetstore.AssetStoreProvider, text: string, projectDir: unknown): Promise<LocalRecallRead>;
 export {};

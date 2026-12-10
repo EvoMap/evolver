@@ -15,7 +15,7 @@ const asStrings = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'strin
  * is quarantined until a human approves). Both default-open, so cycle-self-produced/local genes are unaffected;
  * only hub-ingested (untrusted) and auto-distilled (unreviewed) drafts are withheld. Looks up by id or asset_id.
  */
-export function makeTrustedGeneResolver(store, provenance, review, includeProbation = false, benchmark, onResolvedGene) {
+export function makeTrustedGeneResolver(store, provenance, review, benchmark, onResolvedGene) {
     return async (geneId) => {
         const genes = await store.list('Gene', 1000);
         // 只识别完整digest；长度检查也防止正则$把尾随换行当作结束位置。
@@ -30,20 +30,13 @@ export function makeTrustedGeneResolver(store, provenance, review, includeProbat
         const summary = g['summary'];
         const trustedOrigin = provenance ? provenance.isTrusted(String(g.asset_id)) : true;
         const reviewApproved = review ? review.isApproved(String(g.asset_id)) : true;
-        // Probation (#306): when enabled, a QUARANTINED (auto-distilled, not yet approved — but not rejected) draft IS
-        // embeddable, so its strategy actually drives the trial. That is what makes the trial's outcome real evidence
-        // for auto-promote (without embedding, the gene would be selected but run as innovate — hollow evidence). The
-        // strategy is unreviewed, so its containment rests on the proven exec gates: sanitizeInjection neutralizes
-        // injected directives in the prompt, and the always-on hard gates + worktree isolation contain the agent's
-        // ACTIONS regardless of the prompt (#309). A REJECTED draft and an untrusted-origin (hub) gene stay withheld.
-        const probationOk = includeProbation && review?.get(String(g.asset_id))?.state === 'quarantined';
         const info = {
             ...((g['validation'] !== undefined && (!Array.isArray(g['validation']) || g['validation'].length > 0))
                 ? { requiresCommandValidation: true } : {}),
             strategy: asStrings(g['strategy']),
             preconditions: asStrings(g['preconditions']),
             ...(typeof summary === 'string' ? { summary } : {}),
-            trusted: trustedOrigin && (reviewApproved || probationOk), // trusted ORIGIN + (approved OR on probation)
+            trusted: trustedOrigin && reviewApproved,
         };
         onResolvedGene?.(g);
         return info;
@@ -151,7 +144,7 @@ export function makeSafeExecute(repo, store, safety, opts = {}) {
         agentOptions: resolveAutonomousAgentOptions(runner, safety.isolation, safety.agentOptions),
         ...(safety.timeoutMs !== undefined ? { timeoutMs: safety.timeoutMs } : {}),
         ...(safety.signal ? { signal: safety.signal } : {}),
-        resolveGene: makeTrustedGeneResolver(store, opts.provenance, opts.review, opts.includeProbation ?? false, opts.benchmark, opts.onResolvedGene),
+        resolveGene: makeTrustedGeneResolver(store, opts.provenance, opts.review, opts.benchmark, opts.onResolvedGene),
         resolveContext: makeExecContextResolver(store, opts, opts),
         ...(opts.validate ? { validate: opts.validate } : {}),
         ...(opts.validationCmds ? { validationCmds: opts.validationCmds } : {}),

@@ -18,7 +18,7 @@ import { type ExecContextOptions, type ExecContextDependencies } from './context
  * is quarantined until a human approves). Both default-open, so cycle-self-produced/local genes are unaffected;
  * only hub-ingested (untrusted) and auto-distilled (unreviewed) drafts are withheld. Looks up by id or asset_id.
  */
-export declare function makeTrustedGeneResolver(store: AssetStoreProvider, provenance?: ProvenanceStore, review?: ReviewLedger, includeProbation?: boolean, benchmark?: BenchmarkContext, onResolvedGene?: (record: AssetRecord) => void): GeneResolver;
+export declare function makeTrustedGeneResolver(store: AssetStoreProvider, provenance?: ProvenanceStore, review?: ReviewLedger, benchmark?: BenchmarkContext, onResolvedGene?: (record: AssetRecord) => void): GeneResolver;
 export interface AutonomousSafety {
     /** Exact file acceptance cannot silently replace a selected Gene's command validation. */
     declarativeValidationOnly?: boolean;
@@ -67,7 +67,6 @@ export declare function makeSafeExecute(repo: string, store: AssetStoreProvider,
     review?: ReviewLedger;
     validate?: ValidateHook;
     validationCmds?: readonly string[];
-    includeProbation?: boolean;
     personality?: PersonalityStore;
     agent?: AgentRunner;
     git?: GitRunner;

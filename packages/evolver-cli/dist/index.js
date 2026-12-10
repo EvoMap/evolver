@@ -987,16 +987,6 @@ export function reviewStatus(v) {
         return 'weak';
     return 'mixed';
 }
-/** Auto-promote eligibility of a quarantined (probation) gene, shown beside the health label so "[healthy] but
- *  never promotes" is not confusing (#306). Uses the SAME predicate as auto-promote (probationWouldPromote), so a
- *  single failure reads as blocked here exactly as it blocks promotion. */
-export function promoteHint(v) {
-    if (algo.probationWouldPromote(v))
-        return 'ready';
-    if (v.failed > 0)
-        return `blocked(${v.failed} fail)`;
-    return `needs ${Math.max(1, algo.DEFAULT_PROMOTE_MIN_SUCCESS - v.success)} more`;
-}
 function stringArrayField(value) {
     return Array.isArray(value) ? value.map(String).map((item) => item.trim()).filter(Boolean) : [];
 }
@@ -1171,17 +1161,12 @@ export async function runReview(argv, store, review, deps = {}) {
         process.stdout.write('(no genes)\n'); // no early return: the pending footer below is
     for (const g of genes) { // computed from the full ledger, so it must print
         const id = typeof g['id'] === 'string' ? String(g['id']) : String(g.asset_id);
-        const capsules = await assetstore.readLearningHistoryCapsules(s, id);
-        const view = assetstore.summarizeLearningHistory(id, capsules);
+        const view = await assetstore.aggregateLearningHistory(s, id);
         const cat = String(g['category'] ?? '?');
         const rate = view.total > 0 ? `${Math.round(view.successRate * 100)}%` : '-';
         const state = rev.get(String(g.asset_id))?.state ?? 'eligible'; // no record → eligible by default
         const auto = autoDrafted.has(String(g.asset_id)) ? ' ✎auto-drafted' : '';
-        // For a gene on probation, show its AUTO-PROMOTE eligibility next to the success-rate health label — they are
-        // different lenses that can disagree (#306 trial): a gene can read [healthy] by success-rate yet never auto-
-        // promote because it has a failure. Route through the SAME predicate auto-promote uses so they never diverge.
-        const promote = state === 'quarantined' ? ` promote:${promoteHint(assetstore.summarizeReuseLearningHistory(id, capsules))}` : '';
-        process.stdout.write(`${id.padEnd(28)} ${cat.padEnd(10)} total=${view.total} succ=${rate} [${reviewStatus(view)}] {${state}}${promote}${auto}\n`);
+        process.stdout.write(`${id.padEnd(28)} ${cat.padEnd(10)} total=${view.total} succ=${rate} [${reviewStatus(view)}] {${state}}${auto}\n`);
     }
     if (manualPending > 0)
         process.stdout.write(`\n${manualPending} gene(s) awaiting review — approve with \`evolver review --approve <id>\`\n`);

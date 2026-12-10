@@ -1,14 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const MAX_OUTCOMES = 1_000;
-const MAX_CONTROLS = 5_000;
 const WINDOW_HOURS = 24;
-const WITHHOLDING_TTL_MS = 24 * 3_600_000;
-// One trial recall in five is withheld, so a draft's pass rate can be compared with sessions that did without it.
-const HOLDOUT_BUCKETS = 5;
-const MAX_EFFECT_ROWS = 10;
-const MAX_LISTED_CAPSULES = 20_000;
 /** An append-only JSON-lines file that keeps its newest `max` entries. */
 export class BoundedJsonl {
     path;
@@ -74,70 +67,4 @@ export class DistillOutcomeLog {
         }
         return status;
     }
-}
-export class TrialControlLog {
-    log;
-    withholdings;
-    constructor(assetStoreDir) {
-        this.log = new BoundedJsonl(join(assetStoreDir, 'trial-control.jsonl'), MAX_CONTROLS);
-        this.withholdings = new BoundedJsonl(join(assetStoreDir, 'trial-withheld.jsonl'), MAX_CONTROLS);
-    }
-    /** Records one withholding and names it; the turn that went without the draft reports its control under this id. */
-    withheld(assetId, at) {
-        const id = randomUUID();
-        this.withholdings.append({ id, asset_id: assetId, at: at.toISOString() });
-        return id;
-    }
-    /** Whether this Proxy made the withholding itself; any other the Hub made. */
-    holds(withheldId) {
-        return this.withholdings.read().some((known) => known.id === withheldId);
-    }
-    /** A control counts only against the withholding it names: of that draft, in the last day, and only once. */
-    record(entry) {
-        const withholding = this.withholdings.read().find((known) => known.id === entry.withheld_id);
-        if (!withholding || withholding.asset_id !== entry.asset_id
-            || Date.parse(withholding.at) < Date.parse(entry.at) - WITHHOLDING_TTL_MS)
-            return 'not_withheld';
-        if (this.log.read().some((known) => known.withheld_id === entry.withheld_id))
-            return 'duplicate';
-        this.log.append(entry);
-        return 'recorded';
-    }
-    list() {
-        return this.log.read();
-    }
-}
-/**
- * Keyed by the Gene's own id, not its asset id: the asset id also hashes runtime metadata (model, `env_class`), so the
- * same draft would land in another arm on another machine.
- */
-export function isTrialHoldout(geneId, recallText) {
-    return createHash('sha256').update(`${geneId}\n${recallText}`).digest()[0] % HOLDOUT_BUCKETS === 0;
-}
-const arm = () => ({ runs: 0, passed: 0 });
-/** Each trial draft with a control arm: how often checks passed with it recalled, and without. */
-export async function trialEffect(store, controls) {
-    const rows = new Map();
-    for (const entry of controls.list()) {
-        const row = rows.get(entry.asset_id) ?? { treated: arm(), control: arm() };
-        row.control.runs += 1;
-        if (entry.passed)
-            row.control.passed += 1;
-        rows.set(entry.asset_id, row);
-    }
-    if (rows.size === 0)
-        return [];
-    for (const capsule of await store.list('Capsule', MAX_LISTED_CAPSULES)) {
-        const row = capsule['source_type'] === 'reused' ? rows.get(String(capsule['reused_asset_id'] ?? '')) : undefined;
-        if (!row)
-            continue;
-        row.treated.runs += 1;
-        if (capsule['outcome']?.status === 'success')
-            row.treated.passed += 1;
-    }
-    const ranked = [...rows].sort(([, a], [, b]) => (b.treated.runs + b.control.runs) - (a.treated.runs + a.control.runs)).slice(0, MAX_EFFECT_ROWS);
-    return Promise.all(ranked.map(async ([assetId, row]) => {
-        const gene = await store.get(assetId);
-        return { gene_asset_id: assetId, title: String(gene?.['summary'] ?? '').slice(0, 80), ...row };
-    }));
 }

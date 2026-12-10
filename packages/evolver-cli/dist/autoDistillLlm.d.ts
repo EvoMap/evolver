@@ -6,6 +6,8 @@ export interface AutoDistillLlmRecord {
     enforced_gene_id?: string | null;
     failed_attempts?: number;
     last_attempt_at?: string | null;
+    /** When the model last produced a gene with nothing runnable to check it: no failure, but not worth re-asking at once. */
+    unverified_at?: string | null;
 }
 export interface AutoDistillLlmState {
     version: 1;

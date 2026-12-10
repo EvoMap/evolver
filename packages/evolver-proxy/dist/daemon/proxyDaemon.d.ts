@@ -242,7 +242,6 @@ export declare class ProxyDaemon {
     private started;
     private readonly verificationContexts;
     private readonly distillOutcomes;
-    private readonly trialControls;
     private readonly hubTrials;
     private lastRouteAt;
     private curationTimer;
@@ -283,10 +282,8 @@ export declare class ProxyDaemon {
     private publishMode;
     private enqueueVerifiedDistillation;
     private trackStoredDraft;
-    /** The control arm of a trial draft: a turn that ran its checks with the draft withheld. */
+    /** The control arm of a Hub trial: a turn that ran its checks with the Hub's trial Gene withheld. */
     private recordTrialControl;
-    /** A withholding this Proxy did not make is the Hub's, so the Hub counts its control. */
-    private hubWithholdingReporter;
     /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
     private relayReuseResult;
     /** A failure to reach the Hub stays retryable. */

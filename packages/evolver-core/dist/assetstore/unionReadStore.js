@@ -1,9 +1,9 @@
 // Read-union over one writable pool plus any number of read-only ones.
 //
 // Why a provider and not a helper: every evidence consumer already takes an AssetStoreProvider and calls
-// `search`/`list` on it — aggregateLearningHistory, assessGenePublishEvidence, candidateAssembly,
-// probationWouldPromote. Widening what they can see by threading a second store through each of them
-// would fork four call chains and leave the next consumer to remember. Composing at the provider seam
+// `search`/`list` on it — aggregateLearningHistory, assessGenePublishEvidence, candidateAssembly.
+// Widening what they can see by threading a second store through each of them
+// would fork three call chains and leave the next consumer to remember. Composing at the provider seam
 // instead means they are untouched: whoever builds the store decides how wide the evidence pool is.
 //
 // Writes go to the primary and ONLY the primary. Reads merge, deduplicating by asset_id — records are

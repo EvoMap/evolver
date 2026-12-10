@@ -1,5 +1,4 @@
 import { summarizeLearningHistory } from '../assetstore/learningHistory.js';
-import { DEFAULT_PROMOTE_MIN_SUCCESS } from '../algo/genePromotion.js';
 import { isExecutionEligible } from '../reference/guard.js';
 import { stateOf } from './assetEvolutionFamilies.js';
 function latestOf(times) {
@@ -50,14 +49,6 @@ function familyState(index, family) {
 function eligibleCapsules(index, family) {
     return (index.capsulesByFamily.get(family.key) ?? []).filter((capsule) => isExecutionEligible(capsule));
 }
-/** The same counting auto-promotion applies: only Capsules naming the Gene's logical id. */
-function promotionOf(index, family, state) {
-    if (state !== 'trial' || !family.logicalId)
-        return null;
-    const capsules = eligibleCapsules(index, family).filter((capsule) => capsule['gene'] === family.logicalId);
-    const view = summarizeLearningHistory(family.logicalId, capsules);
-    return { successes: view.success, needed: Math.max(0, DEFAULT_PROMOTE_MIN_SUCCESS - view.success), blockedBy: view.failed };
-}
 function bornAtOf(index, family) {
     const firsts = family.members.flatMap((member) => index.reviewByAsset.get(member.asset_id)?.[0]?.at ?? []);
     let earliest = null;
@@ -83,7 +74,6 @@ export function summaryOf(index, family) {
         applications: { success: applications.success, failed: applications.failed,
             inert: applications.inert ?? 0, observed: applications.observed ?? 0 },
         deliveries: deliveryStatsOf(index.deliveriesByFamily.get(family.key) ?? [], false),
-        promotion: promotionOf(index, family, state),
         parents: index.parents.get(family.key)?.size ?? 0,
         children: index.children.get(family.key)?.size ?? 0,
         bornAt: bornAtOf(index, family),

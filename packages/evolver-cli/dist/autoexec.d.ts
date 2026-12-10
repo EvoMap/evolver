@@ -305,14 +305,6 @@ export declare function defaultSessionDirs(env?: NodeJS.ProcessEnv): string[];
  * shapes selection by default, not only when an operator opts in. `EVOLVER_REUSE_SIGNAL=0` is the kill switch.
  */
 export declare function reuseSignalEnabled(env?: NodeJS.ProcessEnv): boolean;
-/**
- * Whether the gene PROBATION loop is on (#306, phase 2). **Default OFF** — explicit opt-in (EVOLVER_GENE_PROBATION=1),
- * because it lets unproven auto-distilled genes be TRIED with their strategy embedded so the cross-AI reuse loop
- * self-closes (autoexec then also runs the evidence-based auto-promote tick). Unlike the bounded reuse soft re-order,
- * this drives the autonomous agent with an unreviewed strategy — contained by the proven exec hard gates + worktree
- * isolation (#309), but a real increase in what the loop attempts, so it stays opt-in until validated in production.
- */
-export declare function geneProbationEnabled(env?: NodeJS.ProcessEnv): boolean;
 export interface DistillProducerOptions {
     /** The daemon's bus Ingestor — REQUIRED, so the producer's `material.batch_ready` reaches the same ObserverBus
      *  the distillObserver is registered on. */
