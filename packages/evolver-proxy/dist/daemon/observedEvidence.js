@@ -79,17 +79,33 @@ export function verificationContextOf(body, gene, now, checks) {
     if (project['diff'] !== undefined && typeof project['diff'] !== 'string')
         return undefined;
     const diff = project['diff'];
-    const validation = Array.isArray(gene['validation']) ? gene['validation'] : [];
-    if (validation.includes('node --version'))
+    if (Array.isArray(gene['validation']) && gene['validation'].includes('node --version'))
         return undefined;
     const plan = { root, head, ...(diff ? { diff } : {}), checks: checks.map((check) => ({ ...check })) };
     const { project: _project, execution: _execution, persist: _persist, publish: _publish, ...distillInput } = body;
     const context = {
         geneAssetId: gene.asset_id,
         geneId: String(gene['id'] ?? gene.asset_id),
-        ...plan, commands: validation, planDigest: planDigest(plan), distillInput, recordedAt: now.toISOString(),
+        ...plan, commands: plan.checks.map(({ command }) => command), planDigest: planDigest(plan), distillInput, recordedAt: now.toISOString(),
     };
     return hasVerificationPlan(context) ? context : undefined;
+}
+/**
+ * Where background curation takes a stored draft. A check a host hook saw pass is still rerun when it can be, and the
+ * draft rides along so a copy that cannot reproduce the session falls back to sending it as a candidate.
+ */
+export function curationContextOf(body, gene, capsule, now, checks) {
+    const planned = verificationContextOf(body, gene, now, checks);
+    if (!planned)
+        return draftCandidateContextOf(gene, capsule, now);
+    return hubNs.hasObservedPass(capsule) ? { ...planned, draftCapsuleAssetId: capsule.asset_id } : planned;
+}
+/** A draft nothing here can rerun: background curation sends it to the Hub's trial as a candidate instead. */
+export function draftCandidateContextOf(gene, capsule, now) {
+    return {
+        geneAssetId: gene.asset_id, geneId: String(gene['id'] ?? gene.asset_id), root: '', head: '', commands: [], checks: [],
+        distillInput: {}, recordedAt: now.toISOString(), draftCapsuleAssetId: capsule.asset_id,
+    };
 }
 /** Whether a host hook observed the reused turn's last check and its result; agent-reported evidence never qualifies. */
 export function isObservedCheckEvidence(evidence) {

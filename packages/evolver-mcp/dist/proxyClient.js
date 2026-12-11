@@ -22,6 +22,7 @@ const REVERIFICATION_FAILURE_REASONS = new Set([
         'leak_blocked'].map((reason) => `publish_reverification_${reason}`),
 ]);
 const BOUNTY_PREVIEW_TIMEOUT_MS = 5_000;
+const DEFAULT_PROXY_TIMEOUT_MS = 120_000;
 export class ProxyReverificationError extends Error {
     recovery;
     constructor(reason, recovery) {
@@ -35,13 +36,20 @@ export class EvolverProxyClient {
     token;
     fetchFn;
     expectedHubMode;
+    defaultTimeoutMs;
+    defaultSignalGetter;
     reloadSettings;
     constructor(opts) {
         this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
         this.token = opts.token;
         this.expectedHubMode = opts.expectedHubMode;
+        this.defaultTimeoutMs = opts.defaultTimeoutMs === undefined ? DEFAULT_PROXY_TIMEOUT_MS : Math.max(0, opts.defaultTimeoutMs);
         this.fetchFn = opts.fetchFn ?? globalFetch;
         this.reloadSettings = opts.reloadSettings;
+    }
+    /** Register a dynamic caller cancellation signal applied to proxy requests when active. */
+    setDefaultSignal(getter) {
+        this.defaultSignalGetter = getter;
     }
     status(opts = {}) {
         return this.call('GET', '/proxy/status', undefined, opts);
@@ -408,30 +416,54 @@ export class EvolverProxyClient {
         }
         return result.parsed;
     }
-    async callOnce(method, path, body, opts, connection, preserveHttpStatus = false) {
-        opts.signal?.throwIfAborted();
-        const res = await this.fetchFn(`${connection.baseUrl}${path}`, {
-            method,
-            headers: {
-                authorization: `Bearer ${connection.token}`,
-                'content-type': 'application/json',
-                ...(this.expectedHubMode ? { 'x-evomap-expected-hub-mode': this.expectedHubMode } : {}),
-            },
-            ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-            ...(opts.signal ? { signal: opts.signal } : {}),
-        });
-        let parsed;
+    buildRequestSignal(callerSignal) {
+        const defaultSignal = this.defaultSignalGetter?.();
+        callerSignal?.throwIfAborted();
+        defaultSignal?.throwIfAborted();
+        const useDefaultTimeout = !callerSignal && this.defaultTimeoutMs > 0;
+        const timeoutController = useDefaultTimeout ? new AbortController() : undefined;
+        const timeoutTimer = timeoutController
+            ? setTimeout(() => timeoutController.abort(new DOMException('proxy_request_timeout', 'TimeoutError')), this.defaultTimeoutMs)
+            : undefined;
+        timeoutTimer?.unref?.();
+        const signals = [callerSignal, defaultSignal, timeoutController?.signal].filter((s) => s !== undefined);
+        const signal = signals.length === 0 ? undefined : signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+        return {
+            ...(signal ? { signal } : {}),
+            dispose: () => { if (timeoutTimer !== undefined)
+                clearTimeout(timeoutTimer); },
+        };
+    }
+    async readCallResponse(res, path, signal, preserveHttpStatus) {
         try {
-            parsed = await res.json();
+            return await res.json();
         }
         catch (error) {
-            if (!preserveHttpStatus && (res.ok || opts.signal?.aborted)) {
-                if (!isDiscoveryPath(path) || opts.signal?.aborted)
-                    throw error;
-                throw new DiscoveryError('invalid_response', 502, false);
-            }
+            if (preserveHttpStatus || (!res.ok && !signal?.aborted))
+                return undefined;
+            if (!isDiscoveryPath(path) || signal?.aborted)
+                throw error;
+            throw new DiscoveryError('invalid_response', 502, false);
         }
-        return { ok: res.ok, status: res.status, parsed };
+    }
+    async callOnce(method, path, body, opts, connection, preserveHttpStatus = false) {
+        const { signal, dispose } = this.buildRequestSignal(opts.signal);
+        const headers = { authorization: `Bearer ${connection.token}`, 'content-type': 'application/json' };
+        if (this.expectedHubMode)
+            headers['x-evomap-expected-hub-mode'] = this.expectedHubMode;
+        try {
+            const res = await this.fetchFn(`${connection.baseUrl}${path}`, {
+                method,
+                headers,
+                ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+                ...(signal ? { signal } : {}),
+            });
+            const parsed = await this.readCallResponse(res, path, signal, preserveHttpStatus);
+            return { ok: res.ok, status: res.status, parsed };
+        }
+        finally {
+            dispose();
+        }
     }
     connectionSnapshot() {
         return { baseUrl: this.baseUrl, token: this.token };

@@ -4,7 +4,7 @@ import { assetstore, skill, wire } from '@evomap/evolver-core';
 import { AuthError, HubClientError, HubUnreachableError, connectPublicHub, isHubDryRunEnabled, stripHubDeliveryMetadataForIntegrity, } from '@evomap/evolver-adapter-public';
 import { loadEnvFileFromEnv } from '@evomap/evolver-mcp';
 import { checkWriteInsideRoot, relativePathInsideRoot, writeFileInsideRoot } from './containedWrite.js';
-import { createRecipeHubFromEnv } from './recipe.js';
+import { createRecipeHubFromEnv, ensureRecipeHubIdentity } from './recipe.js';
 import { geneToSkillMd } from './skillDistill.js';
 const { checkSkillTree, digestOfSkillFiles, fetchSkillFiles, requiredSkillsOf } = skill;
 const GROUP = 'skill.fetch';
@@ -47,6 +47,7 @@ async function runSkillFetchCommand(argv, deps = {}) {
             return 0;
         }
         const hub = deps.hub ?? createSkillFetchHubFromEnv(deps, env);
+        await ensureRecipeHubIdentity(hub);
         const run = await buildSkillFetchResult(hub, opts, cwd, deps.fetchSkillFiles ?? fetchSkillFiles);
         if (!run.ok)
             return emitFailure(run.reason, run.message, opts.json, io);

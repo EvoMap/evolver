@@ -232,6 +232,11 @@ export declare function readTraceRowsFromJsonl(text: string, opts?: TraceReadOpt
     rows: JsonRecord[];
     stats: TraceReadStats;
 };
+/** Stream a trace JSONL file in 64 KiB chunks so daily logs >512 MiB never hit V8's string limit. */
+export declare function readTraceRowsFromJsonlFile(path: string, opts?: TraceReadOptions): {
+    rows: JsonRecord[];
+    stats: TraceReadStats;
+};
 export declare function buildCodingTrajectoryFromSessionLog(input: RuntimeSessionTrajectoryInput): CodingTrajectory | null;
 export declare function buildCodingTrajectories(rows: readonly JsonRecord[]): CodingTrajectory[];
 export {};

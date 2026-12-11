@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
-import { dirname, extname, isAbsolute, join, relative, sep } from 'node:path';
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { editableImportRoots } from './editableInstalls.js';
 const MAX_PACKAGE_DEPTH = 8;
 // Tool scratch and caches, not dependencies: mirroring them would point the copy's writes back at the source.
@@ -39,17 +39,36 @@ function packageDirs(copyRoot) {
     visit(copyRoot, 0);
     return found;
 }
+/** Where a source dependency link lands inside the source project but outside its installed tree (`../vendor/x`). */
+function linkedSourceTarget(link, project, dependencyRoot) {
+    let target;
+    try {
+        target = realpathSync(link);
+    }
+    catch {
+        return undefined;
+    }
+    return pathIsWithin(project, target) && !pathIsWithin(dependencyRoot, target) ? target : undefined;
+}
 /**
  * Mirror one entry: a symlink keeps its own target text so workspace links (`../../packages/x`) resolve inside the
- * copy, while a real package becomes an absolute link into the source's read-only tree.
+ * copy, while a real package becomes an absolute link into the source's read-only tree. A link into the source
+ * project that the recorded tree lacks (a vendored package newer than the recorded head) points at the source
+ * instead, and every such source target stays readable: packages resolved through the source tree reach it too.
  */
-function mirrorEntry(source, target) {
-    if (lstatSync(source).isSymbolicLink())
-        symlinkSync(readlinkSync(source), target);
-    else
+function mirrorEntry(source, target, scope) {
+    if (!lstatSync(source).isSymbolicLink()) {
         symlinkSync(realpathSync(source), target);
+        return;
+    }
+    const text = readlinkSync(source);
+    const outside = linkedSourceTarget(source, scope.project, scope.dependencyRoot);
+    if (outside)
+        scope.readRoots.push(outside);
+    symlinkSync(outside && !existsSync(resolve(dirname(target), text)) ? outside : text, target);
 }
-function shadowNodeModules(source, target) {
+function shadowNodeModules(target, scope) {
+    const source = scope.dependencyRoot;
     for (const entry of readdirSync(source, { withFileTypes: true })) {
         if (TOOL_CACHE_ENTRIES.has(entry.name))
             continue;
@@ -58,10 +77,10 @@ function shadowNodeModules(source, target) {
         if (entry.name.startsWith('@') && entry.isDirectory()) {
             mkdirSync(to);
             for (const scoped of readdirSync(from))
-                mirrorEntry(join(from, scoped), join(to, scoped));
+                mirrorEntry(join(from, scoped), join(to, scoped), scope);
         }
         else {
-            mirrorEntry(from, to);
+            mirrorEntry(from, to, scope);
         }
     }
 }
@@ -134,6 +153,25 @@ function removeOwned(copy, entry) {
     }
     rmSync(trash, { recursive: true, force: true });
 }
+/** The source object stores a disposable checkout borrows through Git alternates; Git in the sandbox reads them. */
+function borrowedObjectRoots(source, copy) {
+    let lines;
+    try {
+        lines = readFileSync(join(copy, '.git', 'objects', 'info', 'alternates'), 'utf8').split('\n');
+    }
+    catch {
+        return [];
+    }
+    return lines.map((line) => line.trim()).filter((line) => isAbsolute(line)).flatMap((line) => {
+        try {
+            const objects = realpathSync(line);
+            return pathIsWithin(source, objects) && objects !== source ? [objects] : [];
+        }
+        catch {
+            return [];
+        }
+    });
+}
 export function provideValidationDependencies(sourceRoot, copyRoot) {
     const source = realpathSync(sourceRoot);
     const copy = realpathSync(copyRoot);
@@ -158,6 +196,7 @@ export function provideValidationDependencies(sourceRoot, copyRoot) {
     };
     if (source === copy)
         return { readRoots, cleanup };
+    readRoots.push(...borrowedObjectRoots(source, copy));
     try {
         for (const dir of packageDirs(copy)) {
             const from = join(source, dir, 'node_modules');
@@ -170,8 +209,8 @@ export function provideValidationDependencies(sourceRoot, copyRoot) {
             }
             mkdirSync(to);
             created.push(owned(to));
-            shadowNodeModules(dependencyRoot, to);
             readRoots.push(dependencyRoot);
+            shadowNodeModules(to, { project: source, dependencyRoot, readRoots });
         }
         const venv = join(source, '.venv');
         const venvTarget = join(copy, '.venv');
@@ -194,5 +233,5 @@ export function provideValidationDependencies(sourceRoot, copyRoot) {
         }
         throw error;
     }
-    return { readRoots, ...(venvRoot ? { venvRoot } : {}), cleanup };
+    return { readRoots: [...new Set(readRoots)], ...(venvRoot ? { venvRoot } : {}), cleanup };
 }

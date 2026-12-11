@@ -25,6 +25,8 @@ export interface CurationDeps {
     verifierForRoot: ((root: string, plan?: VerificationPlan) => ExecutionVerifier) | undefined;
     verify: (body: hubNs.ConversationDistillInput, verifier: ExecutionVerifier, planDigest: string) => Promise<hubNs.ConversationDistillVerifiedExecution | undefined>;
     enqueue: (body: hubNs.ConversationDistillInput, verified: hubNs.ConversationDistillVerifiedExecution, planDigest: string, commit: CuratedMailboxCommit, expectedGeneAssetId: string) => Promise<CuratedPublication>;
+    /** Absent where drafts are never offered to the Hub's trial. */
+    submitCandidate?: (geneAssetId: string, draftCapsuleAssetId: string, commit: CuratedMailboxCommit) => Promise<CuratedPublication>;
     now: () => Date;
     scratchDir?: string;
     /** The node's publish policy, reread every pass; `manual` keeps promotion but never enqueues a publish. */

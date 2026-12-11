@@ -65,8 +65,9 @@ let clientName = 'MCP client';
 let initialized = false;
 let formElicitation = false;
 let inputEnded = false;
-const bountyCalls = new Map();
-let bountySignal;
+const activeCalls = new Map();
+let activeCallSignal;
+proxy?.setDefaultSignal(() => activeCallSignal);
 const bountyElicitation = new BountyElicitation(send);
 const experienceClient = () => ({ connectionId: connId, transport: 'mcp_stdio', clientName,
     ...(process.env['EVOLVER_ONBOARDING_RUNTIME'] ? { runtime: process.env['EVOLVER_ONBOARDING_RUNTIME'] } : {}),
@@ -75,7 +76,7 @@ const triggerFeedback = execCore.createTriggerFeedbackLocalFacade(process.env);
 const server = new EvolverMcpServer(buildEvolverTools({ store, mailbox: mailboxStore, ingestor, cycleId: connId, experienceClient,
     bountySearchEnabled: () => formElicitation && !inputEnded,
     bountyConfirmation: () => {
-        const signal = bountySignal;
+        const signal = activeCallSignal;
         return formElicitation && !inputEnded && signal && !signal.aborted
             ? (preview) => bountyElicitation.confirm(preview, signal) : undefined;
     },
@@ -126,6 +127,8 @@ async function handle(req, confirmationSignal) {
     }
     if (method === 'notifications/initialized')
         return;
+    if (req.id === undefined)
+        return;
     if (method === 'ping')
         return ok(id, {});
     if (!initialized)
@@ -136,7 +139,7 @@ async function handle(req, confirmationSignal) {
         const params = asRecord(req.params);
         const name = typeof params['name'] === 'string' ? params['name'] : '';
         const args = asRecord(params['arguments']);
-        bountySignal = confirmationSignal;
+        activeCallSignal = confirmationSignal;
         try {
             const r = await server.callTool(name, args);
             ok(id, {
@@ -149,7 +152,7 @@ async function handle(req, confirmationSignal) {
             fail(id, err instanceof UnknownToolError ? -32601 : -32603, message);
         }
         finally {
-            bountySignal = undefined;
+            activeCallSignal = undefined;
         }
         return;
     }
@@ -169,23 +172,23 @@ function receiveClientResponse(req) {
     if (req['jsonrpc'] === '2.0' && req['method'] === 'notifications/cancelled' && req['id'] === undefined) {
         const cancelled = asRecord(req['params'])['requestId'];
         if (typeof cancelled === 'string' || typeof cancelled === 'number')
-            bountyCalls.get(cancelled)?.abort();
+            activeCalls.get(cancelled)?.controller.abort();
         return true;
     }
     return !Object.hasOwn(req, 'method') && (Object.hasOwn(req, 'result') || Object.hasOwn(req, 'error'));
 }
 function queueRequest(req) {
     const id = req['id'];
-    const isBounty = req['jsonrpc'] === '2.0' && req['method'] === 'tools/call'
-        && asRecord(req['params'])['name'] === 'evolver_bounty_from_miss';
-    const key = isBounty && (typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id))) ? id : undefined;
-    if (key !== undefined && bountyCalls.has(key)) {
+    const isToolCall = req['jsonrpc'] === '2.0' && req['method'] === 'tools/call';
+    const isBounty = isToolCall && asRecord(req['params'])['name'] === 'evolver_bounty_from_miss';
+    const key = isToolCall && (typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id))) ? id : undefined;
+    if (key !== undefined && activeCalls.has(key)) {
         enqueue(() => fail(key, -32600, 'duplicate request ID'));
         return;
     }
-    const cancellation = key === undefined ? undefined : new AbortController();
+    const cancellation = isToolCall ? new AbortController() : undefined;
     if (key !== undefined && cancellation)
-        bountyCalls.set(key, cancellation);
+        activeCalls.set(key, { controller: cancellation, isBounty });
     enqueue(async () => {
         try {
             await handle(req, cancellation?.signal);
@@ -195,7 +198,7 @@ function queueRequest(req) {
         }
         finally {
             if (key !== undefined)
-                bountyCalls.delete(key);
+                activeCalls.delete(key);
         }
     });
 }
@@ -216,17 +219,33 @@ function finishStdio() {
     if (closing)
         return;
     closing = true;
-    for (const call of bountyCalls.values())
-        call.abort();
+    for (const call of activeCalls.values())
+        call.controller.abort();
     box?.close();
     resolveStdioLifetime();
-    setImmediate(() => process.exit(0));
+    let exited = false;
+    const exitNow = () => {
+        if (exited)
+            return;
+        exited = true;
+        process.exit(0);
+    };
+    const fallback = setTimeout(exitNow, 200);
+    fallback.unref?.();
+    process.stdout.write('', exitNow);
 }
 rl.on('close', () => {
     inputEnded = true;
-    for (const call of bountyCalls.values())
-        call.abort();
-    void requestQueue.finally(finishStdio);
+    for (const call of activeCalls.values()) {
+        if (call.isBounty)
+            call.controller.abort();
+    }
+    const grace = setTimeout(finishStdio, 5_000);
+    grace.unref?.();
+    void requestQueue.finally(() => {
+        clearTimeout(grace);
+        finishStdio();
+    });
 });
 process.on('SIGINT', finishStdio);
 process.on('SIGTERM', finishStdio);

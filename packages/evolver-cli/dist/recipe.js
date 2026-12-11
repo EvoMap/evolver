@@ -1,12 +1,11 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { assetstore, events, mailbox, verify, hub as recipeExecution, hub as hubNs } from '@evomap/evolver-core';
+import { assetstore, events, verify, hub as recipeExecution, hub as hubNs } from '@evomap/evolver-core';
 import { runRecipeConsentCommand } from './recipeConsent.js';
-import { AuthError, HubClientError, HubUnreachableError, connectPublicHub, isHubDryRunEnabled, isNodeSecret, parseNodeSecretVersion, readPublicOAuthCredentialBinding, resolveHubUrl } from '@evomap/evolver-adapter-public';
+import { AuthError, HubClientError, HubUnreachableError, connectPublicHub, isHubDryRunEnabled, readPublicOAuthCredentialBinding, resolveHubUrl } from '@evomap/evolver-adapter-public';
 import { loadEnvFileFromEnv, loadEnvFileFromEnvOrThrow, safeReverificationRecovery } from '@evomap/evolver-mcp';
-import { resolveExplicitNodeCredentials } from './identityHome.js';
+import { explicitRecipeHomes, persistNodeSecretVersion, persistRecipeNodeId, persistRotatedNodeSecret, resolvePublicHubCredentials, } from './publicHubCredentials.js';
 import { getCliVersion } from './version.js';
 import { parseSkillMd, reverseDistill, synthesizeGene } from './skill2gep.js';
 import { recordSkillDistillation } from './skillDistill.js';
@@ -16,8 +15,7 @@ const MAX_RECIPE_STEPS = 20;
 const MAX_RECIPE_VALIDATION_COMMANDS = 5;
 const MAX_RECIPE_INPUT_BYTES = 1024 * 1024;
 const MAX_ID_LENGTH = 200;
-/** The running proxy's Hub auth state in the shared store (`proxyDaemon` HUB_AUTH_STATUS_STATE_KEY). */
-const PROXY_HUB_AUTH_STATUS = 'hub:auth_status';
+export { explicitRecipeHomes };
 const SENSITIVE_ERROR_KEYS = new Set(['authorization', 'node_secret', 'nodesecret', 'token', 'access_token', 'refresh_token', 'secret']);
 const STALE_NODE_SECRET_ERRORS = new Set(['node_secret_invalid', 'node_secret_not_set']);
 const RECIPE_SEARCH_VALUE_OPTIONS = new Set(['--q', '--query', '--limit']);
@@ -72,7 +70,7 @@ export async function runRecipeCommand(argv, deps = {}) {
             return runRecipeReuseDryRun(parsed.value, { log });
         }
         const governance = new recipeExecution.RecipeExecutionGovernance(recipeExecution.recipeStateDirectory(env));
-        const isPublicHub = (env['EVOLVER_HUB_MODE']?.trim().toLowerCase() ?? 'public') !== 'private';
+        const isPublicHub = (env['EVOMAP_HUB_MODE']?.trim() || env['EVOLVER_HUB_MODE']?.trim() || 'public').toLowerCase() !== 'private';
         if (parsed.value.sub === 'reuse')
             governance.assertSpendAllowed(parsed.value.maxCredits, { isPublic: isPublicHub });
         const hub = deps.hub ?? createRecipeHubFromEnv(env, deps.connectHub ?? connectPublicHub);
@@ -169,17 +167,24 @@ function runRecipeReuseDryRun(opts, io) {
     }
     return 0;
 }
-export async function ensureRecipeHubIdentity(hub) {
-    await recipeIdentityBootstraps.get(hub)?.();
+export function hasPendingRecipeHubIdentity(hub) {
+    return recipeIdentityBootstraps.has(hub);
 }
-export function createRecipeHubFromEnv(env = process.env, connectHub = connectPublicHub) {
+export async function ensureRecipeHubIdentity(hub) {
+    const bootstrap = recipeIdentityBootstraps.get(hub);
+    if (!bootstrap)
+        return false;
+    await bootstrap();
+    return true;
+}
+export function createRecipeHubFromEnv(env = process.env, connectHub = connectPublicHub, opts = {}) {
     loadEnvFileFromEnv(env);
     const hubUrl = resolveRecipeHubUrl(env);
-    const credentials = resolveRecipeHubCredentials(env);
+    const credentials = resolvePublicHubCredentials(env, opts);
     if (!credentials.nodeSecret && !existsSync(join(credentials.evomapDir, 'token.json'))) {
         throw new Error(`recipe requires Hub credentials: run "evolver login" or set EVOMAP_NODE_SECRET`);
     }
-    if (!credentials.nodeSecret && !credentials.senderId) {
+    if (!credentials.nodeSecret && opts.requireOAuthSenderId !== false && !credentials.senderId) {
         throw new Error('recipe OAuth mode requires a node identity: register a node first, set EVOMAP_NODE_ID or A2A_NODE_ID, or ensure the Evolver proxy store contains node_id');
     }
     let senderId = credentials.senderId;
@@ -213,9 +218,9 @@ export function createRecipeHubFromEnv(env = process.env, connectHub = connectPu
     return connected.hub;
 }
 /** Opaque identity for resume isolation; raw credentials, account ids, and local paths never leave this helper. */
-export function resolveRecipeHubResumeIdentityFingerprint(env, includeCredentialGeneration = false) {
+export function resolveRecipeHubResumeIdentityFingerprint(env, includeCredentialGeneration = false, opts = {}) {
     loadEnvFileFromEnv(env);
-    const credentials = resolveRecipeHubCredentials(env);
+    const credentials = resolvePublicHubCredentials(env, opts);
     let credential;
     if (credentials.nodeSecret) {
         credential = credentials.nodeSecret;
@@ -1226,302 +1231,6 @@ function redactSensitiveString(value) {
     return value
         .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
         .replace(/\b(authorization|node_secret|nodeSecret|access_token|refresh_token|token|secret)\b\s*[:=]\s*["']?[^"',\s;}]+/gi, '$1=[redacted]');
-}
-function resolveRecipeHubCredentials(env) {
-    const homeCandidates = recipeHomeCandidates(env);
-    const defaultHome = homeCandidates[0] ?? events.evomapHome();
-    const explicitCredentials = resolveExplicitNodeCredentials(env);
-    const fromEnv = explicitCredentials.nodeSecret;
-    const envNodeSecretVersion = parseNodeSecretVersion(explicitCredentials.nodeSecretVersion);
-    const storedCandidate = readRecipeStoreNodeCredentials(env);
-    const stored = storedCandidate?.source?.startsWith('pending_') ? undefined : storedCandidate;
-    const explicitSenderId = explicitCredentials.senderId;
-    const legacy = firstLegacyNodeCredentials(homeCandidates);
-    const pairedStoredSenderId = stored?.nodeSecret
-        ? stored.nodeId
-            ?? (fromEnv === stored.nodeSecret ? explicitSenderId : undefined)
-            ?? (legacy?.nodeSecret === stored.nodeSecret ? legacy.nodeId : undefined)
-        : undefined;
-    const completeExplicitOverridesOrphan = Boolean(fromEnv
-        && explicitSenderId
-        && fromEnv !== stored?.nodeSecret
-        && pairedStoredSenderId !== explicitSenderId);
-    if (stored?.source === 'hub_rotate' && stored.nodeSecret && !completeExplicitOverridesOrphan) {
-        return {
-            evomapDir: defaultHome,
-            nodeSecret: stored.nodeSecret,
-            ...(stored.nodeSecretVersion !== undefined ? { nodeSecretVersion: stored.nodeSecretVersion } : {}),
-            senderId: pairedStoredSenderId,
-            rotatePersistDir: defaultHome,
-        };
-    }
-    if (fromEnv) {
-        const nodeSecretVersion = envNodeSecretVersion ?? pairedStoreNodeSecretVersion(fromEnv, stored) ?? pairedLegacyNodeSecretVersion(fromEnv, homeCandidates);
-        return {
-            evomapDir: defaultHome,
-            nodeSecret: fromEnv,
-            ...(nodeSecretVersion !== undefined ? { nodeSecretVersion } : {}),
-            senderId: explicitSenderId ?? (legacy?.nodeSecret === fromEnv ? legacy.nodeId : undefined),
-            rotatePersistDir: defaultHome,
-        };
-    }
-    if (stored?.nodeSecret) {
-        return {
-            evomapDir: defaultHome,
-            nodeSecret: stored.nodeSecret,
-            ...(stored.nodeSecretVersion !== undefined ? { nodeSecretVersion: stored.nodeSecretVersion } : {}),
-            senderId: pairedStoredSenderId,
-            rotatePersistDir: defaultHome,
-        };
-    }
-    if (legacy) {
-        return {
-            evomapDir: legacy.dir,
-            nodeSecret: legacy.nodeSecret,
-            ...(legacy.nodeSecretVersion !== undefined ? { nodeSecretVersion: legacy.nodeSecretVersion } : {}),
-            senderId: legacy.nodeId,
-            rotatePersistDir: legacy.dir,
-        };
-    }
-    const oauthDir = homeCandidates.find((dir) => existsSync(join(dir, 'token.json'))) ?? defaultHome;
-    return {
-        evomapDir: oauthDir,
-        senderId: resolveRecipeOAuthSenderId(env, oauthDir),
-        rotatePersistDir: oauthDir,
-    };
-}
-function resolveRecipeOAuthSenderId(env, oauthDir) {
-    const evomapNodeId = env['EVOMAP_NODE_ID']?.trim();
-    if (evomapNodeId)
-        return evomapNodeId;
-    const identityNodeId = readLegacyNodeId(oauthDir);
-    if (identityNodeId)
-        return identityNodeId;
-    const a2aNodeId = env['A2A_NODE_ID']?.trim();
-    if (a2aNodeId)
-        return a2aNodeId;
-    return readRecipeStoreNodeCredentials(env)?.nodeId;
-}
-/**
- * The EXPLICIT home overrides (EVOMAP_DIR / EVOLVER_HOME / EVOMAP_HOME) the recipe credential layer honors,
- * resolved purely from the passed env with no process.env fallback. Exported so `reset-local-secret` (index.ts)
- * can clear the SAME explicit directories the recipe path may persist rotated legacy files into
- * (rotatePersistDir = recipeHomeCandidates(env)[0], which is the first explicit home when any is set) — otherwise
- * a reset that only wiped ~/.evomap would leave a stale node_secret under EVOMAP_DIR/EVOMAP_HOME that resurrects on
- * the next recipe run (H3). Kept env-pure (no events.evomapHome()) so reset stays hermetic under an injected env.
- */
-export function explicitRecipeHomes(env) {
-    // Identity-first order (#555 T2): EVOMAP_HOME is THE identity home and outranks the state root
-    // (EVOLVER_HOME). This order decides BOTH the read fall-through AND rotatePersistDir (= homes[0]),
-    // so under the evox agentDir split (EVOMAP_HOME=<agentDir>/evomap, EVOLVER_HOME=<agentDir>/evolver)
-    // a hub-rotated secret persists into the evomap dir the desktop actually reads — the old
-    // EVOLVER_HOME-first order would strand it in the state root and split-brain the node on rotation.
-    // Read-your-writes holds because read and persist share this one order; single-home setups are unchanged.
-    const explicit = [
-        env['EVOMAP_HOME'],
-        env['EVOMAP_DIR'],
-        env['EVOLVER_HOME'],
-    ];
-    return uniqueStrings(explicit.map((value) => value?.trim()).filter((value) => Boolean(value)));
-}
-function recipeHomeCandidates(env) {
-    const explicitHomes = explicitRecipeHomes(env);
-    if (explicitHomes.length > 0)
-        return explicitHomes;
-    const candidates = [
-        env['HOME'] ? join(env['HOME'], '.evomap') : undefined,
-        events.evomapHome(),
-    ];
-    return uniqueStrings(candidates.map((value) => value?.trim()).filter((value) => Boolean(value)));
-}
-function readRecipeStoreNodeCredentials(env) {
-    const storePath = recipeProxyStorePath(env);
-    if (!existsSync(storePath))
-        return undefined;
-    const store = new mailbox.MailboxStore({ path: storePath });
-    try {
-        const nodeId = store.getState('node_id')?.trim() || undefined;
-        const storedSecret = store.getState('node_secret');
-        const nodeSecret = storedSecret && isNodeSecret(storedSecret) ? storedSecret : undefined;
-        const nodeSecretVersion = parseNodeSecretVersion(store.getState('node_secret_version'));
-        const source = store.getState('node_secret_source') || undefined;
-        return {
-            ...(nodeId ? { nodeId } : {}),
-            ...(nodeSecret ? { nodeSecret } : {}),
-            ...(nodeSecretVersion !== undefined ? { nodeSecretVersion } : {}),
-            ...(source ? { source } : {}),
-        };
-    }
-    finally {
-        store.close();
-    }
-}
-// Reuse the store's node_secret_version for an env-supplied secret ONLY when the store holds a node_secret
-// EQUAL to it. v1 (manager.js nodeSecretVersion getter: `return storeSecret === envSecret ? storeVersion : null`)
-// and v2's own proxy (evolver-proxy.ts: `envNodeSecret === storeSecret ? storedNodeSecretVersion : undefined`)
-// both require strict equality — neither reuses a version when the store has a version but NO secret. The
-// previous `!stored.nodeSecret` passthrough was strictly wider than both, pairing an orphan version onto an
-// unrelated env secret. A version is meaningful only as the version OF a specific secret, so a versioned env
-// secret whose pair is unknown locally must carry no version (the hub assigns one on hello).
-function pairedStoreNodeSecretVersion(secret, stored) {
-    if (!stored?.nodeSecretVersion)
-        return undefined;
-    return stored.nodeSecret === secret ? stored.nodeSecretVersion : undefined;
-}
-// Legacy-file counterpart of the rule above: v1 (extractor.js: `if (legacySecret === envSecret) return <version>`)
-// requires the on-disk node_secret to equal the env secret before reusing its node_secret_version. Drop the
-// previous `!rawSecret` passthrough so a version file with no matching secret file is never paired onto the env
-// secret.
-function pairedLegacyNodeSecretVersion(secret, dirs) {
-    for (const dir of dirs) {
-        const nodeSecretVersion = readLegacyNodeSecretVersion(dir);
-        if (nodeSecretVersion === undefined)
-            continue;
-        const rawSecret = readTrimmedFile(join(dir, 'node_secret'));
-        if (rawSecret === secret)
-            return nodeSecretVersion;
-    }
-    return undefined;
-}
-function firstLegacyNodeCredentials(dirs) {
-    for (const dir of dirs) {
-        const nodeSecret = readLegacyNodeSecret(dir);
-        if (!nodeSecret)
-            continue;
-        const nodeSecretVersion = readLegacyNodeSecretVersion(dir);
-        return {
-            dir,
-            nodeSecret,
-            ...(nodeSecretVersion !== undefined ? { nodeSecretVersion } : {}),
-            nodeId: readLegacyNodeId(dir),
-        };
-    }
-    return undefined;
-}
-function uniqueStrings(values) {
-    const seen = new Set();
-    const out = [];
-    for (const value of values) {
-        if (seen.has(value))
-            continue;
-        seen.add(value);
-        out.push(value);
-    }
-    return out;
-}
-function recipeProxyStorePath(env) {
-    const configuredStore = env['EVOLVER_PROXY_STORE'];
-    if (configuredStore && configuredStore.length > 0)
-        return configuredStore;
-    const configuredHome = env['EVOLVER_HOME'];
-    // `env['HOME'] || homedir()` (NOT `?? homedir()`): an empty-string HOME must fall back to homedir(), otherwise
-    // `join('', '.evomap', ...)` resolves to the RELATIVE path `.evomap/proxy/mailbox.db` and the CLI reads/writes a
-    // different mailbox.db than the proxy. This mirrors evolver-proxy's resolveLocalHome / evomapHome, which both
-    // treat '' as unset, so cli and proxy land on the same store.
-    const evomapHome = configuredHome && configuredHome.length > 0
-        ? configuredHome
-        : join(env['HOME'] || homedir(), '.evomap');
-    return join(evomapHome, 'proxy', 'mailbox.db');
-}
-function setOptionalStoreState(store, key, value) {
-    store.setState(key, value ?? '');
-}
-function persistRotatedNodeSecret(secret, version, nodeId, env, legacyDir) {
-    const storePath = recipeProxyStorePath(env);
-    const store = new mailbox.MailboxStore({ path: storePath });
-    try {
-        store.writeStateTransaction(() => {
-            const proxyNodeId = store.getState('node_id')?.trim();
-            if (nodeId)
-                store.setState('node_id', nodeId);
-            store.setState('node_secret', secret);
-            setOptionalStoreState(store, 'node_secret_version', version !== undefined ? String(version) : undefined);
-            store.setState('node_secret_source', 'hub_rotate');
-            // Publish the new credential together with clearing the old failure so a genuine
-            // 401 for the new credential cannot be erased by this rotation.
-            const sameNode = !nodeId || !proxyNodeId || nodeId === proxyNodeId;
-            if (sameNode && store.getState(PROXY_HUB_AUTH_STATUS) === 'auth_failed')
-                store.setState(PROXY_HUB_AUTH_STATUS, '');
-            return undefined;
-        });
-    }
-    finally {
-        store.close();
-    }
-    persistLegacyNodeSecret(secret, version, legacyDir);
-}
-function persistRecipeNodeId(nodeId, env, legacyDir) {
-    const store = new mailbox.MailboxStore({ path: recipeProxyStorePath(env) });
-    try {
-        store.setState('node_id', nodeId);
-    }
-    finally {
-        store.close();
-    }
-    mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
-    writeFileSync(join(legacyDir, 'node_id'), nodeId, { encoding: 'utf8', mode: 0o600 });
-}
-function persistNodeSecretVersion(version, env, legacyDir) {
-    const storePath = recipeProxyStorePath(env);
-    const store = new mailbox.MailboxStore({ path: storePath });
-    try {
-        setOptionalStoreState(store, 'node_secret_version', version !== undefined ? String(version) : undefined);
-    }
-    finally {
-        store.close();
-    }
-    persistLegacyNodeSecretVersion(version, legacyDir);
-}
-function readLegacyNodeSecret(evomapDir) {
-    const secret = readTrimmedFile(join(evomapDir, 'node_secret'));
-    return secret && isNodeSecret(secret) ? secret : undefined;
-}
-function readLegacyNodeSecretVersion(evomapDir) {
-    return parseNodeSecretVersion(readTrimmedFile(join(evomapDir, 'node_secret_version')));
-}
-function readLegacyNodeId(evomapDir) {
-    return readTrimmedFile(join(evomapDir, 'node_id'));
-}
-function persistLegacyNodeSecret(secret, version, evomapDir) {
-    if (!isNodeSecret(secret))
-        return;
-    try {
-        mkdirSync(evomapDir, { recursive: true, mode: 0o700 });
-        writeFileSync(join(evomapDir, 'node_secret'), secret, { encoding: 'utf8', mode: 0o600 });
-        writeLegacyNodeSecretVersion(version, evomapDir);
-    }
-    catch {
-        // Mailbox persistence above is authoritative for v2; legacy file persistence is best effort.
-    }
-}
-function persistLegacyNodeSecretVersion(version, evomapDir) {
-    try {
-        mkdirSync(evomapDir, { recursive: true, mode: 0o700 });
-        writeLegacyNodeSecretVersion(version, evomapDir);
-    }
-    catch {
-        // Mailbox persistence above is authoritative for v2; legacy file persistence is best effort.
-    }
-}
-function writeLegacyNodeSecretVersion(version, evomapDir) {
-    const versionPath = join(evomapDir, 'node_secret_version');
-    if (version !== undefined) {
-        writeFileSync(versionPath, String(version), { encoding: 'utf8', mode: 0o600 });
-        return;
-    }
-    if (existsSync(versionPath))
-        unlinkSync(versionPath);
-}
-function readTrimmedFile(path) {
-    try {
-        if (!existsSync(path))
-            return undefined;
-        const value = readFileSync(path, 'utf8').trim();
-        return value.length > 0 ? value : undefined;
-    }
-    catch {
-        return undefined;
-    }
 }
 function recipeUsage() {
     return [

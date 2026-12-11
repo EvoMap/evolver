@@ -5095,6 +5095,10 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
                     : {}),
             };
         }
+        if (outcome.status === 'removed' || outcome.status === 'already-removed') {
+            assertOwner();
+            reclaimMigrationRecordsOnServiceRemoval(stateDir);
+        }
     }
     catch (error) {
         if (!outcome
@@ -5117,6 +5121,26 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
     if (!outcome)
         throw new Error('remove-service completed without an outcome');
     return outcome;
+}
+function reclaimMigrationRecordsOnServiceRemoval(stateDir) {
+    const removeIfMatched = (file, shouldRemove) => {
+        const filePath = join(stateDir, file);
+        try {
+            const st = lstatSync(filePath);
+            if (st.isSymbolicLink() || !st.isFile() || st.size > 64 * 1024)
+                return;
+            const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                && shouldRemove(parsed)) {
+                rmSync(filePath, { force: true });
+            }
+        }
+        catch {
+            // Best-effort cleanup of absent/unreadable migration diagnostics after service removal.
+        }
+    };
+    removeIfMatched('migration.json', (record) => record['state'] === 'committed' || record['state'] === 'blocked');
+    removeIfMatched('bootstrap-attempt.json', (record) => record['reason'] === 'migration_ambiguous' || record['reason'] === 'bootstrap_attempt_pending');
 }
 export function removeAutoexecService(target, dryRun, deps = {}) {
     const paths = {

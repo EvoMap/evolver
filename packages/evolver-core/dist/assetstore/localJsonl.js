@@ -9,7 +9,7 @@ import { verifyAssetId } from '../wire/index.js';
 import { unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLock, releaseLock } from '../util/fileLock.js';
-import { appendUtf8Durable, assertAssetStoreDirectory, assertNoExperienceTransaction, EXPERIENCE_BUNDLE_SCHEMA, ExperienceRecoveryRequiredError, assertOptionalRegularFile, ensureAssetStoreDirectory, fsyncDirectoryBestEffort, readUtf8Regular, regularFileFingerprint, replaceUtf8Durable, } from './assetStoreStorage.js';
+import { appendUtf8Durable, assertAssetStoreDirectory, assertNoExperienceTransaction, EXPERIENCE_BUNDLE_SCHEMA, ExperienceRecoveryRequiredError, assertOptionalRegularFile, ensureAssetStoreDirectory, forEachUtf8LineRegular, fsyncDirectoryBestEffort, readUtf8Regular, regularFileFingerprint, replaceUtf8Durable, } from './assetStoreStorage.js';
 import { LOCAL_ASSET_FILES } from './assetStoreLayout.js';
 import { assertRecentLimit, captureRecentAssetResult, MAX_RECENT_ASSETS, recentRecords } from './recentRecords.js';
 import { FrozenAssetIdCollisionError, frozenAssetRecordsEqual, getAssetsById, normalizeForPut, } from './provider.js';
@@ -93,12 +93,9 @@ export class LocalJsonlProvider {
         let geneIndexComplete = true;
         for (const [kind, file] of Object.entries(LOCAL_ASSET_FILES)) {
             const p = join(this.baseDir, file);
-            const raw = readUtf8Regular(p);
-            if (raw === null)
-                continue;
-            for (const line of raw.split('\n')) {
+            forEachUtf8LineRegular(p, (line) => {
                 if (!line.trim())
-                    continue;
+                    return;
                 try {
                     const r = JSON.parse(line);
                     if (kind === 'Gene' && (r.type !== 'Gene' || typeof r.asset_id !== 'string' || r.asset_id.length === 0)) {
@@ -111,7 +108,7 @@ export class LocalJsonlProvider {
                     if (kind === 'Gene')
                         geneIndexComplete = false;
                 }
-            }
+            });
         }
         this.index.clear();
         this.recentIndex.clear();
@@ -709,23 +706,25 @@ export class LocalJsonlProvider {
             let kept = 0, removed = 0;
             for (const [kind, file] of Object.entries(LOCAL_ASSET_FILES)) {
                 const p = join(this.baseDir, file);
-                const raw = readUtf8Regular(p);
-                if (raw === null)
-                    continue;
-                const lines = raw.split('\n').filter((l) => l.trim());
+                let totalNonEmpty = 0;
                 const byId = new Map(); // asset_id → raw line (last wins, matching load semantics)
-                for (const line of lines) {
+                const scan = forEachUtf8LineRegular(p, (line) => {
+                    if (!line.trim())
+                        return;
+                    totalNonEmpty += 1;
                     try {
                         const r = JSON.parse(line);
                         if (r.asset_id && r.type === kind)
                             byId.set(r.asset_id, line);
                     }
                     catch { /* drop corrupt line */ }
-                }
+                });
+                if (!scan.found)
+                    continue;
                 const out = byId.size ? `${[...byId.values()].join('\n')}\n` : '';
                 replaceUtf8Durable(p, out);
                 kept += byId.size;
-                removed += lines.length - byId.size;
+                removed += totalNonEmpty - byId.size;
             }
             this.rebuildIndex(this.captureFileState());
             return { kept, removed };

@@ -173,6 +173,8 @@ function isHighEntropyCredential(raw) {
         return [...selector[1].split(/[\\/]/), ...selector[2].split('::')].some((part) => isHighEntropyCredential(part));
     if (isClearlyNonSecret(candidate) || /\s/.test(candidate))
         return false;
+    if (/[^\x21-\x7e]/.test(candidate))
+        return (candidate.match(/[\x21-\x7e]+/g) ?? []).some((run) => isHighEntropyCredential(run));
     const compact = candidate.replace(/[._~+/=-]/g, '');
     const classes = Number(/[a-z]/.test(compact)) + Number(/[A-Z]/.test(compact)) + Number(/[0-9]/.test(compact));
     if (compact.length < 24 || /^[0-9a-f]+$/i.test(compact))

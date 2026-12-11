@@ -1,14 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { inspect, format } from 'node:util';
 import { assetrepair, assetstore, events, hub, wire, algo, verify, reference } from '@evomap/evolver-core';
 import { hasReferenceEvidenceMode, validateReferencePublishBundle, validReferenceReceipt } from './referencePublish.js';
 import { AuthError, HubClientError, HubFetch, HubUnreachableError, connectPublicHub, gepEnvelope, globalFetchLike, isHubDryRunEnabled, resolveHubUrl, } from '@evomap/evolver-adapter-public';
 import { loadEnvFileFromEnv, proxyClientFromEnv } from '@evomap/evolver-mcp';
-import { resolveAtpSenderId } from './atp.js';
+import { persistNodeSecretVersion, persistRecipeNodeId, persistRotatedNodeSecret, resolvePublicHubCredentials, } from './publicHubCredentials.js';
 import { storeRepairedAsset } from './repairedAssetStore.js';
-import { resolveExplicitNodeCredentials, resolveIdentityHome } from './identityHome.js';
+import { resolveExplicitNodeCredentials } from './identityHome.js';
+import { getCliVersion } from './version.js';
 import { LocalPublishBindingError, reverifyPublishBundle, withLocalPublishBinding, } from './localPublishBinding.js';
 const REUSE_CONTRACT = 'reuse.v1';
 const PUBLISH_CONTRACT = 'publish.v1';
@@ -1193,59 +1194,92 @@ async function composePublishedRecipe(transport, assets) {
         return undefined;
     }
 }
-function createDefaultTransport(deps, opts = {}) {
-    const env = loadContractEnv(deps);
-    const hubMode = configuredHubMode(env);
-    if (hubMode === 'private') {
-        return createPrivateTransport(env, deps.resolveProxyClient ?? resolveDefaultPrivateProxy, opts.composeRecipe !== false);
-    }
-    const hubUrl = resolveHubUrl(env);
-    const evomapDir = resolveIdentityHome(env);
-    const explicitCredentials = resolveExplicitNodeCredentials(env);
-    const { nodeSecret } = explicitCredentials;
-    const sender = nodeSecret
-        ? explicitCredentials.senderId ?? resolveAtpSenderId(env)
-        : resolveAtpSenderId(env);
-    const senderId = () => sender;
-    const connected = nodeSecret
-        ? connectPublicHub({ hubUrl, authMode: 'legacy', evomapDir, nodeSecret, senderId })
-        : connectPublicHub({ hubUrl, authMode: 'oauth', evomapDir, senderId });
-    const http = new HubFetch({ baseUrl: hubUrl, auth: connected.auth, fetchFn: globalFetchLike, senderId });
-    const call = async (path, messageType, bundle) => {
+function bestEffortEnsurePublishIdentity(opts) {
+    let attempted = false;
+    return async () => {
+        if (attempted || opts.getSender())
+            return;
+        attempted = true;
         try {
-            const body = await http.call('POST', path, gepEnvelope(messageType, { assets: [...bundle] }));
-            if (messageType === 'validate') {
-                const valid = hasExplicitValidatePass(body);
-                return { ok: valid, status: 200, body };
+            const hello = await opts.hello();
+            if (!hello.ok || !hello.nodeId)
+                return;
+            opts.setSender(hello.nodeId);
+            if (opts.credentials.nodeSecret || !existsSync(join(opts.credentials.rotatePersistDir, 'node_secret'))) {
+                persistRecipeNodeId(hello.nodeId, opts.env, opts.credentials.rotatePersistDir);
             }
-            return { ok: true, status: 200, body };
         }
-        catch (err) {
-            if (err instanceof AuthError)
-                return { ok: false, status: err.status };
-            if (isAuthLikeError(err))
-                return { ok: false, status: 401 };
-            if (err instanceof HubClientError)
-                return { ok: false, status: err.status, body: err.body };
-            return { ok: false, status: 0 };
+        catch {
+            // Best-effort only: failed or unidentifiable hello must never block publish; Hub decides.
         }
     };
+}
+function connectDefaultPublicTransport(env, opts, resolveProxy) {
+    const hubUrl = resolveHubUrl(env);
+    const credentials = resolvePublicHubCredentials(env, { preferOAuthOverAmbientLegacy: true });
+    let sender = credentials.senderId;
+    const senderId = () => sender;
+    const connected = credentials.nodeSecret
+        ? connectPublicHub({
+            hubUrl, authMode: 'legacy', evomapDir: credentials.evomapDir, nodeSecret: credentials.nodeSecret,
+            ...(credentials.nodeSecretVersion !== undefined ? { nodeSecretVersion: credentials.nodeSecretVersion } : {}),
+            senderId,
+            onNodeSecretRotated: (secret, version) => persistRotatedNodeSecret(secret, version, sender, env, credentials.rotatePersistDir),
+            onNodeSecretVersionUpdated: (version) => persistNodeSecretVersion(version, env, credentials.rotatePersistDir),
+        })
+        : connectPublicHub({ hubUrl, authMode: 'oauth', evomapDir: credentials.evomapDir, senderId });
+    const ensureIdentity = bestEffortEnsurePublishIdentity({
+        hello: () => connected.hub.hello({ rotate: false, evolverVersion: getCliVersion(), preserveCredentials: true }),
+        env,
+        credentials,
+        getSender: senderId,
+        setSender: (nodeId) => { sender = nodeId; },
+    });
+    const http = new HubFetch({ baseUrl: hubUrl, auth: connected.auth, fetchFn: globalFetchLike, senderId });
+    const call = (path, messageType, bundle) => callDefaultPublicEndpoint(http, ensureIdentity, path, messageType, bundle);
     return {
-        fetchAssetById: (assetId) => connected.hub.fetchAssetById(assetId),
+        fetchAssetById: async (assetId) => {
+            await ensureIdentity();
+            return connected.hub.fetchAssetById(assetId);
+        },
         validate: (bundle) => call('/a2a/validate', 'validate', bundle),
         publish: (bundle) => {
             if (hasReferenceEvidenceMode(bundle)) {
                 const assets = structuredClone(bundle);
-                // Reference originals cannot enter execution normalization or acquire a host execution binding.
                 validateReferencePublishBundle(assets);
                 return call('/a2a/publish', 'publish', assets);
             }
-            return withLocalPublishBinding(bundle, env, (authorized) => call('/a2a/publish', 'publish', authorized), deps.resolveProxyClient);
+            return withLocalPublishBinding(bundle, env, (authorized) => call('/a2a/publish', 'publish', authorized), resolveProxy);
         },
         ...(opts.composeRecipe === false ? {} : {
             composeRecipe: (payload) => hub.composeRecipeAfterAssetPublish(connected.hub, payload),
         }),
     };
+}
+async function callDefaultPublicEndpoint(http, ensureIdentity, path, messageType, bundle) {
+    try {
+        await ensureIdentity();
+        const body = await http.call('POST', path, gepEnvelope(messageType, { assets: [...bundle] }));
+        if (messageType === 'validate')
+            return { ok: hasExplicitValidatePass(body), status: 200, body };
+        return { ok: true, status: 200, body };
+    }
+    catch (err) {
+        if (err instanceof AuthError)
+            return { ok: false, status: err.status, ...(err.body !== undefined ? { body: err.body } : {}) };
+        if (isAuthLikeError(err))
+            return { ok: false, status: 401 };
+        if (err instanceof HubClientError)
+            return { ok: false, status: err.status, body: err.body };
+        return { ok: false, status: 0 };
+    }
+}
+function createDefaultTransport(deps, opts = {}) {
+    const env = loadContractEnv(deps);
+    if (configuredHubMode(env) === 'private') {
+        return createPrivateTransport(env, deps.resolveProxyClient ?? resolveDefaultPrivateProxy, opts.composeRecipe !== false);
+    }
+    return connectDefaultPublicTransport(env, opts, deps.resolveProxyClient);
 }
 function loadContractEnv(deps) {
     const env = { ...(deps.env ?? process.env) };
@@ -1435,6 +1469,13 @@ function publishReasonFromResponse(status, body) {
 function publishRetryable(reason) {
     return reason === 'network_error';
 }
+function hasConfiguredCredentialLocation(env) {
+    return Boolean(env['EVOMAP_HOME']?.trim()
+        || env['EVOMAP_DIR']?.trim()
+        || env['EVOLVER_HOME']?.trim()
+        || env['HOME']?.trim()
+        || env['EVOLVER_PROXY_STORE']?.trim());
+}
 function publishAuthRequiredMessage(env) {
     const rawMode = env['EVOMAP_HUB_MODE']?.trim().toLowerCase();
     if (rawMode && rawMode !== 'public' && rawMode !== 'private') {
@@ -1442,9 +1483,12 @@ function publishAuthRequiredMessage(env) {
     }
     if (rawMode === 'private')
         return PRIVATE_AUTH_REQUIRED_MESSAGE;
-    return resolveExplicitNodeCredentials(env).nodeSecret
-        ? LEGACY_AUTH_REQUIRED_MESSAGE
-        : OAUTH_AUTH_REQUIRED_MESSAGE;
+    if (resolveExplicitNodeCredentials(env).nodeSecret)
+        return LEGACY_AUTH_REQUIRED_MESSAGE;
+    if (hasConfiguredCredentialLocation(env) && resolvePublicHubCredentials(env, { preferOAuthOverAmbientLegacy: true }).nodeSecret) {
+        return LEGACY_AUTH_REQUIRED_MESSAGE;
+    }
+    return OAUTH_AUTH_REQUIRED_MESSAGE;
 }
 function publishReasonMessage(reason, env = {}) {
     const map = {

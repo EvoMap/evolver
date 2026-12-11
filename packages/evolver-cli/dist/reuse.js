@@ -13,7 +13,7 @@
 import { assetrepair, assetstore, events, hub as hubNs, wire } from '@evomap/evolver-core';
 import { AuthError, HubClientError, HubUnreachableError, connectPublicHub, isHubAntiAbuseBlock, isHubDryRunEnabled, stripHubDeliveryMetadataForIntegrity, } from '@evomap/evolver-adapter-public';
 import { loadEnvFileFromEnv, proxyClientFromEnv } from '@evomap/evolver-mcp';
-import { createRecipeHubFromEnv } from './recipe.js';
+import { createRecipeHubFromEnv, ensureRecipeHubIdentity, hasPendingRecipeHubIdentity } from './recipe.js';
 import { getCliVersion } from './version.js';
 const REUSE_CONTRACT = 'reuse.v1';
 const MAX_ID_LENGTH = 200;
@@ -458,6 +458,13 @@ function logReuse(deps, opts, asset, source) {
     catch { /* an injected logger must preserve the production logger's non-fatal contract */ }
 }
 async function establishReuseTrust(hub) {
+    if (hasPendingRecipeHubIdentity(hub)) {
+        try {
+            await ensureRecipeHubIdentity(hub);
+        }
+        catch { /* fetch decides the outcome */ }
+        return;
+    }
     if (typeof hub.hello !== 'function')
         return;
     try {

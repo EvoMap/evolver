@@ -78,6 +78,7 @@ export class PublicOAuthProvider {
     sleep;
     maxWaitMs;
     refreshTimeoutMs;
+    inFlightRefresh;
     constructor(opts) {
         this.opts = opts;
         this.store = new CredentialStore(opts.credPath);
@@ -146,7 +147,7 @@ export class PublicOAuthProvider {
         }
         if ((cred.expiresAt ?? 0) - ROTATE_BEFORE_MS <= this.now()) {
             try {
-                cred = await this.rotate(req?.signal);
+                cred = await this.rotateInternal(req?.signal, false);
             }
             catch (error) {
                 if (this.opts.expectedTokenBinding) {
@@ -173,21 +174,72 @@ export class PublicOAuthProvider {
         return { headers: { authorization: `Bearer ${cred.token}`, 'x-evomap-device': cred.device ?? '' } };
     }
     async rotate(parentSignal) {
+        return await this.rotateInternal(parentSignal, true);
+    }
+    async rotateInternal(parentSignal, allowInteractiveLogin) {
+        parentSignal?.throwIfAborted();
         const cred = this.store.load();
-        const fp = this.fingerprint();
-        // Prefer a seamless refresh_token rotation; fall back to a fresh device-flow
-        // login only when there is no usable refresh token (or no refresh transport).
+        // Prefer a seamless refresh_token rotation; fall back to interactive device-flow
+        // login only on explicit rotate() calls, never during background authenticate().
         if (cred && 'refreshToken' in cred && cred.refreshToken && this.opts.transport.refresh) {
-            const refreshSignal = linkedTimeoutSignal(parentSignal, this.refreshTimeoutMs, new Error('oauth_refresh_timeout'));
+            return await this.refreshSingleFlight(cred.refreshToken, parentSignal);
+        }
+        if (!allowInteractiveLogin) {
+            throw new Error('oauth_refresh_token_missing: run "evolver login"');
+        }
+        return await this.login(parentSignal);
+    }
+    getOrCreateRefreshFlight(refreshToken) {
+        const existing = this.inFlightRefresh;
+        if (existing
+            && existing.refreshToken === refreshToken
+            && !existing.isSettled()
+            && !existing.controller.signal.aborted) {
+            return existing;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(new Error('oauth_refresh_timeout')), this.refreshTimeoutMs);
+        timer.unref?.();
+        let settled = false;
+        const promise = (async () => {
             try {
-                const res = await awaitWithAbort(this.opts.transport.refresh(cred.refreshToken, refreshSignal.signal), refreshSignal.signal);
-                return this.persist(res, fp, cred.refreshToken);
+                const res = await awaitWithAbort(this.opts.transport.refresh(refreshToken, controller.signal), controller.signal);
+                return this.persist(res, this.fingerprint(), refreshToken);
             }
             finally {
-                refreshSignal.dispose();
+                settled = true;
+                clearTimeout(timer);
+                if (this.inFlightRefresh?.controller === controller)
+                    this.inFlightRefresh = undefined;
+            }
+        })();
+        void promise.catch(() => { });
+        const flight = {
+            refreshToken,
+            controller,
+            waiters: 0,
+            isSettled: () => settled,
+            promise,
+        };
+        this.inFlightRefresh = flight;
+        return flight;
+    }
+    async refreshSingleFlight(refreshToken, parentSignal) {
+        const flight = this.getOrCreateRefreshFlight(refreshToken);
+        flight.waiters += 1;
+        const callerSignal = linkedTimeoutSignal(parentSignal, this.refreshTimeoutMs, new Error('oauth_refresh_timeout'));
+        try {
+            return await awaitWithAbort(flight.promise, callerSignal.signal);
+        }
+        finally {
+            callerSignal.dispose();
+            flight.waiters -= 1;
+            if (!flight.isSettled() && flight.waiters <= 0 && !flight.controller.signal.aborted) {
+                if (this.inFlightRefresh === flight)
+                    this.inFlightRefresh = undefined;
+                flight.controller.abort(callerSignal.signal.aborted ? callerSignal.signal.reason : undefined);
             }
         }
-        return this.login(parentSignal);
     }
     async revoke() { }
     // fallbackRefresh: carry the prior refresh token forward when the hub's refresh

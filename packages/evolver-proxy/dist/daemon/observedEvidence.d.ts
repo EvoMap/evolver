@@ -21,6 +21,8 @@ export interface VerificationContext {
         envelopeId: string;
         assetIds: string[];
     };
+    /** The stored Capsule a candidate is built from: the whole route without a plan, the fallback when a rerun cannot run. */
+    draftCapsuleAssetId?: string;
 }
 export declare class VerificationContextStore {
     private readonly dir;
@@ -37,6 +39,13 @@ export declare function hasVerificationPlan(context: VerificationContext): conte
 };
 /** The project state a host hook recorded with an observed distillation, or none when it cannot be replayed. */
 export declare function verificationContextOf(body: hubNs.ConversationDistillInput, gene: assetstore.AssetRecord, now: Date, checks: readonly verify.ObservedCheck[] | undefined): VerificationContext | undefined;
+/**
+ * Where background curation takes a stored draft. A check a host hook saw pass is still rerun when it can be, and the
+ * draft rides along so a copy that cannot reproduce the session falls back to sending it as a candidate.
+ */
+export declare function curationContextOf(body: hubNs.ConversationDistillInput, gene: assetstore.AssetRecord, capsule: assetstore.AssetRecord, now: Date, checks: readonly verify.ObservedCheck[] | undefined): VerificationContext;
+/** A draft nothing here can rerun: background curation sends it to the Hub's trial as a candidate instead. */
+export declare function draftCandidateContextOf(gene: assetstore.AssetRecord, capsule: assetstore.AssetRecord, now: Date): VerificationContext;
 /** Whether a host hook observed the reused turn's last check and its result; agent-reported evidence never qualifies. */
 export declare function isObservedCheckEvidence(evidence: Record<string, unknown> | undefined): boolean;
 export type ObservedReuseRecording = 'recorded' | 'duplicate' | 'not_local' | 'no_task';

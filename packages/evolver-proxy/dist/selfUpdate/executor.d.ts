@@ -63,6 +63,8 @@ export interface SelfUpdateDeps {
     beginTransaction?: (targetVersion: string) => Promise<DurableSelfUpdateSession>;
     /** Signal a restart so the supervisor relaunches the new version. v1 convention: process.exit(78). */
     restart: () => void | Promise<void>;
+    /** Invoked after outcome=applied and all transaction/lifecycle locks are released (for exit(78)). */
+    afterRelease?: (result: SelfUpdateResult) => void | Promise<void>;
     /** Optional Ed25519 public key (PEM / raw base64). When set, an unsigned/badly-signed manifest is REJECTED. */
     publicKey?: string;
     /** Best-effort telemetry sink for the structured outcome (never throws into the update path). */

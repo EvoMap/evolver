@@ -32,4 +32,4 @@ export declare function isGenePublishEligible(view: Pick<GeneLearningView, 'succ
  * bar. Returns `no_proven_success` for a gene the store has never seen succeed,
  * so callers can surface a precise, self-serviceable reason.
  */
-export declare function assessGenePublishEvidence(store: AssetStoreProvider, geneId: string): Promise<GenePublishEvidence>;
+export declare function assessGenePublishEvidence(store: AssetStoreProvider, geneId: string, extraGeneIds?: readonly string[]): Promise<GenePublishEvidence>;

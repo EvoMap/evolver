@@ -2,10 +2,19 @@ import { isExecutionEligible } from '../reference/guard.js';
 import { normalizeProofOfWork, parseProofOfWork } from '../schema/proofOfWork.js';
 import { proofIndicatesOutput } from '../algo/solidify.js';
 import { isHostObservedCapsule } from '../algo/hostObservedEvidence.js';
-/** 扫该 gene 关联的 Capsule, 派生学习视图(只读, 不落库). */
-export async function aggregateLearningHistory(provider, geneId, recentN = 10) {
-    const capsules = (await provider.search({ kind: 'Capsule', gene: geneId, limit: 10_000 }))
-        .filter((item) => isExecutionEligible(item, provider.referenceScope));
+/** 扫该 gene 关联的 Capsule, 派生学习视图(只读, 不落库). 支持传 extraGeneIds (如 gene.asset_id) 合并统计. */
+export async function aggregateLearningHistory(provider, geneId, recentN = 10, extraGeneIds = []) {
+    const queryIds = [...new Set([geneId, ...extraGeneIds].filter((id) => id.length > 0))];
+    const seen = new Set();
+    const capsules = [];
+    for (const id of queryIds) {
+        for (const item of await provider.search({ kind: 'Capsule', gene: id, limit: 10_000 })) {
+            if (seen.has(item.asset_id) || !isExecutionEligible(item, provider.referenceScope))
+                continue;
+            seen.add(item.asset_id);
+            capsules.push(item);
+        }
+    }
     return summarizeLearningHistory(geneId, capsules, recentN);
 }
 /** The same view over Capsules the caller already selected for this gene and checked for execution eligibility. */

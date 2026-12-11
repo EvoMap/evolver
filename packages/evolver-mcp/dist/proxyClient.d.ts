@@ -15,6 +15,7 @@ export interface EvolverProxyClientOptions {
     baseUrl: string;
     token: string;
     expectedHubMode?: 'public' | 'private';
+    defaultTimeoutMs?: number;
     fetchFn?: ProxyFetch;
     reloadSettings?: () => EvolverProxyClientOptions | undefined;
 }
@@ -119,8 +120,12 @@ export declare class EvolverProxyClient {
     private token;
     private readonly fetchFn;
     private readonly expectedHubMode?;
+    private readonly defaultTimeoutMs;
+    private defaultSignalGetter;
     private readonly reloadSettings;
     constructor(opts: EvolverProxyClientOptions);
+    /** Register a dynamic caller cancellation signal applied to proxy requests when active. */
+    setDefaultSignal(getter: (() => AbortSignal | undefined) | undefined): void;
     status(opts?: {
         signal?: AbortSignal;
     }): Promise<unknown>;
@@ -168,6 +173,8 @@ export declare class EvolverProxyClient {
     private verifyExpectedHubMode;
     private verifyReloadedHubMode;
     private acceptResult;
+    private buildRequestSignal;
+    private readCallResponse;
     private callOnce;
     private connectionSnapshot;
     private reloadFromSettings;

@@ -247,6 +247,8 @@ export declare class ProxyDaemon {
     private curationTimer;
     private lastCurationAt;
     private curationRunning;
+    private curationInFlight;
+    private tickInFlight;
     private feedbackRecovery;
     private lifecycleArmed;
     private lastTickAt;
@@ -276,12 +278,14 @@ export declare class ProxyDaemon {
     start(): Promise<number>;
     private scheduleCuration;
     private curateWhenIdle;
+    private executeCurationPass;
     private curationReuseOptions;
     private publicationScopeError;
     private assertRequiredPublishPolicy;
     private publishMode;
     private enqueueVerifiedDistillation;
     private trackStoredDraft;
+    private enqueueDraftCandidate;
     /** The control arm of a Hub trial: a turn that ran its checks with the Hub's trial Gene withheld. */
     private recordTrialControl;
     /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
@@ -296,6 +300,7 @@ export declare class ProxyDaemon {
     private drainTriggerFeedbackRecovery;
     /** 单轮: core pump/TTL/wake + proxy 出站 + hub 入站 + 到点心跳. */
     tick(): Promise<ProxyTickReport>;
+    private runTick;
     /** 下一轮建议延时: inbound 背压/idle 与 outbound pending cadence 取更快者. */
     nextDelay(last: InboundResult): number;
     setWakeHandler(wake: (() => void) | undefined): void;
@@ -319,6 +324,7 @@ export declare class ProxyDaemon {
     private wakeRunner;
     health(): ProxyHealth;
     stop(): Promise<void>;
+    private drainBackgroundWork;
     private closeIpc;
     private closeIpcBestEffort;
     private closeStoreOnce;

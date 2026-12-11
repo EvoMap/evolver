@@ -1,6 +1,8 @@
 import { assetstore, events, verify, hub as hubNs } from '@evomap/evolver-core';
 import type { ConnectPublicOptions, PublicHubCapability } from '@evomap/evolver-adapter-public';
+import { explicitRecipeHomes, type PublicHubCredentialOptions } from './publicHubCredentials.js';
 import { type LocalPublishVerifierResolver } from './localPublishBinding.js';
+export { explicitRecipeHomes };
 export interface RecipeCliDeps {
     hub?: RecipeHub;
     store?: assetstore.AssetStoreProvider;
@@ -37,6 +39,9 @@ type ParseResult<T> = {
     ok: false;
     error: string;
 };
+export interface RecipeHubEnvOptions extends PublicHubCredentialOptions {
+    requireOAuthSenderId?: boolean;
+}
 export interface RecipeBuildOptions {
     sub: 'build';
     title: string;
@@ -69,21 +74,12 @@ export interface RecipeSearchOptions {
 }
 export type RecipeOptions = RecipeBuildOptions | RecipeReuseOptions | RecipeFromSkillsOptions | RecipeSearchOptions;
 export declare function runRecipeCommand(argv: readonly string[], deps?: RecipeCliDeps): Promise<number>;
-export declare function ensureRecipeHubIdentity(hub: RecipeHub): Promise<void>;
+export declare function hasPendingRecipeHubIdentity(hub: object): boolean;
+export declare function ensureRecipeHubIdentity(hub: object): Promise<boolean>;
 export declare function createRecipeHubFromEnv(env?: NodeJS.ProcessEnv, connectHub?: (opts: ConnectPublicOptions) => {
     hub: PublicHubCapability;
     auth: hubNs.AuthProvider;
-}): PublicHubCapability;
+}, opts?: RecipeHubEnvOptions): PublicHubCapability;
 /** Opaque identity for resume isolation; raw credentials, account ids, and local paths never leave this helper. */
-export declare function resolveRecipeHubResumeIdentityFingerprint(env: NodeJS.ProcessEnv, includeCredentialGeneration?: boolean): string;
+export declare function resolveRecipeHubResumeIdentityFingerprint(env: NodeJS.ProcessEnv, includeCredentialGeneration?: boolean, opts?: PublicHubCredentialOptions): string;
 export declare function parseRecipeArgs(argv: readonly string[]): ParseResult<RecipeOptions>;
-/**
- * The EXPLICIT home overrides (EVOMAP_DIR / EVOLVER_HOME / EVOMAP_HOME) the recipe credential layer honors,
- * resolved purely from the passed env with no process.env fallback. Exported so `reset-local-secret` (index.ts)
- * can clear the SAME explicit directories the recipe path may persist rotated legacy files into
- * (rotatePersistDir = recipeHomeCandidates(env)[0], which is the first explicit home when any is set) — otherwise
- * a reset that only wiped ~/.evomap would leave a stale node_secret under EVOMAP_DIR/EVOMAP_HOME that resurrects on
- * the next recipe run (H3). Kept env-pure (no events.evomapHome()) so reset stays hermetic under an injected env.
- */
-export declare function explicitRecipeHomes(env: NodeJS.ProcessEnv): string[];
-export {};

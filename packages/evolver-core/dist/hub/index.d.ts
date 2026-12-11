@@ -19,6 +19,8 @@ export * from './conversationDistiller.js';
 export * from './clientIdentity.js';
 export { SESSION_GENE_IR_VERSION, isProjectBoundGene, type RecordLine, type SessionGeneIr } from './sessionGeneIr.js';
 export { ATOMIC_POINT_VERSION, type AtomicPoint, type PointRejection } from './atomicPoint.js';
+export { KEY_METHOD_VERSION, type KeyMethod } from './keyMethod.js';
+export { isPointVersion } from './sessionGeneRequest.js';
 export { containsProjectBoundGene } from './projectScope.js';
 export * from './publishBinding.js';
 export * from './publishReverification.js';

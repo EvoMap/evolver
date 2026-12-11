@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { reference, assetstore, events, hub as hubNs, wire } from '@evomap/evolver-core';
 import { AuthError, connectPublicHub, HubClientError, HubUnreachableError, isHubDryRunEnabled, MalformedAccountAssetPageError, resolveHubUrl, stripHubDeliveryMetadataForIntegrity, } from '@evomap/evolver-adapter-public';
 import { loadEnvFileFromEnv } from '@evomap/evolver-mcp';
-import { createRecipeHubFromEnv, resolveRecipeHubResumeIdentityFingerprint } from './recipe.js';
+import { createRecipeHubFromEnv, ensureRecipeHubIdentity, resolveRecipeHubResumeIdentityFingerprint } from './recipe.js';
 import { getCliVersion } from './version.js';
 const DEFAULT_LIMIT = 100;
 const MAX_LIMIT = 10_000;
@@ -957,7 +957,11 @@ async function createDefaultHub(deps, env) {
             throw new SyncAbortError('private_adapter_unavailable', 'private Hub adapter is unavailable');
         }
     }
-    const hub = createRecipeHubFromEnv(env, deps.connectHub ?? connectPublicHub);
+    const hub = createRecipeHubFromEnv(env, deps.connectHub ?? connectPublicHub, {
+        requireOAuthSenderId: false,
+        preferOAuthOverAmbientLegacy: true,
+    });
+    await ensureRecipeHubIdentity(hub);
     if (!isSyncAccountAssetHub(hub))
         throw new Error('Hub adapter does not support account asset sync');
     return hub;
@@ -2495,7 +2499,7 @@ function reconcileInventorySnapshot(snapshot, missingRemote) {
 }
 function publicResumeIdentityFingerprint(env, deps) {
     if (!deps.hub)
-        return resolveRecipeHubResumeIdentityFingerprint(env);
+        return resolveRecipeHubResumeIdentityFingerprint(env, false, { preferOAuthOverAmbientLegacy: true });
     return createHash('sha256').update(JSON.stringify({
         account: firstNonEmptyEnv(env, ['EVOMAP_NODE_ID', 'A2A_NODE_ID']) ?? '',
         credentialFingerprint: syncCredentialFingerprint(env),

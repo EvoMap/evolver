@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { hub } from '@evomap/evolver-core';
 import { awaitWithAbort, connectPublicHub, globalFetchLike, resolveHubUrl } from '@evomap/evolver-adapter-public';
-import { createRecipeHubFromEnv, resolveRecipeHubResumeIdentityFingerprint } from './recipe.js';
+import { createRecipeHubFromEnv, ensureRecipeHubIdentity, resolveRecipeHubResumeIdentityFingerprint } from './recipe.js';
 import { feedbackDestinationIdentity } from './feedbackDestinationIdentity.js';
 export function createBoundTriggerFeedbackHub(binding, env, signal) {
     if (![env['A2A_HUB_URL'], env['EVOMAP_HUB_URL']].some((value) => value?.trim()))
@@ -56,7 +56,7 @@ export function createBoundTriggerFeedbackHub(binding, env, signal) {
     };
     return {
         destinationId, isCurrent,
-        async commit(report) { const normalized = hub.normalizeTriggerFeedbackReport(report); await assertSafePayload({ ...normalized }, '/a2a/trigger-feedback'); assertCurrent(); return await awaitWithAbort(capability.commit(normalized), signal); },
-        async get(runId) { await assertSafePayload({ run_id: runId }, '/a2a/trigger-feedback/get'); assertCurrent(); return await awaitWithAbort(capability.get(runId), signal); },
+        async commit(report) { const normalized = hub.normalizeTriggerFeedbackReport(report); await assertSafePayload({ ...normalized }, '/a2a/trigger-feedback'); assertCurrent(); await awaitWithAbort(ensureRecipeHubIdentity(connected), signal); assertCurrent(); return await awaitWithAbort(capability.commit(normalized), signal); },
+        async get(runId) { await assertSafePayload({ run_id: runId }, '/a2a/trigger-feedback/get'); assertCurrent(); await awaitWithAbort(ensureRecipeHubIdentity(connected), signal); assertCurrent(); return await awaitWithAbort(capability.get(runId), signal); },
     };
 }

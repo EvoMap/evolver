@@ -1,6 +1,6 @@
 #!/usr/bin/env -S node --
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -52,6 +52,7 @@ export async function runProxyMain(options = {}) {
         process.stdout.write(proxyUsage());
         return;
     }
+    rotateOversizedDaemonLogs(process.env);
     // Recovery must run before any hub/store/runtime initialization. In particular,
     // a broken store or env-file pointer must not prevent a pending-health update from restoring the old binary.
     const requireLifecycleBootstrapState = options.requireLifecycleBootstrapState
@@ -1040,6 +1041,7 @@ export function createSelfUpdateDeps(policy, currentVersion, env = process.env, 
         }
         activeLifecycleLease.assertOwned();
     };
+    let restartRequested = false;
     assertBound();
     return {
         policy,
@@ -1086,7 +1088,17 @@ export function createSelfUpdateDeps(policy, currentVersion, env = process.env, 
         },
         restart: () => {
             assertOperationAllowed();
-            (restart ?? (() => { process.exit(78); }))();
+            if (restart) {
+                restart();
+                return;
+            }
+            restartRequested = true;
+        },
+        afterRelease: () => {
+            if (!restartRequested)
+                return;
+            restartRequested = false;
+            process.exit(78);
         },
         publicKey,
     };
@@ -1418,6 +1430,29 @@ function hasPrivateEnrollmentFallback(env, storedInvitationFingerprint) {
     if (!invitationToken)
         return false;
     return createHash('sha256').update(invitationToken).digest('hex') !== storedInvitationFingerprint;
+}
+export const MAX_DAEMON_LOG_BYTES = 20 * 1024 * 1024;
+const DAEMON_LOG_FILES = [
+    'evolver-proxy.log',
+    'evolver-proxy.err.log',
+    'evolver-mailbox.log',
+    'evolver-mailbox.err.log',
+];
+export function rotateOversizedDaemonLogs(env, maxBytes = MAX_DAEMON_LOG_BYTES) {
+    const home = env['EVOLVER_HOME']?.trim() || env['EVOMAP_HOME']?.trim() || join(homedir(), '.evomap');
+    const logDir = env['EVOLVER_LOG_DIR']?.trim() || join(home, 'logs');
+    for (const name of DAEMON_LOG_FILES) {
+        const filePath = join(logDir, name);
+        try {
+            const info = lstatSync(filePath);
+            if (info.isSymbolicLink() || !info.isFile() || info.size <= maxBytes)
+                continue;
+            renameSync(filePath, `${filePath}.1`);
+        }
+        catch {
+            // Missing or unrotatable logs never block daemon startup.
+        }
+    }
 }
 export function resolveLegacyNodeSecret(envNodeSecret, storedNodeSecret, storedSource) {
     if (envNodeSecret)

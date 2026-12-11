@@ -21,9 +21,9 @@
 //
 // Everything degrades silently to [] (missing dir, unreadable file, undecryptable envelope, bad ts): the
 // learning trace must never fail or slow a task.
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { readTraceRowsFromJsonl } from './trajectoryExport.js';
+import { readTraceRowsFromJsonlFile } from './trajectoryExport.js';
 import { traceRecordToTurnDraft } from './trajectory.js';
 /** Any proxy day-file (`llm-trace-*.jsonl`). */
 const TRACE_FILE_RE = /^llm-trace-.*\.jsonl$/i;
@@ -111,15 +111,13 @@ export function collectRunLlmTurns(dir, window, opts = {}) {
             const isHistoricalDay = opts.sessionId === undefined
                 && dayMatch !== null
                 && dayMatch[1] < utcDayStamp(window.startMs);
-            let text;
+            let rows;
             try {
-                text = readFileSync(join(dir, name), 'utf8');
+                ({ rows } = readTraceRowsFromJsonlFile(join(dir, name), { ...(opts.readOptions ?? {}), allowPartial: true }));
             }
             catch {
                 continue;
             }
-            // allowPartial forced on: an undecryptable envelope is a coverage gap, never a fold failure.
-            const { rows } = readTraceRowsFromJsonl(text, { ...(opts.readOptions ?? {}), allowPartial: true });
             for (const row of rows) {
                 const turn = traceRecordToTurnDraft(row);
                 if (turn !== null) {

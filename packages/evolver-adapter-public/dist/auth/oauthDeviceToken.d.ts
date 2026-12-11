@@ -60,6 +60,7 @@ export declare class PublicOAuthProvider implements hub.AuthProvider {
     private readonly sleep;
     private readonly maxWaitMs;
     private readonly refreshTimeoutMs;
+    private inFlightRefresh;
     constructor(opts: PublicOAuthOptions);
     private fingerprint;
     /**
@@ -72,6 +73,9 @@ export declare class PublicOAuthProvider implements hub.AuthProvider {
     login(parentSignal?: AbortSignal): Promise<hub.Credential>;
     authenticate(req?: hub.HttpRequestLike): Promise<hub.SignedRequest>;
     rotate(parentSignal?: AbortSignal): Promise<hub.Credential>;
+    private rotateInternal;
+    private getOrCreateRefreshFlight;
+    private refreshSingleFlight;
     revoke(): Promise<void>;
     private persist;
 }

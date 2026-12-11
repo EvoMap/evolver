@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { exec } from '@evomap/evolver-core';
 const GIT_TIMEOUT_MS = 60_000;
@@ -102,6 +102,48 @@ function gitRunner(bin, env) {
             child.stdin?.on('error', () => { }).end(input);
     });
 }
+const MAX_REMOTE_REFS = 1024;
+const REMOTE_REF_LINE = /^([0-9a-f]{40}|[0-9a-f]{64}) (refs\/remotes\/[^\s]+)$/;
+function looseRemoteRefs(gitDir) {
+    const lines = [];
+    const visit = (dir, name) => {
+        let entries;
+        try {
+            entries = readdirSync(dir, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const entry of entries) {
+            if (lines.length >= MAX_REMOTE_REFS)
+                return;
+            const ref = `${name}/${entry.name}`;
+            if (entry.isDirectory())
+                visit(join(dir, entry.name), ref);
+            else if (entry.isFile()) {
+                const value = readGitFile(join(dir, entry.name), GIT_POINTER_MAX_BYTES)?.toString('utf8').trim();
+                if (value)
+                    lines.push(`${value} ${ref}`);
+            }
+        }
+    };
+    visit(join(gitDir, 'refs', 'remotes'), 'refs/remotes');
+    return lines;
+}
+/**
+ * The source's remote-tracking refs, loose ones overriding packed ones. Checks often diff against `origin/main`, and
+ * a disposable repository has no remotes; the commits themselves are already reachable through the alternates.
+ */
+function sourceRemoteRefs(gitDir) {
+    const packed = readGitFile(join(gitDir, 'packed-refs'), GIT_CONFIG_MAX_BYTES)?.toString('utf8').split('\n') ?? [];
+    const refs = new Map();
+    for (const line of [...packed, ...looseRemoteRefs(gitDir)]) {
+        const match = REMOTE_REF_LINE.exec(line.trim());
+        if (match && !match[2].endsWith('/HEAD'))
+            refs.set(match[2], match[1]);
+    }
+    return new Map([...refs].slice(0, MAX_REMOTE_REFS));
+}
 /** All checkout and patch operations use our own config and index, even for a linked source worktree. */
 export async function createRecordedCheckout(context, parent) {
     const root = realpathSync.native(context.root);
@@ -134,6 +176,12 @@ export async function createRecordedCheckout(context, parent) {
     writeFileSync(join(copy, '.git', 'objects', 'info', 'alternates'), `${objectPath}\n`, { flag: 'wx', mode: 0o600 });
     const commit = await git(['rev-parse', '--verify', '--end-of-options', `${context.head}^{commit}`], copy);
     await git(['checkout', '--quiet', '--detach', commit], copy);
+    const remotes = sourceRemoteRefs(gitDir);
+    if (remotes.size > 0) {
+        const updates = [...remotes].map(([ref, id]) => `create ${ref} ${id}\n`).join('');
+        // One ref to a pruned commit aborts the whole transaction; checks without those refs still run, so keep going.
+        await git(['update-ref', '--stdin'], copy, updates).catch(() => undefined);
+    }
     if (context.diff)
         await git(['apply', '--whitespace=nowarn', '-'], copy, context.diff);
     return copy;

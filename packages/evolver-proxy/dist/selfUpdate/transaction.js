@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { constants, fstatSync, watch } from 'node:fs';
 import { chmod, link, lstat, mkdir, open, realpath, rename, rm, writeFile, } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, win32 } from 'node:path';
+import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import { assetstore, ops, util } from '@evomap/evolver-core';
 import { resolveSelfUpdateTarget } from './releaseBinary.js';
@@ -608,6 +609,7 @@ export async function confirmDurableSelfUpdate(options) {
         }
         journal = await persist('confirmed');
         await cleanupTransactionFiles(paths, journal);
+        await syncCommittedMigrationTargetIdentity(options.env ?? process.env, paths.targetPath, journal.target_version);
         return recoveryResult(journal, 'confirmed');
     });
 }
@@ -1716,6 +1718,55 @@ function hasErrnoCause(error, code) {
         current = current.cause;
     }
     return false;
+}
+async function syncCommittedMigrationTargetIdentity(env, targetPath, targetVersion) {
+    try {
+        const explicit = env['EVOLVER_LIFECYCLE_STATE_DIR']?.trim();
+        const home = env['EVOLVER_HOME'] ?? env['EVOMAP_HOME'] ?? join(homedir(), '.evomap');
+        const stateDir = resolve(explicit || join(home, 'lifecycle'));
+        const migrationPath = join(stateDir, 'migration.json');
+        const info = await assertRegularNonSymlink(migrationPath, 'migration_state');
+        if (Number(info.size) > 16 * 1024)
+            return;
+        const raw = (await readRegularFile(migrationPath)).toString('utf8');
+        const record = JSON.parse(raw);
+        if (!record || typeof record !== 'object' || record['state'] !== 'committed')
+            return;
+        if (typeof record['destPath'] !== 'string')
+            return;
+        const pathKey = (value) => (process.platform === 'win32' ? resolve(value).toLowerCase() : resolve(value));
+        if (pathKey(record['destPath']) !== pathKey(targetPath))
+            return;
+        const targetStat = await assertRegularNonSymlink(targetPath, 'target');
+        if (targetStat.nlink !== 1n)
+            return;
+        const bytes = await readRegularFile(targetPath, { dev: targetStat.dev, ino: targetStat.ino, birthtimeNs: targetStat.birthtimeNs });
+        const updated = {
+            ...record,
+            version: targetVersion,
+            targetIdentity: {
+                path: resolve(targetPath),
+                device: targetStat.dev.toString(),
+                inode: targetStat.ino.toString(),
+                size: bytes.byteLength,
+                linkCount: 1,
+                mtimeNs: targetStat.mtimeNs.toString(),
+                ctimeNs: targetStat.ctimeNs.toString(),
+                sha256: createHash('sha256').update(bytes).digest('hex'),
+            },
+        };
+        const tmpPath = join(stateDir, `.migration.json.${randomBytes(6).toString('hex')}.tmp`);
+        try {
+            await writeExclusiveFile(tmpPath, Buffer.from(`${JSON.stringify(updated)}\n`, 'utf8'), 0o600);
+            await rename(tmpPath, migrationPath);
+        }
+        finally {
+            await rm(tmpPath, { force: true }).catch(() => { });
+        }
+    }
+    catch {
+        // Missing or unmanaged migration state must never block self-update confirmation.
+    }
 }
 function errorCode(error) {
     if (typeof error === 'object' && error !== null && typeof error.code === 'string') {

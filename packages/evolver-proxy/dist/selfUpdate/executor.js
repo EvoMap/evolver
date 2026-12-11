@@ -51,6 +51,12 @@ function report(deps, result) {
  * on the old (intact) version.
  */
 export async function executeForceUpdate(directive, deps) {
+    const result = await executeForceUpdateInternal(directive, deps);
+    if (result.outcome === 'applied')
+        await deps.afterRelease?.(result);
+    return result;
+}
+async function executeForceUpdateInternal(directive, deps) {
     let selectedResult;
     const finish = (result) => {
         selectedResult = result;

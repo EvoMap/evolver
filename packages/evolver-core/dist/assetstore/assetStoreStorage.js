@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeSync, } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { acquireLock, LockReleaseError, releaseLock, } from '../util/fileLock.js';
 export class UnsafeAssetStorePathError extends Error {
     role;
@@ -305,6 +306,51 @@ export function readRegularBuffer(path, maxBytes = Number.MAX_SAFE_INTEGER, chec
         check();
         assertOpenedPathMatches(fd, path, 'asset_file');
         return Buffer.concat(chunks, total);
+    }
+    finally {
+        closeSync(fd);
+    }
+}
+export function forEachUtf8LineRegular(path, onLine, maxBytes = Number.MAX_SAFE_INTEGER, check = () => undefined) {
+    check();
+    if (assertOptionalRegularFile(path) === null) {
+        check();
+        return { found: false, bytes: 0, endsWithNewline: true };
+    }
+    const fd = openNoFollow(path, constants.O_RDONLY);
+    try {
+        assertOpenedPathMatches(fd, path, 'asset_file');
+        if (fstatSync(fd).size > maxBytes)
+            throw new AssetStoreReadLimitError();
+        const decoder = new StringDecoder('utf8');
+        let total = 0;
+        let lastByte = -1;
+        let remainder = '';
+        while (total <= maxBytes) {
+            check();
+            const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maxBytes - total + 1));
+            const bytesRead = readSync(fd, chunk, 0, chunk.byteLength, null);
+            if (bytesRead === 0)
+                break;
+            total += bytesRead;
+            if (total > maxBytes)
+                throw new AssetStoreReadLimitError();
+            lastByte = chunk[bytesRead - 1];
+            const text = remainder + decoder.write(chunk.subarray(0, bytesRead));
+            let pos = 0;
+            let nl;
+            while ((nl = text.indexOf('\n', pos)) >= 0) {
+                onLine(text.slice(pos, nl));
+                pos = nl + 1;
+            }
+            remainder = text.slice(pos);
+        }
+        remainder += decoder.end();
+        if (remainder.length > 0)
+            onLine(remainder);
+        check();
+        assertOpenedPathMatches(fd, path, 'asset_file');
+        return { found: true, bytes: total, endsWithNewline: total === 0 || lastByte === 0x0a };
     }
     finally {
         closeSync(fd);

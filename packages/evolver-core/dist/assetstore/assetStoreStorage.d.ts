@@ -58,6 +58,11 @@ export declare function captureRegularAssetFileIdentity(path: string, witnessAcc
 export declare function captureRegularAssetFileSnapshot(path: string, witnessAccess?: number): BigIntStats;
 export declare function assertOpenedRegularAssetFile(fd: number, path: string, expected?: AssetFileIdentity, witnessAccess?: AssetFileWitnessAccess): void;
 export declare function readRegularBuffer(path: string, maxBytes?: number, check?: () => void): Buffer | null;
+export declare function forEachUtf8LineRegular(path: string, onLine: (line: string) => void, maxBytes?: number, check?: () => void): {
+    found: boolean;
+    bytes: number;
+    endsWithNewline: boolean;
+};
 export declare function readUtf8Regular(path: string, maxBytes?: number): string | null;
 export declare function createBufferDurableExclusive(path: string, value: Buffer, opts?: DurableWriteOptions): void;
 export declare function fsyncDirectoryBestEffort(path: string): void;

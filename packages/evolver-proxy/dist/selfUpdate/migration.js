@@ -962,7 +962,6 @@ function sameMigrationTargetIdentity(left, right) {
         && left.size === right.size
         && left.linkCount === right.linkCount
         && left.mtimeNs === right.mtimeNs
-        && left.ctimeNs === right.ctimeNs
         && left.sha256 === right.sha256;
 }
 function assertMigrationTargetIdentityShape(identity) {

@@ -1,6 +1,19 @@
+import { type ConnectPublicOptions, type OAuthTransport, type PublicHubCapability } from '@evomap/evolver-adapter-public';
 export interface PublicAuthPathOptions {
     env?: NodeJS.ProcessEnv;
     homeDir?: string;
+}
+export interface LoginOptions extends PublicAuthPathOptions {
+    stdout?: {
+        write(chunk: string): unknown;
+    };
+    stderr?: {
+        write(chunk: string): unknown;
+    };
+    transport?: OAuthTransport;
+    connectHub?: (opts: ConnectPublicOptions) => {
+        hub: PublicHubCapability;
+    };
 }
 export interface LogoutOptions extends PublicAuthPathOptions {
     exists?: (path: string) => boolean;
@@ -21,6 +34,6 @@ export declare function publicOAuthTokenPath(opts?: PublicAuthPathOptions): stri
  * EVOMAP_HOME → EVOMAP_DIR → EVOLVER_HOME → ~/.evomap. The token replaces
  * node_secret for publish + /a2a calls (it carries the `a2a` scope).
  */
-export declare function runLogin(argv: readonly string[]): Promise<number>;
+export declare function runLogin(argv: readonly string[], opts?: LoginOptions): Promise<number>;
 export declare function logoutPublicOAuth(opts?: LogoutOptions): LogoutResult;
 export declare function runLogout(argv: readonly string[], opts?: LogoutOptions): Promise<number>;

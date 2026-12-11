@@ -79,3 +79,16 @@ export declare function readMaterialHistory(path: string): Material[];
 /** Absolute-offset range reader used by durable consumers after active records move into archive segments. */
 export declare function readMaterialRange(path: string, start: number, count: number): Material[];
 export declare function inspectMaterialArchive(path: string): MaterialArchiveStats;
+export declare function forEachMaterialLenient(path: string, onMaterial: (record: Material) => boolean | void): {
+    exists: boolean;
+    bytesRead: number;
+};
+export declare function listMaterialArchivePaths(path: string): string[];
+/** Stream a JSONL file line-by-line in 64 KiB chunks so >512 MiB files never hit V8's string length cap. */
+export declare function forEachJsonlLine(path: string, onLine: (line: string, index: number) => boolean | void, opts?: {
+    startOffset?: number;
+    endOffset?: number;
+}): {
+    exists: boolean;
+    bytesRead: number;
+};

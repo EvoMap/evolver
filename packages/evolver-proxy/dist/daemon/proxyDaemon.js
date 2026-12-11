@@ -20,7 +20,7 @@ import { LOCAL_RECALL_STALE_MS, LOCAL_RECALL_TIMEOUT_MS, MAX_OUTSTANDING_LOCAL_R
 import { PublishBindingLedger } from './publishBindingLedger.js';
 import { recallContextOf } from './recallContext.js';
 import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, PROXY_ADMISSION, curationStatus, runCurationTick } from './backgroundCuration.js';
-import { VerificationContextStore, isObservedCheckEvidence, recordObservedReuse, verificationContextOf } from './observedEvidence.js';
+import { VerificationContextStore, curationContextOf, hasVerificationPlan, isObservedCheckEvidence, recordObservedReuse } from './observedEvidence.js';
 import { DistillOutcomeLog, distillOutcomeOf } from './distillMeasures.js';
 import { HubTrialAllocations, hubTrialDelivery, runtimeEnvClass, withTrialAllocation } from './hubTrial.js';
 import { PublishRecallVerifier, resolvePublishRecallConfig, } from './publishRecallVerifier.js';
@@ -171,6 +171,8 @@ export class ProxyDaemon {
     curationTimer;
     lastCurationAt = 0;
     curationRunning = false;
+    curationInFlight;
+    tickInFlight;
     feedbackRecovery;
     lifecycleArmed = false;
     lastTickAt;
@@ -466,16 +468,26 @@ export class ProxyDaemon {
         this.curationTimer = setInterval(() => { void this.curateWhenIdle(); }, CURATION_POLL_MS);
         this.curationTimer.unref?.();
     }
-    async curateWhenIdle() {
+    curateWhenIdle() {
         const now = this.now();
-        if (!this.started || this.curationRunning || now - this.lastRouteAt < CURATION_IDLE_MS || now - this.lastCurationAt < CURATION_INTERVAL_MS)
-            return;
+        if (!this.started || this.curationRunning || now - this.lastRouteAt < CURATION_IDLE_MS || now - this.lastCurationAt < CURATION_INTERVAL_MS) {
+            return this.curationInFlight ?? Promise.resolve();
+        }
         if (!this.assetStore || !this.sourceReview || !this.verificationContexts)
-            return;
+            return Promise.resolve();
         if (!this.reuseRetryCheckpointReadable())
-            return;
+            return Promise.resolve();
         this.curationRunning = true;
         this.lastCurationAt = now;
+        const run = this.executeCurationPass().finally(() => {
+            this.curationRunning = false;
+            if (this.curationInFlight === run)
+                this.curationInFlight = undefined;
+        });
+        this.curationInFlight = run;
+        return run;
+    }
+    async executeCurationPass() {
         try {
             const review = this.sourceReview;
             if (!this.updateReuseRetryCheckpoint(() => { }))
@@ -491,6 +503,7 @@ export class ProxyDaemon {
                 verifierForRoot,
                 verify: (body, verifier, planDigest) => resolveVerifiedExecutionAfterPreflight(verifier, body, this.deps.publishExecutionVerifierTimeoutMs, [this.publishAbortController.signal], this.publishBindingLedger.runtimeDomain, undefined, planDigest),
                 enqueue: (body, verified, planDigest, commit, expectedGeneAssetId) => this.enqueueVerifiedDistillation(body, verified, planDigest, commit, expectedGeneAssetId),
+                submitCandidate: (geneAssetId, draftCapsuleAssetId, commit) => this.enqueueDraftCandidate(geneAssetId, draftCapsuleAssetId, commit),
                 now: () => new Date(this.now()),
                 publishMode: () => this.publishMode(),
                 readReuseSummary: () => ops.summarizeReuseOutcomesAsync(new events.Ingestor({ path: events.rootEventsPath() }).readAllStrict()),
@@ -501,9 +514,6 @@ export class ProxyDaemon {
         }
         catch (err) {
             this.recordTickError('core', err instanceof Error ? err : new Error(String(err)));
-        }
-        finally {
-            this.curationRunning = false;
         }
     }
     curationReuseOptions(superseded) {
@@ -640,9 +650,27 @@ export class ProxyDaemon {
         // A success or an unverified pass carries the checks to rerun; a failed draft carries none, so it never gets a plan.
         if (capsule['outcome']?.status !== 'success' && capsule['resolution_status'] !== 'pending')
             return;
-        const context = verificationContextOf(body, gene, new Date(this.now()), checks);
-        if (context)
+        const now = new Date(this.now());
+        const context = curationContextOf(body, gene, capsule, now, checks);
+        if (hasVerificationPlan(context) || !this.verificationContexts?.get(gene.asset_id))
             this.verificationContexts?.put(context);
+    }
+    async enqueueDraftCandidate(geneAssetId, draftCapsuleAssetId, commit) {
+        const [gene, capsule] = await Promise.all([this.assetStore?.get(geneAssetId), this.assetStore?.get(draftCapsuleAssetId)]);
+        if (!gene || !capsule)
+            return { queued: false, reason: 'candidate_draft_not_stored' };
+        const refusal = await this.draftCandidateRefusal({ gene, capsule });
+        if (refusal)
+            return { queued: false, reason: refusal.error };
+        const candidate = hubNs.candidateCapsuleOf({ gene, capsule });
+        const envelope = this.createSynchronousAssetSubmitEnvelope([gene, candidate], 'draft_candidate', this.now());
+        const outcome = commit(() => this.store.send(envelope).stored);
+        if (outcome !== 'stored' && outcome !== 'not_stored')
+            return { queued: false, reason: outcome };
+        if (outcome === 'stored')
+            this.notifyNewOutbound();
+        return { queued: outcome === 'stored', ...(outcome === 'not_stored' ? { reason: 'not_stored' } : {}),
+            envelopeId: envelope.id, assetIds: [gene.asset_id, candidate.asset_id] };
     }
     /** The control arm of a Hub trial: a turn that ran its checks with the Hub's trial Gene withheld. */
     async recordTrialControl(body) {
@@ -680,7 +708,7 @@ export class ProxyDaemon {
     enqueueDistillPublication(body, distill, now) {
         const env = this.distillPublicationEnvelope(body, distill, now);
         const register = () => this.registerDistillPublication(env, distill.publish_receipt);
-        const atomic = body['ir_version'] === hubNs.ATOMIC_POINT_VERSION;
+        const atomic = hubNs.isPointVersion(body['ir_version']);
         if (!atomic)
             register();
         const r = atomic ? this.store.sendWithState(env, register) : this.store.send(env);
@@ -710,7 +738,7 @@ export class ProxyDaemon {
         const description = nonEmptyTrimmed(composeMeta['description']) ?? nonEmptyTrimmed(body.summary);
         return mailbox.createEnvelope({
             type: 'asset_submit',
-            ...(body['ir_version'] === hubNs.ATOMIC_POINT_VERSION ? {
+            ...(hubNs.isPointVersion(body['ir_version']) ? {
                 id: hubNs.publishBindingDigest('atomic-distill-envelope.v1', [this.publishBindingLedger.runtimeDigest, distill.capsule.asset_id]),
             } : {}),
             payload: {
@@ -771,7 +799,15 @@ export class ProxyDaemon {
             this.feedbackRecovery = undefined; });
     }
     /** 单轮: core pump/TTL/wake + proxy 出站 + hub 入站 + 到点心跳. */
-    async tick() {
+    tick() {
+        const run = this.runTick().finally(() => {
+            if (this.tickInFlight === run)
+                this.tickInFlight = undefined;
+        });
+        this.tickInFlight = run;
+        return run;
+    }
+    async runTick() {
         const errors = [];
         const finalErrors = [];
         const addFailure = (phase, message, cause) => {
@@ -990,6 +1026,7 @@ export class ProxyDaemon {
         catch { /* best-effort verifier shutdown */ }
         if (this.feedbackRecovery)
             await this.feedbackRecovery;
+        await this.drainBackgroundWork();
         let stopError;
         try {
             await this.closeIpc();
@@ -1011,6 +1048,25 @@ export class ProxyDaemon {
         }
         if (stopError)
             throw stopError;
+    }
+    async drainBackgroundWork() {
+        const activeBackground = [];
+        if (this.curationInFlight)
+            activeBackground.push(this.curationInFlight.catch(() => { }));
+        if (this.tickInFlight)
+            activeBackground.push(this.tickInFlight.catch(() => { }));
+        if (activeBackground.length === 0)
+            return;
+        let drainTimer;
+        await Promise.race([
+            Promise.all(activeBackground),
+            new Promise((resolve) => {
+                drainTimer = setTimeout(resolve, 2_000);
+                drainTimer.unref?.();
+            }),
+        ]);
+        if (drainTimer)
+            clearTimeout(drainTimer);
     }
     async closeIpc() {
         const ipc = this.ipc;
@@ -1171,11 +1227,15 @@ export class ProxyDaemon {
         this.forceUpdateTriggerInFlight = true;
         this.forceUpdateLastTriggeredAt = this.now();
         this.forceUpdateLastTriggeredKey = key;
-        void this.executeAndReportForceUpdate(directive).finally(() => {
+        void this.executeAndReportForceUpdate(directive)
+            .catch((err) => {
+            this.recordTickError('core', err instanceof Error ? err : new Error(String(err)));
+        })
+            .finally(() => {
             this.forceUpdateTriggerInFlight = false;
             const pending = this.pendingForceUpdateDirective;
             this.pendingForceUpdateDirective = undefined;
-            if (pending)
+            if (this.started && pending)
                 this.triggerForceUpdateFromHeartbeat(pending.directive, pending.source);
         });
     }
@@ -2653,6 +2713,7 @@ export class ProxyDaemon {
             const requestClient = hubNs.currentRequestClient();
             const distill = await hubNs.distillConversation(body, {
                 ...(requestClient ? { client: requestClient } : {}),
+                ...(this.deps.evolverVersion ? { coreVersion: this.deps.evolverVersion } : {}),
                 onObservedValidationPlan: (checks) => { observedChecks = checks; },
                 // 调用方明确要求持久化时，即使发布被证据或质量闸门拦截，也保留可审查草稿；永不因此进入队列。
                 persist: body.persist === true,

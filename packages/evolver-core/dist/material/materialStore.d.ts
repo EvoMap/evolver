@@ -7,8 +7,13 @@ export declare class MaterialStore {
     readonly path: string;
     private readonly lockPath;
     private readonly seen;
+    private seenIno;
+    private seenOffset;
     private chain;
     constructor(opts: MaterialStoreOptions);
+    private scanAllSeen;
+    private scanActiveSeenFrom;
+    private refreshSeenUnderLock;
     /** 幂等 put: 已存在 materialId 跳过. */
     put(input: Material): Promise<{
         material: Material;

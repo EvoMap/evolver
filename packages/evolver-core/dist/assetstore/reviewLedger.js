@@ -12,8 +12,8 @@ import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { acquireLock } from '../util/fileLock.js';
 import { isDraftQuarantine, isReusePruneQuarantine, resolveReviewRecord } from './reviewRecordResolution.js';
-import { appendUtf8Durable, assertAssetStoreDirectory, ensureAssetStoreDirectory, readUtf8Regular, regularFileFingerprint, withAssetStoreLock, } from './assetStoreStorage.js';
-import { assertTrustSidecarHealthy, parseReviewRecord, parseSidecarJsonl, } from './assetSidecarRecords.js';
+import { appendUtf8Durable, assertAssetStoreDirectory, ensureAssetStoreDirectory, forEachUtf8LineRegular, regularFileFingerprint, withAssetStoreLock, } from './assetStoreStorage.js';
+import { assertTrustSidecarHealthy, parseReviewRecord, } from './assetSidecarRecords.js';
 export { forgivenReusePruneReason } from './reviewRecordResolution.js';
 function immutableRecord(record) {
     return Object.freeze({ ...record });
@@ -49,12 +49,36 @@ export class ReviewLedger {
         return regularFileFingerprint(this.path);
     }
     readRecords(state) {
-        const raw = state === 'missing' ? null : readUtf8Regular(this.path);
-        if (raw === null)
+        if (state === 'missing')
             return [];
-        const parsed = parseSidecarJsonl(raw, parseReviewRecord);
-        assertTrustSidecarHealthy('review', parsed);
-        return parsed.records.map(immutableRecord);
+        const records = [];
+        let rows = 0;
+        let corruptRows = 0;
+        const scan = forEachUtf8LineRegular(this.path, (line) => {
+            if (!line.trim())
+                return;
+            rows += 1;
+            try {
+                const record = parseReviewRecord(JSON.parse(line));
+                if (record)
+                    records.push(record);
+                else
+                    corruptRows += 1;
+            }
+            catch {
+                corruptRows += 1;
+            }
+        });
+        if (!scan.found)
+            return [];
+        assertTrustSidecarHealthy('review', {
+            records,
+            rows,
+            validRows: records.length,
+            corruptRows,
+            unterminated: scan.bytes > 0 && !scan.endsWithNewline,
+        });
+        return records.map(immutableRecord);
     }
     rebuildIndex(state) {
         const next = resolveReviewHistory(this.readRecords(state));

@@ -106,6 +106,8 @@ export interface ConversationDistillOptions {
     persist?: boolean;
     /** The host agent and plugin that asked, sealed into the Capsule's env_fingerprint; never part of the input digest. */
     client?: ClientIdentity;
+    /** The Evolver release that distilled it, sealed into the Capsule's env_fingerprint beside the client. */
+    coreVersion?: string;
     store?: AssetStoreProvider;
     /**
      * 仅由受信任的宿主验证器注入。HTTP/MCP 请求体中的 execution 不能替代此证据。

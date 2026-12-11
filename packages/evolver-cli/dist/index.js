@@ -134,7 +134,8 @@ function legacySecretFiles(env, evomapHome, homeDir) {
     ]));
 }
 export function resetLocalSecret(opts = {}) {
-    const env = opts.env ?? process.env;
+    const env = { ...(opts.env ?? process.env) };
+    loadEnvFileFromEnv(env);
     const homeDir = opts.homeDir ?? resolveLocalHome(env);
     const evomapHome = resolveEvomapHome(env, homeDir);
     const storePath = opts.storePath ?? resolveProxyStorePath(env, evomapHome);

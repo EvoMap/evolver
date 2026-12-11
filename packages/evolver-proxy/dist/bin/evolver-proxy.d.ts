@@ -188,5 +188,7 @@ export declare function persistSelectedPublicNodeSecret(store: mailbox.MailboxSt
 export declare function persistRotatedPublicNodeCredentials(store: mailbox.MailboxStore, selection: PublicNodeSecretSelection, secret: string, version: number | undefined): void;
 export declare function persistPublicNodeSecretVersion(store: mailbox.MailboxStore, selection: PublicNodeSecretSelection, version: number | undefined): void;
 export declare function connectHubRuntime(deps: RuntimeDeps): Promise<HubRuntime>;
+export declare const MAX_DAEMON_LOG_BYTES: number;
+export declare function rotateOversizedDaemonLogs(env: NodeJS.ProcessEnv, maxBytes?: number): void;
 export declare function resolveLegacyNodeSecret(envNodeSecret: string | undefined, storedNodeSecret: string | undefined, storedSource: string | undefined): string | undefined;
 export {};

@@ -45,11 +45,14 @@ function verifiedCapsule(context, gene, calls) {
     });
     return capsule;
 }
-const TERMINAL_RESULTS = new Set(['not_reproducible', 'new_failures', 'verification_plan_unavailable']);
+const TERMINAL_RESULTS = new Set(['not_reproducible', 'new_failures', 'verification_plan_unavailable', 'already_queued']);
+const RERUN_UNAVAILABLE = new Set(['not_reproducible', 'git_setup_failed']);
 const awaitsVerification = (context) => !context.published && !TERMINAL_RESULTS.has(context.lastAttempt?.result ?? '');
 async function pendingCandidate(deps) {
+    const curable = (context) => (hasVerificationPlan(context) && deps.verifierForRoot !== undefined)
+        || candidateOf(deps, context) !== undefined;
     const queue = deps.contexts.list()
-        .filter(awaitsVerification)
+        .filter((context) => awaitsVerification(context) && curable(context))
         .sort((a, b) => (a.lastAttempt?.at ?? '').localeCompare(b.lastAttempt?.at ?? ''));
     for (const context of queue) {
         if (deps.hasPendingReuseHold?.(context.geneAssetId))
@@ -87,8 +90,11 @@ async function enqueueCurrentVerification(deps, context, body, verified, geneBef
     if (!isCurrent())
         return 'verification_plan_changed';
     const at = deps.now().toISOString();
-    // The mark is written in the same synchronous step as the send, so no later plan can find the Gene unpublished.
-    const commit = (send) => deps.review.withExplicitApproval(context.geneAssetId, () => {
+    return recordPublication(deps, context, at, await deps.enqueue(body, verified, context.planDigest, publishCommit(deps, context, at, isCurrent), context.geneAssetId));
+}
+/** The mark is written in the same synchronous step as the send, so no later plan can find the Gene unpublished. */
+function publishCommit(deps, context, at, isCurrent) {
+    return (send) => deps.review.withExplicitApproval(context.geneAssetId, () => {
         if (!isCurrent())
             return 'verification_plan_changed';
         if (deps.publishMode?.() === 'manual')
@@ -100,7 +106,8 @@ async function enqueueCurrentVerification(deps, context, body, verified, geneBef
         saveCurrentObservation(deps.contexts, context, { published: { at, envelopeId: '', assetIds: [] } });
         return 'stored';
     }) ?? 'review_not_approved';
-    const publication = await deps.enqueue(body, verified, context.planDigest, commit, context.geneAssetId);
+}
+function recordPublication(deps, context, at, publication) {
     if (!publication.queued)
         return publication.reason ?? 'publish_blocked';
     const latest = deps.contexts.get(context.geneAssetId);
@@ -109,6 +116,16 @@ async function enqueueCurrentVerification(deps, context, body, verified, geneBef
     }
     return 'published';
 }
+/** Already in the mailbox under the same bundle means an earlier offer of this draft is still on its way. */
+async function offerDraftCandidate(deps, context) {
+    const blocked = verificationBlockReason(deps, context.geneAssetId);
+    if (blocked)
+        return blocked;
+    const at = deps.now().toISOString();
+    const isCurrent = () => { const current = currentObservation(deps.contexts, context); return current !== undefined && !current.published; };
+    const publication = await deps.submitCandidate(context.geneAssetId, context.draftCapsuleAssetId, publishCommit(deps, context, at, isCurrent));
+    return publication.reason === 'not_stored' ? 'already_queued' : recordPublication(deps, context, at, publication);
+}
 function verificationBlockReason(deps, assetId) {
     if (deps.hasPendingReuseHold?.(assetId))
         return 'reuse_quarantine_pending';
@@ -116,10 +133,20 @@ function verificationBlockReason(deps, assetId) {
         return 'review_not_approved';
     return undefined;
 }
+function candidateOf(deps, context) {
+    const { draftCapsuleAssetId } = context;
+    return draftCapsuleAssetId !== undefined && deps.submitCandidate ? { ...context, draftCapsuleAssetId } : undefined;
+}
+/** A rerun that cannot run is no evidence against the draft, so its observed pass still goes out; a rerun that fails is. */
 async function curateOne(deps, context, gene) {
-    if (!hasVerificationPlan(context))
-        return 'verification_plan_unavailable';
-    const verifierForRoot = deps.verifierForRoot;
+    const candidate = candidateOf(deps, context);
+    if (!hasVerificationPlan(context) || !deps.verifierForRoot) {
+        return candidate ? offerDraftCandidate(deps, candidate) : 'verification_plan_unavailable';
+    }
+    const result = await rerunAndPublish(deps, context, gene, deps.verifierForRoot);
+    return candidate && RERUN_UNAVAILABLE.has(result) ? offerDraftCandidate(deps, candidate) : result;
+}
+async function rerunAndPublish(deps, context, gene, verifierForRoot) {
     const history = await assetstore.aggregateLearningHistory(deps.store, context.geneId);
     const beforeVerification = verificationBlockReason(deps, context.geneAssetId);
     if (beforeVerification)
@@ -207,7 +234,7 @@ export async function runCurationTick(deps) {
         && (summaryComplete || deps.hasSuccessfulReuse?.(assetId) === true);
     const currentDeps = { ...deps, hasPendingReuseHold: (assetId) => !mayCurate(assetId) };
     base.promoted = releaseLegacyAdmissionHolds(deps.review, mayCurate);
-    if (!deps.verifierForRoot || deps.publishMode?.() === 'manual')
+    if (deps.publishMode?.() === 'manual')
         return base;
     const candidate = await pendingCandidate(currentDeps);
     if (!candidate)

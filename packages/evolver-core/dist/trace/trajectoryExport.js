@@ -1,4 +1,6 @@
 import { createDecipheriv, createHash, privateDecrypt, constants } from 'node:crypto';
+import { closeSync, existsSync, openSync, readSync } from 'node:fs';
+import { StringDecoder } from 'node:string_decoder';
 import { REDACTED, redactString } from '../hub/sanitize.js';
 export const CODING_TRAJECTORY_SCHEMA = 'evomap.coding_trajectory.v1';
 const RUNTIME_SESSION_REDACTION = 'evolver-redact-v2';
@@ -221,44 +223,82 @@ function isTraceTurn(row) {
         return true;
     return row['prism_compatible'] === true;
 }
+function consumeTraceLine(line, opts, rows, stats) {
+    const trimmed = line.trim();
+    if (!trimmed)
+        return;
+    stats.rowsScanned += 1;
+    let row = safeJsonParse(trimmed, null);
+    if (!isRecord(row)) {
+        stats.invalidJson += 1;
+        return;
+    }
+    if (row['encrypted'] === true || row['event'] === 'llm_trace_envelope') {
+        stats.encryptedRows += 1;
+        if (!hasDecryptKey(row, opts)) {
+            stats.skippedMissingSecret += 1;
+            if (!opts.allowPartial)
+                throw new Error('encrypted trace row cannot be exported without a matching key');
+            return;
+        }
+        try {
+            row = decryptTraceEnvelope(row, opts);
+        }
+        catch {
+            stats.decryptFailures += 1;
+            if (!opts.allowPartial)
+                throw new Error('failed to decrypt encrypted trace row');
+            return;
+        }
+    }
+    if (isTraceTurn(row)) {
+        rows.push(row);
+        stats.rowsRead += 1;
+    }
+    else {
+        stats.nonTraceSkipped += 1;
+    }
+}
 export function readTraceRowsFromJsonl(text, opts = {}) {
     const rows = [];
     const stats = newReadStats();
-    for (const line of text.split('\n')) {
-        const trimmed = line.trim();
-        if (!trimmed)
-            continue;
-        stats.rowsScanned += 1;
-        let row = safeJsonParse(trimmed, null);
-        if (!isRecord(row)) {
-            stats.invalidJson += 1;
-            continue;
-        }
-        if (row['encrypted'] === true || row['event'] === 'llm_trace_envelope') {
-            stats.encryptedRows += 1;
-            if (!hasDecryptKey(row, opts)) {
-                stats.skippedMissingSecret += 1;
-                if (!opts.allowPartial)
-                    throw new Error('encrypted trace row cannot be exported without a matching key');
-                continue;
+    for (const line of text.split('\n'))
+        consumeTraceLine(line, opts, rows, stats);
+    if (stats.encryptedRows > 0 && stats.rowsRead === 0 && stats.decryptFailures > 0 && !opts.allowPartial) {
+        throw new Error('encrypted trace row cannot be exported without a matching key');
+    }
+    return { rows, stats };
+}
+/** Stream a trace JSONL file in 64 KiB chunks so daily logs >512 MiB never hit V8's string limit. */
+export function readTraceRowsFromJsonlFile(path, opts = {}) {
+    const rows = [];
+    const stats = newReadStats();
+    if (!existsSync(path))
+        return { rows, stats };
+    const fd = openSync(path, 'r');
+    try {
+        const decoder = new StringDecoder('utf8');
+        const chunk = Buffer.allocUnsafe(64 * 1024);
+        let remainder = '';
+        for (;;) {
+            const n = readSync(fd, chunk, 0, chunk.length, null);
+            if (n === 0)
+                break;
+            const text = remainder + decoder.write(chunk.subarray(0, n));
+            let pos = 0;
+            let nl;
+            while ((nl = text.indexOf('\n', pos)) >= 0) {
+                consumeTraceLine(text.slice(pos, nl), opts, rows, stats);
+                pos = nl + 1;
             }
-            try {
-                row = decryptTraceEnvelope(row, opts);
-            }
-            catch {
-                stats.decryptFailures += 1;
-                if (!opts.allowPartial)
-                    throw new Error('failed to decrypt encrypted trace row');
-                continue;
-            }
+            remainder = text.slice(pos);
         }
-        if (isTraceTurn(row)) {
-            rows.push(row);
-            stats.rowsRead += 1;
-        }
-        else {
-            stats.nonTraceSkipped += 1;
-        }
+        remainder += decoder.end();
+        if (remainder.length > 0)
+            consumeTraceLine(remainder, opts, rows, stats);
+    }
+    finally {
+        closeSync(fd);
     }
     if (stats.encryptedRows > 0 && stats.rowsRead === 0 && stats.decryptFailures > 0 && !opts.allowPartial) {
         throw new Error('encrypted trace row cannot be exported without a matching key');
