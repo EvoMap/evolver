@@ -4,6 +4,8 @@ const FILE = '.local-capsule-evidence.json';
 const SCHEMA = 'evolver.local-capsule-evidence.v1';
 const MAX_BYTES = 64 * 1024 * 1024;
 const ASSET_ID = /^sha256:[a-f0-9]{64}$/;
+export const MAX_LOCAL_EVIDENCE_QUOTES = 3;
+export const MAX_LOCAL_EVIDENCE_QUOTE_CHARS = 2_048;
 function isAssetId(value) {
     return typeof value === 'string' && ASSET_ID.test(value);
 }
@@ -14,8 +16,8 @@ export function validateLocalCapsuleEvidence(value) {
     const { version, capsuleAssetId, geneAssetId, eventAssetId, requestDigest, quotes } = row;
     if (Object.keys(row).some((key) => !['version', 'capsuleAssetId', 'geneAssetId', 'eventAssetId', 'requestDigest', 'quotes'].includes(key))
         || version !== 1 || !isAssetId(capsuleAssetId) || !isAssetId(geneAssetId) || !isAssetId(eventAssetId) || !isAssetId(requestDigest)
-        || !Array.isArray(quotes) || quotes.length < 1 || quotes.length > 3
-        || quotes.some((quote) => typeof quote !== 'string' || !quote.trim() || quote.length > 2_048)) {
+        || !Array.isArray(quotes) || quotes.length < 1 || quotes.length > MAX_LOCAL_EVIDENCE_QUOTES
+        || quotes.some((quote) => typeof quote !== 'string' || !quote.trim() || quote.length > MAX_LOCAL_EVIDENCE_QUOTE_CHARS)) {
         throw new Error('local_capsule_evidence_invalid');
     }
     return { version: 1, capsuleAssetId, geneAssetId, eventAssetId, requestDigest, quotes: [...quotes] };

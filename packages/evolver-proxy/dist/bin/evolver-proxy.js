@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { assetstore, bootstrap as coreBootstrap, daemon, events, exec as execCore, hub as hubNs, mailbox, util, verify } from '@evomap/evolver-core';
 import { AtpHubClient, connectPublicHub, globalFetchLike, isNodeSecret, parseNodeSecretVersion } from '@evomap/evolver-adapter-public';
 import { ProxyDaemon } from '../daemon/proxyDaemon.js';
+import { sandboxFailureOf, verificationFailure } from '../daemon/verificationFailure.js';
 import { resolveHubMode, resolveHubUrl } from '../daemon/selectHub.js';
 import { resolveIpcPort } from '../daemon/ipcConfig.js';
 import { traceCollectionEnabled } from '../llm/traceConfig.js';
@@ -771,6 +772,8 @@ function nativeVerifierFactory() {
             [userInfo().homedir, '~'],
         ]);
         return async (input, signal) => {
+            if (signal.aborted)
+                return verificationFailure('aborted');
             const commands = Array.isArray(input.validation)
                 ? input.validation.filter((value) => typeof value === 'string').map((value) => value.trim()).filter(Boolean)
                 : [];
@@ -781,21 +784,22 @@ function nativeVerifierFactory() {
                 || commands.some((command) => command.length > 180
                     || !verify.isValidationCommandAllowed(command)
                     || verify.sanitizeExecutionCommand(command).blocked)
-                || signal.aborted
                 || !hubNs.isPublishVerificationRequest(input['verification_request'])
                 || input['verification_request'].validationDigest !== hubNs.publishBindingDigest('publish-validation.v1', commands))
                 return null;
             const checks = nativeValidationChecks(commands, plan);
             if (!checks)
-                return null;
+                return verificationFailure('verifier_refused', { output: 'plan_does_not_match_validation' });
             const result = await verify.runSandboxedChecks(checks, validationRoot, {
                 requireIsolation: true,
                 signal,
                 resourceBudget: VALIDATION_RESOURCE_BUDGET,
                 ...(plan ? { dependencySourceRoot: plan.dependencySourceRoot, writableCheckout: true } : {}),
             });
-            if (signal.aborted || !result.passed || result.results.length !== commands.length)
-                return null;
+            if (signal.aborted)
+                return verificationFailure('aborted');
+            if (!result.passed || result.results.length !== commands.length)
+                return sandboxFailureOf(result, scrubLocalPaths);
             return {
                 binding: { request: structuredClone(input['verification_request']), rootFingerprint },
                 validation: commands,

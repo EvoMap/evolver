@@ -1,10 +1,11 @@
 import { algo, assetstore, ops, type hub as hubNs, type verify } from '@evomap/evolver-core';
 import { type VerificationContextStore } from './observedEvidence.js';
+import { type VerificationFailure } from './verificationFailure.js';
 export declare const CURATION_INTERVAL_MS: number;
 export declare const CURATION_IDLE_MS: number;
 export declare const CURATION_POLL_MS = 30000;
 export declare const PROXY_ADMISSION = "proxy-admission";
-export type ExecutionVerifier = (input: hubNs.ConversationDistillInput, signal: AbortSignal) => Promise<hubNs.ConversationDistillVerifiedExecution | null>;
+export type ExecutionVerifier = (input: hubNs.ConversationDistillInput, signal: AbortSignal) => Promise<hubNs.ConversationDistillVerifiedExecution | VerificationFailure | null>;
 export interface CuratedPublication {
     queued: boolean;
     reason?: string;
@@ -23,7 +24,7 @@ export interface CurationDeps {
     contexts: VerificationContextStore;
     /** Absent where read-only isolation is unavailable: genes then wait, never published unverified. */
     verifierForRoot: ((root: string, plan?: VerificationPlan) => ExecutionVerifier) | undefined;
-    verify: (body: hubNs.ConversationDistillInput, verifier: ExecutionVerifier, planDigest: string) => Promise<hubNs.ConversationDistillVerifiedExecution | undefined>;
+    verify: (body: hubNs.ConversationDistillInput, verifier: ExecutionVerifier, planDigest: string) => Promise<hubNs.ConversationDistillVerifiedExecution | VerificationFailure>;
     enqueue: (body: hubNs.ConversationDistillInput, verified: hubNs.ConversationDistillVerifiedExecution, planDigest: string, commit: CuratedMailboxCommit, expectedGeneAssetId: string) => Promise<CuratedPublication>;
     /** Absent where drafts are never offered to the Hub's trial. */
     submitCandidate?: (geneAssetId: string, draftCapsuleAssetId: string, commit: CuratedMailboxCommit) => Promise<CuratedPublication>;
@@ -57,19 +58,3 @@ export interface CurationReport {
  * Every refusal leaves the Gene local and is retried on a later pass.
  */
 export declare function runCurationTick(deps: CurationDeps): Promise<CurationReport>;
-export interface CurationStatus {
-    publish_policy: assetstore.PublishMode;
-    /** Present when the process was started with `--require-publish-policy`: publishing is pinned off for its lifetime. */
-    publish_policy_required?: assetstore.RequiredPublishPolicy;
-    publish_verifier: 'available' | 'unavailable';
-    publish_verifier_reason?: 'read_only_isolation_unavailable';
-    awaiting_verification: number;
-    published: number;
-    last_attempt?: {
-        gene_asset_id: string;
-        result: string;
-        at: string;
-    };
-}
-/** Why admitted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
-export declare function curationStatus(contexts: VerificationContextStore, review: assetstore.ReviewLedger, verifierAvailable: boolean, publishMode?: assetstore.PublishMode, required?: assetstore.RequiredPublishPolicy): CurationStatus;

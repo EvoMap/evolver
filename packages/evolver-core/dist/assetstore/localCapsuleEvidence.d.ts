@@ -1,5 +1,7 @@
 import { type AssetFileIdentity } from './assetStoreStorage.js';
 import type { LocalCapsuleEvidenceV1 } from './provider.js';
+export declare const MAX_LOCAL_EVIDENCE_QUOTES = 3;
+export declare const MAX_LOCAL_EVIDENCE_QUOTE_CHARS = 2048;
 export declare function validateLocalCapsuleEvidence(value: unknown): LocalCapsuleEvidenceV1;
 export interface LocalCapsuleEvidenceSnapshot {
     rows: Map<string, LocalCapsuleEvidenceV1>;

@@ -1,4 +1,5 @@
 import { assetstore, hub as hubNs, verify } from '@evomap/evolver-core';
+import type { VerificationFailure } from './verificationFailure.js';
 export interface VerificationContext {
     geneAssetId: string;
     geneId: string;
@@ -15,7 +16,11 @@ export interface VerificationContext {
     lastAttempt?: {
         at: string;
         result: string;
+        failure?: VerificationFailure;
+        failedAttempts?: number;
     };
+    /** The one verified Capsule this plan earned; a retry after a failed publish reuses it. */
+    verifiedCapsuleAssetId?: string;
     published?: {
         at: string;
         envelopeId: string;

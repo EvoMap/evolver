@@ -1,17 +1,27 @@
 import { assetstore, hub, wire } from '@evomap/evolver-core';
 import { proxyClientFromEnv, ProxyReverificationError, safeReverificationRecovery, } from '@evomap/evolver-mcp';
+function leftNoHostState(recovery) {
+    return recovery.stored === false && recovery.binding_registered === false;
+}
+function bindingFailureHint(reason, recovery) {
+    if (reason === 'publish_reverification_unavailable') {
+        return '当前本机没有可用的隔离验证器；确认 Proxy 在运行，并为它设置审核过的 EVOLVER_PUBLISH_VALIDATION_ROOT 后重启，本机不支持只读隔离时保持 draft-only';
+    }
+    if (!recovery)
+        return '请通过当前本机宿主重新验证；使用 evolver publish --gene <id|path> --capsule <id|path> --reverify --json';
+    if (leftNoHostState(recovery))
+        return '宿主未登记回执、未保存新资产；按该原因修正后可重新执行 --reverify';
+    return '请先检查 source_asset_ids、asset_ids 对应的本机资产与 ledger；状态不明确时勿盲目重新执行 --reverify，不回滚已保存资产或撤销合法回执';
+}
 export class LocalPublishBindingError extends Error {
     reason;
     recovery;
     constructor(reason, recovery) {
-        super(recovery
-            ? `${reason}: 请先检查 source_asset_ids、asset_ids 对应的本机资产与 ledger；状态不明确时勿盲目重新执行 --reverify，不回滚已保存资产或撤销合法回执`
-            : reason === 'publish_reverification_unavailable'
-                ? `${reason}: 当前本机没有可用的隔离验证器；需配置受支持的 native verifier，不支持的平台保持 draft-only`
-                : `${reason}: 请通过当前本机宿主重新验证；使用 evolver publish --gene <id|path> --capsule <id|path> --reverify --json`);
+        const safeRecovery = recovery ? safeReverificationRecovery(recovery) : undefined;
+        super(`${reason}: ${bindingFailureHint(reason, safeRecovery)}`);
         this.reason = reason;
-        if (recovery)
-            this.recovery = safeReverificationRecovery(recovery);
+        if (safeRecovery)
+            this.recovery = safeRecovery;
     }
 }
 function safeFailureReason(error, fallback, operation = 'reverification') {

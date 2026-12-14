@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { algo, assetstore, ops, wire } from '@evomap/evolver-core';
 import { createRecordedCheckout, RecordedTreeMismatch } from './curationGit.js';
 import { hasVerificationPlan } from './observedEvidence.js';
+import { attemptOf, awaitsVerification } from './curationAttempts.js';
+import { isVerificationFailure } from './verificationFailure.js';
 export const CURATION_INTERVAL_MS = 10 * 60_000;
 export const CURATION_IDLE_MS = 2 * 60_000;
 // Host relays reach the Proxy every minute or two; checking only at each interval boundary would almost always land
@@ -45,9 +47,12 @@ function verifiedCapsule(context, gene, calls) {
     });
     return capsule;
 }
-const TERMINAL_RESULTS = new Set(['not_reproducible', 'new_failures', 'verification_plan_unavailable', 'already_queued']);
+async function storeVerifiedCapsule(store, context, gene, calls) {
+    const capsule = verifiedCapsule(context, gene, calls);
+    await store.put(capsule);
+    return capsule.asset_id;
+}
 const RERUN_UNAVAILABLE = new Set(['not_reproducible', 'git_setup_failed']);
-const awaitsVerification = (context) => !context.published && !TERMINAL_RESULTS.has(context.lastAttempt?.result ?? '');
 async function pendingCandidate(deps) {
     const curable = (context) => (hasVerificationPlan(context) && deps.verifierForRoot !== undefined)
         || candidateOf(deps, context) !== undefined;
@@ -144,7 +149,7 @@ async function curateOne(deps, context, gene) {
         return candidate ? offerDraftCandidate(deps, candidate) : 'verification_plan_unavailable';
     }
     const result = await rerunAndPublish(deps, context, gene, deps.verifierForRoot);
-    return candidate && RERUN_UNAVAILABLE.has(result) ? offerDraftCandidate(deps, candidate) : result;
+    return candidate && typeof result === 'string' && RERUN_UNAVAILABLE.has(result) ? offerDraftCandidate(deps, candidate) : result;
 }
 async function rerunAndPublish(deps, context, gene, verifierForRoot) {
     const history = await assetstore.aggregateLearningHistory(deps.store, context.geneId);
@@ -160,18 +165,16 @@ async function rerunAndPublish(deps, context, gene, verifierForRoot) {
     // The Linux verifier mounts scratch over /tmp before entering the checkout.
     const scratch = deps.scratchDir ?? (process.platform === 'linux' ? '/var/tmp' : tmpdir());
     const verified = await withValidationCopy(context, scratch, (root) => deps.verify(body, verifierForRoot(root, { checks, dependencySourceRoot: context.root }), context.planDigest));
-    if (typeof verified === 'string')
+    if (typeof verified === 'string' || isVerificationFailure(verified))
         return verified;
-    if (!verified)
-        return 'verification_failed';
     if (!isCurrentPlan(deps.contexts, context))
         return 'verification_plan_changed';
     const afterVerification = verificationBlockReason(deps, context.geneAssetId);
     if (afterVerification)
         return afterVerification;
-    await deps.store.put(verifiedCapsule(context, gene, verified.trace.length));
+    const verifiedCapsuleAssetId = context.verifiedCapsuleAssetId ?? await storeVerifiedCapsule(deps.store, context, gene, verified.trace.length);
     if (!saveCurrentObservation(deps.contexts, context, {
-        verifiedAt: deps.now().toISOString(), failedAtVerification: history.failed,
+        verifiedAt: deps.now().toISOString(), failedAtVerification: history.failed, verifiedCapsuleAssetId,
     }))
         return 'verification_plan_changed';
     return enqueueCurrentVerification(deps, context, body, verified, before);
@@ -239,22 +242,13 @@ export async function runCurationTick(deps) {
     const candidate = await pendingCandidate(currentDeps);
     if (!candidate)
         return base;
-    const result = await curateOne(currentDeps, candidate.context, candidate.gene);
-    saveCurrentObservation(deps.contexts, candidate.context, { lastAttempt: { at: deps.now().toISOString(), result } });
-    return { ...base, attempted: { geneAssetId: candidate.context.geneAssetId, result } };
-}
-/** Why admitted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
-export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto', required) {
-    const all = contexts.list();
-    const latest = all.filter((context) => context.lastAttempt)
-        .sort((a, b) => (b.lastAttempt.at).localeCompare(a.lastAttempt.at))[0];
-    return {
-        publish_policy: publishMode,
-        ...(required ? { publish_policy_required: required } : {}),
-        publish_verifier: verifierAvailable ? 'available' : 'unavailable',
-        ...(verifierAvailable ? {} : { publish_verifier_reason: 'read_only_isolation_unavailable' }),
-        awaiting_verification: all.filter((context) => awaitsVerification(context) && review.get(context.geneAssetId)?.state === 'approved').length,
-        published: all.filter((context) => context.published).length,
-        ...(latest ? { last_attempt: { gene_asset_id: latest.geneAssetId, result: latest.lastAttempt.result, at: latest.lastAttempt.at } } : {}),
-    };
+    // The queue runs oldest attempt first, so a pass that throws must still record its attempt or it is picked again forever.
+    let attempt = attemptOf(candidate.context, 'curation_error', deps.now());
+    try {
+        attempt = attemptOf(candidate.context, await curateOne(currentDeps, candidate.context, candidate.gene), deps.now());
+    }
+    finally {
+        saveCurrentObservation(deps.contexts, candidate.context, { lastAttempt: attempt });
+    }
+    return { ...base, attempted: { geneAssetId: candidate.context.geneAssetId, result: attempt.result } };
 }

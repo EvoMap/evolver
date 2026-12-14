@@ -19,9 +19,11 @@ import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
 import { LOCAL_RECALL_STALE_MS, LOCAL_RECALL_TIMEOUT_MS, MAX_OUTSTANDING_LOCAL_READS, recallFromLocalStore, rootEventReuseTallies } from './localRecall.js';
 import { PublishBindingLedger } from './publishBindingLedger.js';
 import { recallContextOf } from './recallContext.js';
-import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, PROXY_ADMISSION, curationStatus, runCurationTick } from './backgroundCuration.js';
+import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, PROXY_ADMISSION, runCurationTick } from './backgroundCuration.js';
+import { curationStatus } from './curationAttempts.js';
 import { VerificationContextStore, curationContextOf, hasVerificationPlan, isObservedCheckEvidence, recordObservedReuse } from './observedEvidence.js';
 import { DistillOutcomeLog, distillOutcomeOf } from './distillMeasures.js';
+import { isVerificationFailure, verificationFailure } from './verificationFailure.js';
 import { HubTrialAllocations, hubTrialDelivery, runtimeEnvClass, withTrialAllocation } from './hubTrial.js';
 import { PublishRecallVerifier, resolvePublishRecallConfig, } from './publishRecallVerifier.js';
 const DEFAULT_PUBLISH_EXECUTION_VERIFY_TIMEOUT_MS = 30_000;
@@ -501,7 +503,7 @@ export class ProxyDaemon {
                 review: this.sourceReview,
                 contexts: this.verificationContexts,
                 verifierForRoot,
-                verify: (body, verifier, planDigest) => resolveVerifiedExecutionAfterPreflight(verifier, body, this.deps.publishExecutionVerifierTimeoutMs, [this.publishAbortController.signal], this.publishBindingLedger.runtimeDomain, undefined, planDigest),
+                verify: (body, verifier, planDigest) => verificationAfterPreflight(verifier, body, this.deps.publishExecutionVerifierTimeoutMs, [this.publishAbortController.signal], this.publishBindingLedger.runtimeDomain, undefined, planDigest),
                 enqueue: (body, verified, planDigest, commit, expectedGeneAssetId) => this.enqueueVerifiedDistillation(body, verified, planDigest, commit, expectedGeneAssetId),
                 submitCandidate: (geneAssetId, draftCapsuleAssetId, commit) => this.enqueueDraftCandidate(geneAssetId, draftCapsuleAssetId, commit),
                 now: () => new Date(this.now()),
@@ -2651,7 +2653,7 @@ export class ProxyDaemon {
             }
             sourceAssetIds = safeIds(candidate.sourceAssetIds);
             const request = hubNs.createPublishVerificationRequest(candidate.input, candidate.validation, this.publishBindingLedger.runtimeDomain, randomUUID());
-            const verified = await resolveVerifiedExecution(this.deps.publishExecutionVerifier, { validation: candidate.validation, verification_request: Object.freeze(request) }, candidate.validation, this.deps.publishExecutionVerifierTimeoutMs, [signal]);
+            const verified = verifiedOnly(await verificationOutcome(this.deps.publishExecutionVerifier, { validation: candidate.validation, verification_request: Object.freeze(request) }, candidate.validation, this.deps.publishExecutionVerifierTimeoutMs, [signal]));
             if (signal.aborted)
                 return fail(503, 'publish_reverification_aborted');
             if (!verified)
@@ -2705,7 +2707,7 @@ export class ProxyDaemon {
             if (publishRequested && abortPublish())
                 return true;
             const verifiedExecution = publishRequested
-                ? await resolveVerifiedExecutionAfterPreflight(this.deps.publishExecutionVerifier, body, this.deps.publishExecutionVerifierTimeoutMs, [this.publishAbortController.signal, ...(ctx.signal ? [ctx.signal] : [])], this.publishBindingLedger.runtimeDomain)
+                ? verifiedOnly(await verificationAfterPreflight(this.deps.publishExecutionVerifier, body, this.deps.publishExecutionVerifierTimeoutMs, [this.publishAbortController.signal, ...(ctx.signal ? [ctx.signal] : [])], this.publishBindingLedger.runtimeDomain))
                 : undefined;
             if (publishRequested && abortPublish())
                 return true;
@@ -3952,11 +3954,20 @@ function isClearlyLegacyLooseAsset(value) {
         return false;
     return ['content', 'summary', 'strategy'].some((key) => Object.prototype.hasOwnProperty.call(value, key));
 }
-async function resolveVerifiedExecution(verifier, input, expectedValidation, timeoutMs = DEFAULT_PUBLISH_EXECUTION_VERIFY_TIMEOUT_MS, parentSignals = []) {
+const verifiedOnly = (outcome) => (isVerificationFailure(outcome) ? undefined : outcome);
+function traceFailure(trace, expectedValidation) {
+    const failedRow = trace.find((row) => row && Number.isInteger(row.exit) && row.exit !== 0);
+    if (failedRow)
+        return verificationFailure('check_failed', { check: failedRow.command, exit: failedRow.exit, output: failedRow.summary ?? '' });
+    const malformed = trace.some((row) => !row || typeof row.command !== 'string' || row.command.trim().length === 0 || !Number.isInteger(row.exit));
+    return malformed || trace.length !== expectedValidation.length || trace.some((row, index) => row.command.trim() !== expectedValidation[index])
+        ? verificationFailure('evidence_mismatch') : undefined;
+}
+async function verificationOutcome(verifier, input, expectedValidation, timeoutMs = DEFAULT_PUBLISH_EXECUTION_VERIFY_TIMEOUT_MS, parentSignals = []) {
     if (!verifier)
-        return undefined;
+        return verificationFailure('verifier_refused');
     if (parentSignals.some((signal) => signal.aborted))
-        return undefined;
+        return verificationFailure('aborted');
     const boundedTimeout = Number.isSafeInteger(timeoutMs) && timeoutMs > 0
         ? timeoutMs
         : DEFAULT_PUBLISH_EXECUTION_VERIFY_TIMEOUT_MS;
@@ -3964,7 +3975,7 @@ async function resolveVerifiedExecution(verifier, input, expectedValidation, tim
     let timer;
     let resolveAborted;
     const aborted = new Promise((resolve) => {
-        resolveAborted = () => resolve(null);
+        resolveAborted = () => resolve(verificationFailure('aborted'));
     });
     const onParentAbort = () => {
         if (!controller.signal.aborted)
@@ -3978,39 +3989,36 @@ async function resolveVerifiedExecution(verifier, input, expectedValidation, tim
             timer = setTimeout(() => {
                 if (!controller.signal.aborted)
                     controller.abort(new Error('publish_verification_timeout'));
-                resolve(null);
+                resolve(verificationFailure('timeout', { output: `no result within ${boundedTimeout} ms` }));
             }, boundedTimeout);
             timer.unref?.();
         });
         const candidate = await Promise.race([verifier(input, controller.signal), timeout, aborted]);
-        if (!candidate || !Array.isArray(candidate.trace) || candidate.trace.length === 0)
-            return undefined;
+        if (!candidate)
+            return verificationFailure('verifier_refused');
+        if (isVerificationFailure(candidate))
+            return candidate;
         if (controller.signal.aborted)
-            return undefined;
-        if (candidate.trace.some((row) => (!row
-            || typeof row.command !== 'string'
-            || row.command.trim().length === 0
-            || !Number.isInteger(row.exit)
-            || row.exit !== 0)))
-            return undefined;
-        if (candidate.trace.length !== expectedValidation.length)
-            return undefined;
-        if (candidate.trace.some((row, index) => row.command.trim() !== expectedValidation[index]))
-            return undefined;
+            return verificationFailure('aborted');
+        if (!Array.isArray(candidate.trace) || candidate.trace.length === 0)
+            return verificationFailure('evidence_mismatch');
+        const failure = traceFailure(candidate.trace, expectedValidation);
+        if (failure)
+            return failure;
         if (!hubNs.isPublishVerificationRequest(input['verification_request'])
             || !hubNs.isPublishVerificationEvidence(candidate.binding)
             || wire.canonicalize(candidate.binding.request) !== wire.canonicalize(input['verification_request']))
-            return undefined;
+            return verificationFailure('evidence_mismatch');
         // Compare the authoritative raw receipt first, then cross the common execution-evidence outlet exactly once.
         // A command that required redaction no longer identifies the executed program and must not unlock publication.
         const sanitized = verify.sanitizeExecutionPayload({
             trace: candidate.trace, validation: expectedValidation,
             ...(candidate.blast_radius ? { blast_radius: candidate.blast_radius } : {}),
         });
-        return sanitized.blocked ? undefined : { ...sanitized.value, binding: structuredClone(candidate.binding) };
+        return sanitized.blocked ? verificationFailure('evidence_mismatch') : { ...sanitized.value, binding: structuredClone(candidate.binding) };
     }
-    catch {
-        return undefined;
+    catch (error) {
+        return verificationFailure('verifier_error', { output: safeDaemonErrorMessage(error, MAX_PROXY_TICK_ERROR_LENGTH) });
     }
     finally {
         if (timer !== undefined)
@@ -4036,21 +4044,23 @@ function declaredValidationCommands(input) {
     }
     return commands;
 }
-async function resolveVerifiedExecutionAfterPreflight(verifier, input, timeoutMs, parentSignals = [], runtimeDomain = 'standalone', genePolicy, validationPlanDigest) {
+async function verificationAfterPreflight(verifier, input, timeoutMs, parentSignals = [], runtimeDomain = 'standalone', genePolicy, validationPlanDigest) {
     if (!verifier)
-        return undefined;
+        return verificationFailure('verifier_refused');
     if (parentSignals.some((signal) => signal.aborted))
-        return undefined;
+        return verificationFailure('aborted');
     const preflight = await hubNs.distillConversation(input, { persist: false, ...(genePolicy ? { genePolicy } : {}) });
-    if (parentSignals.some((signal) => signal.aborted) || !preflight.ok || !preflight.quality.ok
-        || hubNs.isProjectBoundGene(preflight.gene))
-        return undefined;
+    if (parentSignals.some((signal) => signal.aborted))
+        return verificationFailure('aborted');
+    if (!preflight.ok || !preflight.quality.ok || hubNs.isProjectBoundGene(preflight.gene)) {
+        return verificationFailure('verifier_refused', { output: preflight.ok ? (preflight.quality.reason ?? 'project_bound_gene') : preflight.reason ?? '' });
+    }
     const validation = declaredValidationCommands(input);
     if (!validation)
-        return undefined;
+        return verificationFailure('verifier_refused', { output: 'validation_commands_not_allowed' });
     // 只把通过质量与命令策略预检的最小验证输入交给宿主，绝不转发调用方的 execution/status/trace。
     const verificationRequest = Object.freeze(hubNs.createConversationVerificationRequest(input, validation, runtimeDomain, randomUUID(), genePolicy, validationPlanDigest));
-    return resolveVerifiedExecution(verifier, { validation, verification_request: verificationRequest }, validation, timeoutMs, parentSignals);
+    return verificationOutcome(verifier, { validation, verification_request: verificationRequest }, validation, timeoutMs, parentSignals);
 }
 async function convertLegacyLooseAsset(value, verifyExecution, verifyExecutionTimeoutMs, ledger, sanitizeEnv = process.env, ...parentSignals) {
     const normalized = legacyLooseDistillInput(value);
@@ -4061,7 +4071,7 @@ async function convertLegacyLooseAsset(value, verifyExecution, verifyExecutionTi
         ...(normalized.category ? { category: normalized.category } : {}),
     };
     try {
-        const verifiedExecution = await resolveVerifiedExecutionAfterPreflight(verifyExecution, normalized.input, verifyExecutionTimeoutMs, parentSignals.filter((signal) => signal !== undefined), ledger?.runtimeDomain, genePolicy);
+        const verifiedExecution = verifiedOnly(await verificationAfterPreflight(verifyExecution, normalized.input, verifyExecutionTimeoutMs, parentSignals.filter((signal) => signal !== undefined), ledger?.runtimeDomain, genePolicy));
         const requestClient = hubNs.currentRequestClient();
         const distilled = await hubNs.distillConversation(normalized.input, {
             persist: false,
