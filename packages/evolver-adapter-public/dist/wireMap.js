@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 /** 公版 inbound 消息(snake_case) → core AgentEvent. */
 export function inboundToAgentEvent(m) {
     return {
@@ -72,7 +73,7 @@ export function atpRetryClass(status) {
     return 'recoverable';
 }
 /** /a2a/publish 响应 → PublishReceipt. 2xx 必须包含显式成功/拒绝决议；缺失或畸形回执 fail closed. */
-export function publishRespToReceipt(status, body, retryAfterMs) {
+export function publishRespToReceipt(status, body, retryAfterMs, submittedBundle) {
     const bodyRecord = isRecord(body) ? body : {};
     const rawPayload = bodyRecord['payload'];
     const malformedPayload = rawPayload !== undefined && !isRecord(rawPayload);
@@ -126,6 +127,7 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
             };
         }
         const reason = alreadyPublished ? 'already_published' : nonBlankString(payload['reason']);
+        const quarantineReceipt = storedQuarantineReceipt(payload, bodyRecord, submittedBundle, bundleId, assetIds);
         return {
             receiptId: (accepted ? acceptedReceiptId : receiptId) ?? 'rejected',
             status: accepted ? 'accepted' : decision,
@@ -133,6 +135,7 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
             ...(bundleId ? { bundleId } : {}),
             ...(assetIds ? { assetIds } : {}),
             ...(reason ? { reason } : {}),
+            ...(quarantineReceipt ? { quarantineReceipt } : {}),
             terminal: !accepted, // quarantine/rejected 终态不重试
         };
     }
@@ -171,6 +174,33 @@ export function publishRespToReceipt(status, body, retryAfterMs) {
         };
     }
     return receipt;
+}
+function storedQuarantineReceipt(payload, envelope, bundle, bundleId, assetIds) {
+    if (payload['decision'] !== 'quarantine' || payload['reason'] !== 'safety_quarantined'
+        || !envelopeAllowsQuarantine(payload, envelope)
+        || !bundle || (bundle.length !== 2 && bundle.length !== 3) || !bundle.every(isRecord) || !bundleId || !assetIds)
+        return undefined;
+    const genes = bundle.filter((asset) => asset.type === 'Gene');
+    const capsules = bundle.filter((asset) => asset.type === 'Capsule');
+    const events = bundle.filter((asset) => asset.type === 'EvolutionEvent');
+    if (genes.length !== 1 || capsules.length !== 1 || events.length !== bundle.length - 2)
+        return undefined;
+    const expectedIds = bundle.map((asset) => asset.asset_id);
+    if (!matchingStoredAssetIds(expectedIds, assetIds))
+        return undefined;
+    const expectedBundleId = `bundle_${createHash('sha256')
+        .update([genes[0].asset_id, capsules[0].asset_id].sort().join('|')).digest('hex').slice(0, 16)}`;
+    return bundleId === expectedBundleId ? { bundleId, assetIds: [...assetIds] } : undefined;
+}
+function envelopeAllowsQuarantine(payload, envelope) {
+    return [payload, envelope].every((record) => !Object.hasOwn(record, 'persisted') || record['persisted'] === true)
+        && (payload === envelope || ['decision', 'status'].every((key) => !Object.hasOwn(envelope, key) || explicitPublishDecision(envelope[key]) === 'quarantine'));
+}
+function matchingStoredAssetIds(expectedIds, assetIds) {
+    return expectedIds.every((id) => /^sha256:[a-f0-9]{64}$/.test(id))
+        && new Set(expectedIds).size === expectedIds.length
+        && assetIds.length === expectedIds.length && new Set(assetIds).size === assetIds.length
+        && assetIds.every((id) => expectedIds.includes(id));
 }
 // The Hub stored the bundle as a candidate awaiting its own review or trial (`_publishHoldReason`): published, not refused.
 const CANDIDATE_HOLDS = new Set(['safety_candidate', 'newcomer_candidate', 'gene_trial']);

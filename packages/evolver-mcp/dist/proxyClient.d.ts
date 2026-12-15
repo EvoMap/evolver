@@ -1,4 +1,9 @@
 import { hub, type reference } from '@evomap/evolver-core';
+export declare class ProxyHttpError extends Error {
+    readonly status: number;
+    readonly path: string;
+    constructor(message: string, status: number, path: string);
+}
 export interface ProxyFetch {
     (url: string, init: {
         method: string;

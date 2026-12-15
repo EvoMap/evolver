@@ -4,6 +4,7 @@ import { type VerificationFailure } from './verificationFailure.js';
 export declare const CURATION_INTERVAL_MS: number;
 export declare const CURATION_IDLE_MS: number;
 export declare const CURATION_POLL_MS = 30000;
+export declare const FAILED_QUEUE_INTERVAL_MS: number;
 export declare const PROXY_ADMISSION = "proxy-admission";
 export type ExecutionVerifier = (input: hubNs.ConversationDistillInput, signal: AbortSignal) => Promise<hubNs.ConversationDistillVerifiedExecution | VerificationFailure | null>;
 export interface CuratedPublication {
@@ -17,6 +18,7 @@ export type CuratedMailboxCommit = (send: () => boolean) => 'stored' | 'not_stor
 export interface VerificationPlan {
     checks: readonly verify.ObservedCheck[];
     dependencySourceRoot: string;
+    checkTimeoutMs: number;
 }
 export interface CurationDeps {
     store: assetstore.AssetStoreProvider;
@@ -24,7 +26,7 @@ export interface CurationDeps {
     contexts: VerificationContextStore;
     /** Absent where read-only isolation is unavailable: genes then wait, never published unverified. */
     verifierForRoot: ((root: string, plan?: VerificationPlan) => ExecutionVerifier) | undefined;
-    verify: (body: hubNs.ConversationDistillInput, verifier: ExecutionVerifier, planDigest: string) => Promise<hubNs.ConversationDistillVerifiedExecution | VerificationFailure>;
+    verify: (body: hubNs.ConversationDistillInput, verifier: ExecutionVerifier, planDigest: string, timeoutMs: number) => Promise<hubNs.ConversationDistillVerifiedExecution | VerificationFailure>;
     enqueue: (body: hubNs.ConversationDistillInput, verified: hubNs.ConversationDistillVerifiedExecution, planDigest: string, commit: CuratedMailboxCommit, expectedGeneAssetId: string) => Promise<CuratedPublication>;
     /** Absent where drafts are never offered to the Hub's trial. */
     submitCandidate?: (geneAssetId: string, draftCapsuleAssetId: string, commit: CuratedMailboxCommit) => Promise<CuratedPublication>;
@@ -58,3 +60,9 @@ export interface CurationReport {
  * Every refusal leaves the Gene local and is retried on a later pass.
  */
 export declare function runCurationTick(deps: CurationDeps): Promise<CurationReport>;
+/**
+ * One idle pass of the failed queue: rerun one Gene the publish queue moved aside, on the longer budget. It runs on its
+ * own schedule so a slow suite never holds the publish queue. The reuse quarantine stays the publish pass's job; a Gene
+ * the latest reuse summary would quarantine, or any Gene when that summary cannot be read, waits for that pass.
+ */
+export declare function runFailedQueueTick(deps: CurationDeps): Promise<Pick<CurationReport, 'attempted'>>;

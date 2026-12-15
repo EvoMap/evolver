@@ -249,6 +249,8 @@ export declare class ProxyDaemon {
     private lastCurationAt;
     private curationRunning;
     private curationInFlight;
+    private lastFailedQueueAt;
+    private failedQueueInFlight;
     private tickInFlight;
     private feedbackRecovery;
     private lifecycleArmed;
@@ -279,6 +281,10 @@ export declare class ProxyDaemon {
     start(): Promise<number>;
     private scheduleCuration;
     private curateWhenIdle;
+    /** The failed queue runs beside the publish queue, never behind it: one slow rerun cannot hold the next publication. */
+    private curateFailedQueueWhenIdle;
+    private executeFailedQueuePass;
+    private curationDeps;
     private executeCurationPass;
     private curationReuseOptions;
     private publicationScopeError;

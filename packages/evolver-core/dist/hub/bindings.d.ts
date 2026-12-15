@@ -8,7 +8,8 @@ export declare class PublishRejectedError extends Error {
     readonly terminal: boolean;
     readonly retryAfterMs?: number | undefined;
     readonly retryable?: boolean | undefined;
-    constructor(status: string, terminal: boolean, reason?: string, retryAfterMs?: number | undefined, retryable?: boolean | undefined);
+    readonly quarantineReceipt?: PublishReceipt['quarantineReceipt'];
+    constructor(status: string, terminal: boolean, reason?: string, retryAfterMs?: number | undefined, retryable?: boolean | undefined, quarantineReceipt?: PublishReceipt['quarantineReceipt']);
 }
 /** makeHubBindings options. Pre-publish sanitize is on by default (both public + private adapters share this single chokepoint). */
 export interface HubBindingsOptions {

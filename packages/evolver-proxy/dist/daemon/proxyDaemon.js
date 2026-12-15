@@ -19,7 +19,7 @@ import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
 import { LOCAL_RECALL_STALE_MS, LOCAL_RECALL_TIMEOUT_MS, MAX_OUTSTANDING_LOCAL_READS, recallFromLocalStore, rootEventReuseTallies } from './localRecall.js';
 import { PublishBindingLedger } from './publishBindingLedger.js';
 import { recallContextOf } from './recallContext.js';
-import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, PROXY_ADMISSION, runCurationTick } from './backgroundCuration.js';
+import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, FAILED_QUEUE_INTERVAL_MS, PROXY_ADMISSION, runCurationTick, runFailedQueueTick } from './backgroundCuration.js';
 import { curationStatus } from './curationAttempts.js';
 import { VerificationContextStore, curationContextOf, hasVerificationPlan, isObservedCheckEvidence, recordObservedReuse } from './observedEvidence.js';
 import { DistillOutcomeLog, distillOutcomeOf } from './distillMeasures.js';
@@ -174,6 +174,8 @@ export class ProxyDaemon {
     lastCurationAt = 0;
     curationRunning = false;
     curationInFlight;
+    lastFailedQueueAt = 0;
+    failedQueueInFlight;
     tickInFlight;
     feedbackRecovery;
     lifecycleArmed = false;
@@ -467,7 +469,11 @@ export class ProxyDaemon {
         if (!this.assetStore || !this.sourceReview || !this.verificationContexts)
             return;
         this.lastCurationAt = this.now();
-        this.curationTimer = setInterval(() => { void this.curateWhenIdle(); }, CURATION_POLL_MS);
+        this.lastFailedQueueAt = this.lastCurationAt;
+        this.curationTimer = setInterval(() => {
+            void this.curateWhenIdle();
+            void this.curateFailedQueueWhenIdle();
+        }, CURATION_POLL_MS);
         this.curationTimer.unref?.();
     }
     curateWhenIdle() {
@@ -489,6 +495,45 @@ export class ProxyDaemon {
         this.curationInFlight = run;
         return run;
     }
+    /** The failed queue runs beside the publish queue, never behind it: one slow rerun cannot hold the next publication. */
+    curateFailedQueueWhenIdle() {
+        const now = this.now();
+        if (!this.started || this.failedQueueInFlight || now - this.lastRouteAt < CURATION_IDLE_MS || now - this.lastFailedQueueAt < FAILED_QUEUE_INTERVAL_MS) {
+            return this.failedQueueInFlight ?? Promise.resolve();
+        }
+        if (!this.assetStore || !this.sourceReview || !this.verificationContexts || !this.reuseRetryCheckpointReadable())
+            return Promise.resolve();
+        this.lastFailedQueueAt = now;
+        const run = this.executeFailedQueuePass().finally(() => {
+            if (this.failedQueueInFlight === run)
+                this.failedQueueInFlight = undefined;
+        });
+        this.failedQueueInFlight = run;
+        return run;
+    }
+    async executeFailedQueuePass() {
+        try {
+            const { hasSuccessfulReuse, hasPendingReuseHold } = this.curationReuseOptions(new Map());
+            await runFailedQueueTick({ ...this.curationDeps(), hasSuccessfulReuse, hasPendingReuseHold });
+        }
+        catch (err) {
+            this.recordTickError('core', err instanceof Error ? err : new Error(String(err)));
+        }
+    }
+    curationDeps() {
+        return {
+            store: this.assetStore,
+            review: this.sourceReview,
+            contexts: this.verificationContexts,
+            verifierForRoot: this.deps.publishVerifierForRoot,
+            verify: (body, verifier, planDigest, timeoutMs) => verificationAfterPreflight(verifier, body, timeoutMs, [this.publishAbortController.signal], this.publishBindingLedger.runtimeDomain, undefined, planDigest),
+            enqueue: (body, verified, planDigest, commit, expectedGeneAssetId) => this.enqueueVerifiedDistillation(body, verified, planDigest, commit, expectedGeneAssetId),
+            submitCandidate: (geneAssetId, draftCapsuleAssetId, commit) => this.enqueueDraftCandidate(geneAssetId, draftCapsuleAssetId, commit),
+            now: () => new Date(this.now()),
+            publishMode: () => this.publishMode(),
+            readReuseSummary: () => ops.summarizeReuseOutcomesAsync(new events.Ingestor({ path: events.rootEventsPath() }).readAllStrict()),
+        };
+    }
     async executeCurationPass() {
         try {
             const review = this.sourceReview;
@@ -497,20 +542,7 @@ export class ProxyDaemon {
             const superseded = this.retryPendingReuseQuarantines(review, this.retryDeferredReuseEvidence());
             if (!this.reuseRetryCheckpointReadable())
                 return;
-            const verifierForRoot = this.deps.publishVerifierForRoot;
-            const report = await runCurationTick({
-                store: this.assetStore,
-                review: this.sourceReview,
-                contexts: this.verificationContexts,
-                verifierForRoot,
-                verify: (body, verifier, planDigest) => verificationAfterPreflight(verifier, body, this.deps.publishExecutionVerifierTimeoutMs, [this.publishAbortController.signal], this.publishBindingLedger.runtimeDomain, undefined, planDigest),
-                enqueue: (body, verified, planDigest, commit, expectedGeneAssetId) => this.enqueueVerifiedDistillation(body, verified, planDigest, commit, expectedGeneAssetId),
-                submitCandidate: (geneAssetId, draftCapsuleAssetId, commit) => this.enqueueDraftCandidate(geneAssetId, draftCapsuleAssetId, commit),
-                now: () => new Date(this.now()),
-                publishMode: () => this.publishMode(),
-                readReuseSummary: () => ops.summarizeReuseOutcomesAsync(new events.Ingestor({ path: events.rootEventsPath() }).readAllStrict()),
-                ...this.curationReuseOptions(superseded),
-            });
+            const report = await runCurationTick({ ...this.curationDeps(), ...this.curationReuseOptions(superseded) });
             if (report.quarantineIncomplete)
                 this.recordTickError('core', new Error('reuse_quarantine_curation_incomplete'));
         }
@@ -637,7 +669,10 @@ export class ProxyDaemon {
         const envelope = this.distillPublicationEnvelope(body, distill, this.now());
         const receipt = distill.publish_receipt;
         const outcome = commit(() => this.store.sendWithState(envelope, () => this.registerDistillPublication(envelope, receipt)).stored);
-        if (outcome !== 'stored' && outcome !== 'not_stored')
+        // The envelope id is the Capsule's, so a refused insert means this very publication is already in the mailbox.
+        if (outcome === 'not_stored')
+            return { queued: false, reason: 'already_queued' };
+        if (outcome !== 'stored')
             return { queued: false, reason: outcome };
         if (outcome === 'stored')
             this.notifyNewOutbound();
@@ -1055,6 +1090,8 @@ export class ProxyDaemon {
         const activeBackground = [];
         if (this.curationInFlight)
             activeBackground.push(this.curationInFlight.catch(() => { }));
+        if (this.failedQueueInFlight)
+            activeBackground.push(this.failedQueueInFlight.catch(() => { }));
         if (this.tickInFlight)
             activeBackground.push(this.tickInFlight.catch(() => { }));
         if (activeBackground.length === 0)
@@ -4318,9 +4355,17 @@ function synchronousAssetSubmitAcceptanceKey(idempotencyKey) {
 }
 function cachedSynchronousAssetSubmitFailure(outcome) {
     const retryAfterMs = positiveFiniteNumber(outcome.body['retry_after_ms']);
+    const assetIds = outcome.body['hub_asset_ids'];
+    const bundleId = outcome.body['hub_bundle_id'];
+    const quarantineReceipt = outcome.body['status'] === 'quarantine' && outcome.body['hub_storage'] === 'reported_stored'
+        && typeof bundleId === 'string' && /^bundle_[a-f0-9]{16}$/.test(bundleId)
+        && Array.isArray(assetIds) && assetIds.length >= 2 && assetIds.length <= 3
+        && assetIds.every((id) => typeof id === 'string' && /^sha256:[a-f0-9]{64}$/.test(id))
+        && new Set(assetIds).size === assetIds.length
+        ? { bundleId, assetIds } : undefined;
     return new hubNs.PublishRejectedError(typeof outcome.body['status'] === 'string'
         ? outcome.body['status']
-        : String(outcome.body['error'] ?? 'rejected'), true, typeof outcome.body['reason'] === 'string' ? outcome.body['reason'] : undefined, retryAfterMs, false);
+        : String(outcome.body['error'] ?? 'rejected'), true, typeof outcome.body['reason'] === 'string' ? outcome.body['reason'] : undefined, retryAfterMs, false, quarantineReceipt);
 }
 function isSynchronousAssetSubmitEnvelope(envelope) {
     return envelope.type === 'asset_submit'
@@ -4402,7 +4447,14 @@ function publishRejectionFailure(error) {
             terminal: error.terminal,
             reason: status === 'leak_blocked'
                 ? 'sensitive data detected before publish'
-                : 'Hub did not accept the publish',
+                : error.quarantineReceipt && status === 'quarantine' && error.terminal
+                    ? 'Hub reported stored assets with a quarantine decision; check each asset’s current status'
+                    : 'Hub did not accept the publish',
+            ...(error.quarantineReceipt && status === 'quarantine' && error.terminal ? {
+                hub_storage: 'reported_stored',
+                hub_bundle_id: error.quarantineReceipt.bundleId,
+                hub_asset_ids: error.quarantineReceipt.assetIds,
+            } : {}),
             ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}),
         },
     };

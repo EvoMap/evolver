@@ -4,6 +4,15 @@ import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DiscoveryError, discoverWithRetry, discoveryHttpError, isDiscoveryPath } from './discovery.js';
+export class ProxyHttpError extends Error {
+    status;
+    path;
+    constructor(message, status, path) {
+        super(message);
+        this.status = status;
+        this.path = path;
+    }
+}
 export function safeReverificationRecovery(value) {
     const input = recordValue(value);
     const ids = (candidate) => Array.isArray(candidate)
@@ -499,7 +508,7 @@ export class EvolverProxyClient {
         const message = result.parsed && typeof result.parsed === 'object' && !Array.isArray(result.parsed) && typeof result.parsed.error === 'string'
             ? result.parsed.error
             : `evolver proxy ${result.status} ${path}`;
-        return new Error(message);
+        return new ProxyHttpError(message, result.status, path);
     }
 }
 function parseBountyPreview(value, input, hubMode) {

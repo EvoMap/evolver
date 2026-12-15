@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { reference, assetstore, wire, mailbox as mb, hub, bootstrap, ops, skill } from '@evomap/evolver-core';
-import { ProxyReverificationError, safeReverificationRecovery } from './proxyClient.js';
+import { ProxyHttpError, ProxyReverificationError, safeReverificationRecovery } from './proxyClient.js';
 import { buildExperienceTools } from './experienceTools.js';
 import { buildBountyTools } from './bountyTools.js';
 import { buildEvolverPrimer } from './primer.js';
@@ -787,7 +787,7 @@ export function buildEvolverTools(deps) {
         },
         {
             name: 'evolver_asset_publish',
-            description: deps.proxy ? '把资产提交给本机 evolver-proxy, 由 proxy 异步发布到 PHub. Capsule.gene 须非空或 ad-hoc.' : '仅把资产写入本地库(content-addressed 去重 + 强绑定校验)，不会发布到 PHub；返回 local_only 明示该语义. Capsule.gene 须非空或 ad-hoc.',
+            description: deps.proxy ? '把资产提交给本机 evolver-proxy, 由 proxy 异步发布到 PHub. pending 仅表示已排队；用 evolver_mailbox_status 按 message_id 查询最终投递状态. Capsule.gene 须非空或 ad-hoc.' : '仅把资产写入本地库(content-addressed 去重 + 强绑定校验)，不会发布到 PHub；返回 local_only 明示该语义. Capsule.gene 须非空或 ad-hoc.',
             inputSchema: { type: 'object', required: ['asset'], properties: { asset: { type: 'object' } } },
             annotations: deps.proxy ? REMOTE_WRITE : LOCAL_WRITE,
             handler: async (a) => {
@@ -921,10 +921,10 @@ export function buildEvolverTools(deps) {
             return { recorded: true, local: creditedLocally, outcome };
         },
     });
-    if (deps.mailbox) {
-        const mailbox = deps.mailbox;
-        let opened;
-        const box = () => opened ??= typeof mailbox === 'function' ? mailbox() : mailbox;
+    const localMailbox = deps.mailbox;
+    let openedMailbox;
+    const box = () => openedMailbox ??= typeof localMailbox === 'function' ? localMailbox() : localMailbox;
+    if (localMailbox) {
         tools.push({
             name: 'evolver_mailbox_send',
             description: '投递一条 mailbox 消息(类型须在目录内). 副作用类型应传 idempotencyKey.',
@@ -940,12 +940,31 @@ export function buildEvolverTools(deps) {
                 const r = box().send(env);
                 return { id: env.id, receiptId: r.receiptId, stored: r.stored, correlationId: env.correlationId };
             },
-        }, {
+        });
+    }
+    if (localMailbox || deps.proxy) {
+        tools.push({
             name: 'evolver_mailbox_status',
-            description: '查 mailbox 消息状态(status/attempts/dlq).',
+            description: '查本机 mailbox 或 proxy 异步投递的消息状态(status/attempts/dlq).',
             inputSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } },
             annotations: LOCAL_READ_ONLY,
-            handler: async (a) => box().getStatus(str(a['id'])) ?? { error: 'not found' },
+            handler: async (a) => {
+                const id = str(a['id']);
+                const local = box()?.getStatus(id);
+                if (local)
+                    return local;
+                if (!deps.proxy)
+                    return { error: 'not found' };
+                const path = `/mailbox/status?id=${encodeURIComponent(id)}`;
+                try {
+                    return await deps.proxy.call('GET', path);
+                }
+                catch (error) {
+                    if (error instanceof ProxyHttpError && error.status === 404 && error.path === path && error.message === 'not found')
+                        return { error: 'not found' };
+                    throw error;
+                }
+            },
         });
     }
     if (deps.proxy) {

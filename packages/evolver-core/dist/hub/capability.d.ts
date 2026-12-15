@@ -15,6 +15,11 @@ export interface PublishReceipt {
     /** bundle 发布: hub 返回的 bundle_id + 全资产 asset_id(实测公版 /a2a/publish 收 [Gene,Capsule,Event] 捆绑). */
     bundleId?: string;
     assetIds?: string[];
+    /** A validated Hub report of stored IDs, not an approval or current per-asset status. */
+    quarantineReceipt?: {
+        bundleId: string;
+        assetIds: string[];
+    };
     /** 终态标记: true=不可重试(reject/quarantine/402), SyncEngine 不得 incrementRetry(money-safety risk). */
     terminal?: boolean;
     /** Adapter-owned structured rejection metadata; callers must not infer policy from free-form `reason`. */

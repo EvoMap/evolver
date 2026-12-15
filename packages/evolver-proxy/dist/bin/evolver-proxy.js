@@ -794,7 +794,7 @@ function nativeVerifierFactory() {
                 requireIsolation: true,
                 signal,
                 resourceBudget: VALIDATION_RESOURCE_BUDGET,
-                ...(plan ? { dependencySourceRoot: plan.dependencySourceRoot, writableCheckout: true } : {}),
+                ...(plan ? { dependencySourceRoot: plan.dependencySourceRoot, writableCheckout: true, timeoutMs: plan.checkTimeoutMs } : {}),
             });
             if (signal.aborted)
                 return verificationFailure('aborted');

@@ -33,7 +33,7 @@ function runDirectories(...paths) {
     return [...new Set(realPaths(paths).filter((path) => temporary.some((root) => pathIsWithin(root, path))))];
 }
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 120_000;
+const MAX_TIMEOUT_MS = 10 * 60_000;
 const MAX_OUTPUT_CHARS = 4000;
 const PROCESS_TREE_KILL_TIMEOUT_MS = 5_000;
 const PROCESS_TREE_EXIT_WAIT_MS = 5_000;

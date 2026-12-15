@@ -2,15 +2,21 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { algo, assetstore, ops, wire } from '@evomap/evolver-core';
-import { createRecordedCheckout, RecordedTreeMismatch } from './curationGit.js';
+import { createRecordedCheckout, hasEveryCheckDirectory, RecordedTreeMismatch } from './curationGit.js';
 import { hasVerificationPlan } from './observedEvidence.js';
-import { attemptOf, awaitsVerification } from './curationAttempts.js';
+import { attemptOf, awaitsQueue, quarantinableGenes } from './curationAttempts.js';
 import { isVerificationFailure } from './verificationFailure.js';
 export const CURATION_INTERVAL_MS = 10 * 60_000;
 export const CURATION_IDLE_MS = 2 * 60_000;
 // Host relays reach the Proxy every minute or two; checking only at each interval boundary would almost always land
 // inside their activity, so the quiet window is polled for and a run still starts at most once per interval.
 export const CURATION_POLL_MS = 30_000;
+// The failed queue holds plans that already failed twice; rerunning them more often than this buys nothing.
+export const FAILED_QUEUE_INTERVAL_MS = 30 * 60_000;
+// Per-check budgets. The publish queue keeps the line moving, so a slow plan fails fast and steps aside; the failed
+// queue runs while the Proxy is idle and nothing waits on it, so a whole JavaScript suite gets minutes there.
+const CHECK_TIMEOUT_MS = { publish: 2 * 60_000, failed: 10 * 60_000 };
+const CURATION_SETUP_ALLOWANCE_MS = 60_000;
 export const PROXY_ADMISSION = 'proxy-admission';
 // Proxies before admission approved its distillations wrote this hold; it is released like a fresh admission.
 const LEGACY_ADMISSION_HOLD = 'host-observed distillation — on trial until promoted';
@@ -28,6 +34,8 @@ async function withValidationCopy(context, scratchDir, use) {
         catch (error) {
             return error instanceof RecordedTreeMismatch ? 'not_reproducible' : 'git_setup_failed';
         }
+        if (!hasEveryCheckDirectory(copy, context.checks))
+            return 'not_reproducible';
         return await use(copy);
     }
     finally {
@@ -53,13 +61,13 @@ async function storeVerifiedCapsule(store, context, gene, calls) {
     return capsule.asset_id;
 }
 const RERUN_UNAVAILABLE = new Set(['not_reproducible', 'git_setup_failed']);
-async function pendingCandidate(deps) {
+async function pendingCandidate(deps, queue) {
     const curable = (context) => (hasVerificationPlan(context) && deps.verifierForRoot !== undefined)
         || candidateOf(deps, context) !== undefined;
-    const queue = deps.contexts.list()
-        .filter((context) => awaitsVerification(context) && curable(context))
+    const waiting = deps.contexts.list()
+        .filter((context) => awaitsQueue(context, queue) && curable(context))
         .sort((a, b) => (a.lastAttempt?.at ?? '').localeCompare(b.lastAttempt?.at ?? ''));
-    for (const context of queue) {
+    for (const context of waiting) {
         if (deps.hasPendingReuseHold?.(context.geneAssetId))
             continue;
         if (deps.review.get(context.geneAssetId)?.state !== 'approved')
@@ -143,15 +151,15 @@ function candidateOf(deps, context) {
     return draftCapsuleAssetId !== undefined && deps.submitCandidate ? { ...context, draftCapsuleAssetId } : undefined;
 }
 /** A rerun that cannot run is no evidence against the draft, so its observed pass still goes out; a rerun that fails is. */
-async function curateOne(deps, context, gene) {
+async function curateOne(deps, context, gene, queue) {
     const candidate = candidateOf(deps, context);
     if (!hasVerificationPlan(context) || !deps.verifierForRoot) {
         return candidate ? offerDraftCandidate(deps, candidate) : 'verification_plan_unavailable';
     }
-    const result = await rerunAndPublish(deps, context, gene, deps.verifierForRoot);
+    const result = await rerunAndPublish(deps, context, gene, deps.verifierForRoot, CHECK_TIMEOUT_MS[queue]);
     return candidate && typeof result === 'string' && RERUN_UNAVAILABLE.has(result) ? offerDraftCandidate(deps, candidate) : result;
 }
-async function rerunAndPublish(deps, context, gene, verifierForRoot) {
+async function rerunAndPublish(deps, context, gene, verifierForRoot, checkTimeoutMs) {
     const history = await assetstore.aggregateLearningHistory(deps.store, context.geneId);
     const beforeVerification = verificationBlockReason(deps, context.geneAssetId);
     if (beforeVerification)
@@ -164,7 +172,9 @@ async function rerunAndPublish(deps, context, gene, verifierForRoot) {
     const body = { ...context.distillInput, validation, publish: true, persist: true };
     // The Linux verifier mounts scratch over /tmp before entering the checkout.
     const scratch = deps.scratchDir ?? (process.platform === 'linux' ? '/var/tmp' : tmpdir());
-    const verified = await withValidationCopy(context, scratch, (root) => deps.verify(body, verifierForRoot(root, { checks, dependencySourceRoot: context.root }), context.planDigest));
+    const plan = { checks, dependencySourceRoot: context.root, checkTimeoutMs };
+    const timeoutMs = checks.length * checkTimeoutMs + CURATION_SETUP_ALLOWANCE_MS;
+    const verified = await withValidationCopy(context, scratch, (root) => deps.verify(body, verifierForRoot(root, plan), context.planDigest, timeoutMs));
     if (typeof verified === 'string' || isVerificationFailure(verified))
         return verified;
     if (!isCurrentPlan(deps.contexts, context))
@@ -239,16 +249,38 @@ export async function runCurationTick(deps) {
     base.promoted = releaseLegacyAdmissionHolds(deps.review, mayCurate);
     if (deps.publishMode?.() === 'manual')
         return base;
-    const candidate = await pendingCandidate(currentDeps);
+    return { ...base, ...await attemptNext(currentDeps, 'publish') };
+}
+// The queue runs oldest attempt first, so a pass that throws must still record its attempt or it is picked again forever.
+async function attemptNext(deps, queue) {
+    const candidate = await pendingCandidate(deps, queue);
     if (!candidate)
-        return base;
-    // The queue runs oldest attempt first, so a pass that throws must still record its attempt or it is picked again forever.
+        return {};
     let attempt = attemptOf(candidate.context, 'curation_error', deps.now());
     try {
-        attempt = attemptOf(candidate.context, await curateOne(currentDeps, candidate.context, candidate.gene), deps.now());
+        attempt = attemptOf(candidate.context, await curateOne(deps, candidate.context, candidate.gene, queue), deps.now());
     }
     finally {
         saveCurrentObservation(deps.contexts, candidate.context, { lastAttempt: attempt });
     }
-    return { ...base, attempted: { geneAssetId: candidate.context.geneAssetId, result: attempt.result } };
+    return { attempted: { geneAssetId: candidate.context.geneAssetId, result: attempt.result } };
+}
+/**
+ * One idle pass of the failed queue: rerun one Gene the publish queue moved aside, on the longer budget. It runs on its
+ * own schedule so a slow suite never holds the publish queue. The reuse quarantine stays the publish pass's job; a Gene
+ * the latest reuse summary would quarantine, or any Gene when that summary cannot be read, waits for that pass.
+ */
+export async function runFailedQueueTick(deps) {
+    if (deps.publishMode?.() === 'manual')
+        return {};
+    let quarantinable;
+    try {
+        quarantinable = quarantinableGenes(await deps.readReuseSummary());
+    }
+    catch {
+        return {};
+    }
+    const held = (assetId) => deps.hasPendingReuseHold?.(assetId) === true
+        || (quarantinable.has(assetId) && deps.hasSuccessfulReuse?.(assetId) !== true);
+    return attemptNext({ ...deps, hasPendingReuseHold: held }, 'failed');
 }

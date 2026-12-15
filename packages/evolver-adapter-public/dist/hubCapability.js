@@ -390,8 +390,9 @@ export class PublicHubCapability {
             const messageId = idempotencyKey !== undefined
                 ? stablePublishMessageId(idempotencyKey)
                 : undefined;
-            const body = await this.http.call('POST', '/a2a/publish', gepEnvelope('publish', { assets: bundle }, messageId ? { messageId } : {}));
-            const receipt = publishRespToReceipt(200, body);
+            const outboundBundle = JSON.parse(JSON.stringify(bundle));
+            const body = await this.http.call('POST', '/a2a/publish', gepEnvelope('publish', { assets: outboundBundle }, messageId ? { messageId } : {}));
+            const receipt = publishRespToReceipt(200, body, undefined, outboundBundle);
             if (receipt.rejection?.code === 'invalid_payload')
                 this.recordMalformedPublishReceipt(200);
             return receipt;

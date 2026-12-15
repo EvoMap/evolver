@@ -6,7 +6,7 @@ export interface SandboxResourceBudget {
 /** The requested aggregate budget, or null when it is outside the bounds a caller may ask for. */
 export declare function sandboxResourceBudget(requested: SandboxResourceBudget | undefined): SandboxResourceBudget | null;
 export interface SandboxOptions {
-    /** Per-command timeout (ms); clamped to 120s. Default 60s. */
+    /** Per-command timeout (ms); clamped to 10 minutes. Default 60s. */
     timeoutMs?: number;
     /** Working directory; default = a fresh temp dir, wiped after the command. */
     cwd?: string;

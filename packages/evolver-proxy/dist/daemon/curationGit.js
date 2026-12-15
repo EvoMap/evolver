@@ -186,3 +186,18 @@ export async function createRecordedCheckout(context, parent) {
         await git(['apply', '--whitespace=nowarn', '-'], copy, context.diff);
     return copy;
 }
+/** A check recorded in a directory the recorded tree lacks ran somewhere else (a scratch dir), so no rerun can reach it. */
+export function hasEveryCheckDirectory(copy, checks) {
+    const root = realpathSync(copy);
+    return checks.every(({ cwd }) => {
+        if (!cwd)
+            return true;
+        try {
+            const dir = realpathSync(resolve(root, cwd));
+            return inside(root, dir) && statSync(dir).isDirectory();
+        }
+        catch {
+            return false;
+        }
+    });
+}

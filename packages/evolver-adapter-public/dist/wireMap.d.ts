@@ -28,4 +28,4 @@ export type AtpRetryClass = 'permanent' | 'cooldown' | 'recoverable';
  */
 export declare function atpRetryClass(status: number): AtpRetryClass;
 /** /a2a/publish 响应 → PublishReceipt. 2xx 必须包含显式成功/拒绝决议；缺失或畸形回执 fail closed. */
-export declare function publishRespToReceipt(status: number, body: Record<string, unknown>, retryAfterMs?: number): hub.PublishReceipt;
+export declare function publishRespToReceipt(status: number, body: Record<string, unknown>, retryAfterMs?: number, submittedBundle?: readonly hub.AssetRecord[]): hub.PublishReceipt;
