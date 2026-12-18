@@ -1,3 +1,4 @@
+import { types } from 'node:util';
 import { captureRecentAssetResult, assertRecentLimit, MAX_RECENT_ASSETS, recentRecords } from './recentRecords.js';
 import { normalizeForPut, } from './provider.js';
 /**
@@ -30,8 +31,18 @@ export class RemoteStubProvider {
 /** 内存传输桩(测试/本地演示用). */
 export class InMemoryTransport {
     db = new Map();
+    *recentCandidates() {
+        // The kind filter runs before the bounded snapshot. Do not invoke code on a cached row.
+        for (const record of this.db.values()) {
+            const kind = types.isProxy(record) ? undefined : Object.getOwnPropertyDescriptor(record, 'type');
+            if (!kind || !Object.hasOwn(kind, 'value'))
+                throw new Error('recent asset snapshot failed');
+            yield record;
+        }
+    }
     async listRecentRemote(kind, limit) {
-        return structuredClone(recentRecords(this.db.values(), kind, limit));
+        // Capture eligibility before any clone can erase hidden evidence or in-memory brands.
+        return captureRecentAssetResult(recentRecords(this.recentCandidates(), kind, limit), kind, limit);
     }
     async putRemote(record) {
         if (this.db.has(record.asset_id))

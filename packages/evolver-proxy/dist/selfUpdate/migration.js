@@ -33,7 +33,7 @@ import { resolveSelfUpdatePublicKey } from './builtinKey.js';
 import { downloadReleaseArtifact, releaseAssetName, resolveGithubReleaseManifest, } from './releaseBinary.js';
 import { preflightManagedStagedBinary } from './transaction.js';
 import { getCurrentVersion } from './version.js';
-import { looksLikeContainer, recentBootstrapFailure, recordBootstrapAttempt, resolveBootstrapStateDir, } from './bootstrap.js';
+import { BOOTSTRAP_ATTEMPT_FILE, looksLikeContainer, readBootstrapAttempt, recentBootstrapFailure, recordBootstrapAttempt, resolveBootstrapStateDir, sameBootstrapAttempt, } from './bootstrap.js';
 /** Canonical migration transaction state written next to the bootstrap attempt marker. */
 const MIGRATION_STATE_FILE = 'migration.json';
 // Keep the child transaction deadline shorter than its parent observation deadline so the
@@ -44,8 +44,9 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_MIGRATION_DETAIL_LENGTH = 512;
 const MAX_MIGRATION_STATE_BYTES = 16 * 1024;
 const MIGRATION_LOCK_FILE = '.evolver-standalone-migration.lock';
-const BOOTSTRAP_ATTEMPT_FILE = 'bootstrap-attempt.json';
 const HOST_WINDOWS_SYSTEM_ROOT = process.env['SystemRoot']?.trim() || 'C:\\Windows';
+// An in-process admission check is never part of a serialized migration receipt.
+export const confirmForegroundRollback = Symbol('confirmForegroundRollback');
 /**
  * Migration install home — mirrors the CLI-side lifecyclePaths home resolution
  * (kept dependency-free across packages): EVOLVER_HOME ?? EVOMAP_HOME ?? ~/.evomap.
@@ -567,12 +568,12 @@ function inspectMigrationStartupState(env, options) {
         // regression: 2026-10-08 a 2.0.2 download timeout left this record and every later
         // release exited fail-closed on each start without writing anything, so it never cleared.
         if (legacyPreInstallFailureInstalledNothing(raw)) {
-            return { classification: 'none', canonicalPresent: false };
+            return { classification: 'none', canonicalPresent: false, raw };
         }
         return { classification: 'unsafe', canonicalPresent: true, detail: 'migration_state_invalid' };
     }
     if (record.state === 'rolled_back' || record.state === 'failed') {
-        return { classification: 'none', canonicalPresent: true };
+        return { classification: 'none', canonicalPresent: true, raw };
     }
     return { classification: 'retryable', canonicalPresent: true, record, raw };
 }
@@ -749,40 +750,39 @@ function assertTrustedMigrationDirectoryChainSync(directory) {
     }
     assertWindowsMigrationAclTrusted(windowsChecks);
 }
-function recordedBootstrapAttemptOutcome(env, readFile) {
-    try {
-        const raw = readFile(join(resolveBootstrapStateDir(env), BOOTSTRAP_ATTEMPT_FILE));
-        if (raw.length === 0 || raw.length > 4 * 1024)
-            return undefined;
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-            return undefined;
-        return parsed['outcome'];
-    }
-    catch {
-        return undefined;
+function readMigrationBootstrapAttempt(env, options) {
+    return readBootstrapAttempt(env, { assertIntentFileTrust: options.assertStateFileTrust });
+}
+function assertAttemptWriterIdle(env) {
+    const path = join(resolveBootstrapStateDir(env), BOOTSTRAP_ATTEMPT_FILE + '.lock');
+    if (!lstatSync(path, { throwIfNoEntry: false }))
+        return;
+    // Let the ordinary lock implementation decide whether a stale writer can be reclaimed.
+    const owner = util.acquireLock(path, { maxTries: 1, waitMs: 0 });
+    releaseAttemptWriter(path, owner);
+}
+function readMigrationRollbackAttempt(env, options) {
+    // Do not consume a retryable transaction while its attempt is being written.
+    assertAttemptWriterIdle(env);
+    const attempt = readMigrationBootstrapAttempt(env, options);
+    if (attempt.status === 'invalid')
+        throw new Error('rollback_attempt_invalid');
+    return attempt;
+}
+function storedRollbackFailure(error, fallback) {
+    return error instanceof Error && error.message === 'rollback_attempt_invalid'
+        ? ['rollback_attempt_invalid', 'attempt marker cannot be validated']
+        : [fallback, errorDetail(error)];
+}
+function assertRolledBackRetryCurrent(env, retry, options) {
+    assertAuthoritativeMigrationStateCurrent(env, retry.canonical, options);
+    if (retry.uncertain || !sameBootstrapAttempt(retry.attempt, readMigrationBootstrapAttempt(env, options))) {
+        throw new Error('migration_rollback_attempt_changed');
     }
 }
-function unresolvedLegacyMigrationOwnership(env, readFile) {
-    const outcome = recordedBootstrapAttemptOutcome(env, readFile);
-    return outcome === 'migration_ambiguous' || outcome === 'migrated' || outcome === 'completed';
-}
-/**
- * Once the canonical record is durably `rolled_back` and the retried migration did not raise a new
- * ambiguity, a leftover `migration_ambiguous` attempt marker no longer describes any owned artifact
- * or child. A retry that recorded its own outcome already replaced it; a retry that was skipped did
- * not, so replace it here with a clean failure. Returns whether the marker is no longer ambiguous.
- */
-function retireRolledBackMigrationAmbiguity(env, options) {
-    const readFile = options.readFile ?? defaultReadTextFile;
-    if (recordedBootstrapAttemptOutcome(env, readFile) !== 'migration_ambiguous')
-        return true;
-    recordBootstrapAttempt(env, {
-        ok: false,
-        reason: 'migration_failed',
-        detail: `${SELF_UPDATE_FAILURE_CODES.MIGRATION_REGISTER_FAILED}: stored_registration_rolled_back`,
-    }, options);
-    return recordedBootstrapAttemptOutcome(env, readFile) !== 'migration_ambiguous';
+function storedRollbackResult(attempt, canonical) {
+    const retireAmbiguity = attempt.status === 'ambiguous' && attempt.outcome === 'migration_ambiguous';
+    return { action: 'retry_current', rolledBack: { attempt, canonical, retireAmbiguity } };
 }
 async function assertTrustedMigrationDirectoryChain(directory, effectiveUid = resolveProcessUid()) {
     let current = resolvePath(directory);
@@ -1085,7 +1085,7 @@ function assertMigrationLockOwnerRecord(bytes, owner) {
         throw new Error('migration_lock_ownership_changed');
     }
 }
-async function withMigrationLock(directory, operation) {
+function acquireMigrationLease(directory) {
     const lockPath = join(directory, MIGRATION_LOCK_FILE);
     let owner;
     try {
@@ -1103,12 +1103,9 @@ async function withMigrationLock(directory, operation) {
         assertMigrationLockOwnerRecord(acquiredAuthority.bytes, owner);
     }
     catch (error) {
-        util.releaseLock(lockPath);
+        util.releaseLock(lockPath, owner);
         throw error;
     }
-    let completed = false;
-    let value;
-    let operationError;
     const assertOwnershipCurrent = () => {
         const currentAuthority = readMigrationLockAuthority(lockPath);
         if (!sameMigrationLockSnapshot(acquiredAuthority.snapshot, currentAuthority.snapshot)
@@ -1117,6 +1114,48 @@ async function withMigrationLock(directory, operation) {
         }
         assertMigrationLockOwnerRecord(currentAuthority.bytes, owner);
     };
+    const release = (operationError) => {
+        // The same process can reacquire this path with a new token during an awaited operation.
+        const released = util.releaseLock(lockPath, owner);
+        if (!released.released
+            || (released.reason !== 'released' && released.reason !== 'released_with_cleanup_error')) {
+            throw new Error(`migration_lock_release_failed:${released.reason}`, { cause: operationError });
+        }
+    };
+    return { assertOwnershipCurrent, release };
+}
+// The result crosses an await after retirement. Recheck both files and serialize
+// any skip marker with the successor before the foreground decision, without yielding.
+function confirmRolledBackStartup(env, options, retry, skippedReason) {
+    try {
+        const lease = acquireMigrationLease(resolveBootstrapStateDir(env));
+        try {
+            lease.assertOwnershipCurrent();
+            assertAttemptWriterIdle(env);
+            assertRolledBackRetryCurrent(env, retry, options);
+            if (skippedReason) {
+                const recorded = recordBootstrapAttempt(env, { ok: false, reason: skippedReason }, { ...options, assertIntentFileTrust: options.assertStateFileTrust }, retry.attempt);
+                if (recorded?.status !== 'safe_non_ambiguous')
+                    return false;
+                retry.attempt = recorded;
+            }
+            assertRolledBackRetryCurrent(env, retry, options);
+            lease.assertOwnershipCurrent();
+        }
+        finally {
+            lease.release();
+        }
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+async function withMigrationLock(directory, operation) {
+    const { assertOwnershipCurrent, release } = acquireMigrationLease(directory);
+    let completed = false;
+    let value;
+    let operationError;
     try {
         assertOwnershipCurrent();
         value = await operation(assertOwnershipCurrent);
@@ -1126,11 +1165,7 @@ async function withMigrationLock(directory, operation) {
     catch (error) {
         operationError = error;
     }
-    const released = util.releaseLock(lockPath);
-    if (!released.released
-        || (released.reason !== 'released' && released.reason !== 'released_with_cleanup_error')) {
-        throw new Error(`migration_lock_release_failed:${released.reason}`, { cause: operationError });
-    }
+    release(operationError);
     if (!completed)
         throw operationError;
     return value;
@@ -1801,6 +1836,12 @@ async function cleanupInstalledMigrationBinary(input) {
 function isCanonicalMigrationRegistrationState(record) {
     return record.state === 'registering' || record.state === 'blocked' || record.state === 'committed';
 }
+function releaseAttemptWriter(lock, owner) {
+    const released = util.releaseLock(lock, owner);
+    if (!released.released || released.reason !== 'released') {
+        throw new Error('rollback_attempt_lock_release_unconfirmed');
+    }
+}
 async function completeMigrationRollbackPending(input) {
     const assertCleanupAuthorityCurrent = async () => {
         await input.assertOwnerCurrent();
@@ -1865,7 +1906,7 @@ async function completeMigrationRollbackPending(input) {
         }
     }
     await assertCleanupAuthorityCurrent();
-    persistAuthoritativeMigrationState(input.env, {
+    const terminalize = () => persistAuthoritativeMigrationState(input.env, {
         state: 'rolled_back',
         version: input.record.version,
         destPath: input.record.destPath,
@@ -1874,6 +1915,26 @@ async function completeMigrationRollbackPending(input) {
         installOwnership: input.record.installOwnership,
         reason: input.record.reason,
     }, input.stateOptions);
+    // The installed target may already be gone. Leave rollback_pending retryable
+    // until we can prove no attempt writer superseded the original transaction.
+    if (!input.storedAttempt)
+        return terminalize();
+    return commitStoredRollback(input.env, input.expectedPayload, input.stateOptions, input.storedAttempt, terminalize);
+}
+function commitStoredRollback(env, expectedPayload, options, expectedAttempt, terminalize) {
+    const lock = join(resolveBootstrapStateDir(env), BOOTSTRAP_ATTEMPT_FILE + '.lock');
+    const owner = util.acquireLock(lock, { maxTries: 1, waitMs: 0 });
+    try {
+        assertAuthoritativeMigrationStateCurrent(env, expectedPayload, options);
+        const attempt = readMigrationBootstrapAttempt(env, options);
+        if (!sameBootstrapAttempt(expectedAttempt, attempt)) {
+            throw new Error('migration_rollback_attempt_changed');
+        }
+        return terminalize();
+    }
+    finally {
+        releaseAttemptWriter(lock, owner);
+    }
 }
 async function reconcileStoredMigrationInstall(input) {
     const { env, options, record, expectedPayload, stateOptions } = input;
@@ -1983,8 +2044,10 @@ async function reconcileStoredMigrationRollbackPending(input) {
     });
     try {
         return await withMigrationLock(resolveBootstrapStateDir(env), async (assertOwnerLeaseCurrent) => {
-            await completeMigrationRollbackPending({
+            const attempt = readMigrationRollbackAttempt(env, options);
+            const rolledBack = await completeMigrationRollbackPending({
                 env,
+                storedAttempt: attempt,
                 record,
                 expectedPayload,
                 stateOptions,
@@ -1999,15 +2062,27 @@ async function reconcileStoredMigrationRollbackPending(input) {
                 assertFileTrust,
                 assertOwnerCurrent: assertOwnerLeaseCurrent,
             });
-            return { action: 'retry_current' };
+            return storedRollbackResult(attempt, rolledBack);
         });
     }
     catch (error) {
         if (error instanceof Error && error.message === 'migration_lock_busy') {
             return failClosed('migration_in_progress', 'another live process owns migration rollback recovery');
         }
-        return failClosed('rollback_cleanup_failed', errorDetail(error));
+        return failClosed(...storedRollbackFailure(error, 'rollback_cleanup_failed'));
     }
+}
+// A durable service commit still requires handoff. Its diagnostic marker is
+// secondary and must not replace a different writer's subsequent attempt.
+function recordCommittedMigration(env, registration, destPath, options, expected) {
+    const written = recordBootstrapAttempt(env, { ok: true, reason: 'migrated', detail: destPath }, { ...options, assertIntentFileTrust: options.assertStateFileTrust }, expected);
+    if (expected && written?.status !== 'safe_non_ambiguous') {
+        return {
+            ...registration,
+            message: registration.message + ' Bootstrap attempt changed or could not be confirmed. Recheck lifecycle status.',
+        };
+    }
+    return registration;
 }
 async function reconcileStoredMigrationRegistration(input) {
     const { env, platform, options, record, expectedPayload, stateOptions } = input;
@@ -2060,6 +2135,7 @@ async function reconcileStoredMigrationRegistration(input) {
         ?? ((path) => assertTrustedMigrationFile(path, uid));
     try {
         return await withMigrationLock(resolveBootstrapStateDir(env), async (assertOwnerLeaseCurrent) => {
+            const attempt = readMigrationRollbackAttempt(env, options);
             const assertStoredIntentCurrent = async () => {
                 assertOwnerLeaseCurrent();
                 assertAuthoritativeMigrationStateCurrent(env, expectedPayload, stateOptions);
@@ -2098,8 +2174,9 @@ async function reconcileStoredMigrationRegistration(input) {
                     return failClosed('rollback_intent_persistence_failed', errorDetail(error));
                 }
                 try {
-                    await completeMigrationRollbackPending({
+                    const rolledBack = await completeMigrationRollbackPending({
                         env,
+                        storedAttempt: attempt,
                         record: { ...intentBase, reason },
                         expectedPayload: rollbackPendingPayload,
                         stateOptions,
@@ -2114,11 +2191,11 @@ async function reconcileStoredMigrationRegistration(input) {
                         assertFileTrust,
                         assertOwnerCurrent: assertOwnerLeaseCurrent,
                     });
+                    return storedRollbackResult(attempt, rolledBack);
                 }
                 catch (error) {
                     return failClosed('stored_target_cleanup_failed', errorDetail(error));
                 }
-                return { action: 'retry_current' };
             };
             if (record.state === 'committed'
                 && await committedTargetWasRemoved(record)
@@ -2141,8 +2218,8 @@ async function reconcileStoredMigrationRegistration(input) {
             }
             if (registration.outcome === 'migrated') {
                 persistAuthoritativeMigrationState(env, { state: 'committed', ...intentBase }, stateOptions);
-                recordBootstrapAttempt(env, { ok: true, reason: 'migrated', detail: record.destPath }, stateOptions);
-                return { action: 'return', result: registration };
+                const result = recordCommittedMigration(env, registration, record.destPath, stateOptions, attempt);
+                return { action: 'return', result };
             }
             if (registration.requiresForegroundExit === true) {
                 try {
@@ -2160,7 +2237,7 @@ async function reconcileStoredMigrationRegistration(input) {
         if (error instanceof Error && error.message === 'migration_lock_busy') {
             return failClosed('migration_in_progress', 'another live process owns migration recovery');
         }
-        return failClosed('stored_reconciliation_failed', errorDetail(error));
+        return failClosed(...storedRollbackFailure(error, 'stored_reconciliation_failed'));
     }
 }
 /**
@@ -2168,7 +2245,10 @@ async function reconcileStoredMigrationRegistration(input) {
  * Never throws: every failure/skip becomes a structured MigrationResult. Only a proven clean
  * failure may continue degraded; ambiguous registration ownership requires foreground exit.
  */
-export async function migrateToStandaloneBinary(env, platform = process.platform, options = {}) {
+export function migrateToStandaloneBinary(env, platform = process.platform, options = {}) {
+    return migrateStandalone(env, platform, options);
+}
+async function migrateStandalone(env, platform, options, rollbackRetry) {
     const now = options.now ?? Date.now();
     const exists = options.exists ?? existsSync;
     const readText = options.readFile ?? defaultReadTextFile;
@@ -2192,9 +2272,51 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
             requiresForegroundExit: true,
         };
     }
+    if (rollbackRetry && startupState.classification !== 'none') {
+        return {
+            outcome: 'failed',
+            reason: 'migration_register_failed:rollback_authority_unconfirmed',
+            message: 'one-time standalone migration state changed before the rolled-back retry',
+            requiresForegroundExit: true,
+        };
+    }
+    // A terminal journal can supersede an older ambiguity, but it cannot authorize
+    // overwriting a later attempt. Track the generation even when restarting.
+    const startsCurrent = startupState.classification === 'none' || startupState.record.state === 'in_progress';
+    let currentAttempt = startsCurrent && !rollbackRetry ? readMigrationBootstrapAttempt(env, options) : undefined;
+    if (!startupState.canonicalPresent && currentAttempt?.status === 'invalid') {
+        return {
+            outcome: 'failed',
+            reason: `${SELF_UPDATE_FAILURE_CODES.MIGRATION_REGISTER_FAILED}:bootstrap_attempt_invalid`,
+            message: 'one-time standalone migration cannot validate the prior bootstrap attempt; inspect lifecycle state before retrying',
+            requiresForegroundExit: true,
+        };
+    }
     const hadPriorAmbiguity = startupState.classification === 'retryable'
-        || (!startupState.canonicalPresent && unresolvedLegacyMigrationOwnership(env, readText));
-    let ownerLeaseHeld = false;
+        || (!startupState.canonicalPresent && (currentAttempt?.status === 'ambiguous'
+            || (currentAttempt?.status === 'safe_non_ambiguous' && currentAttempt.outcome === 'migrated')));
+    const assertAttemptCurrent = () => {
+        if (!currentAttempt)
+            return;
+        assertAttemptWriterIdle(env);
+        if (!sameBootstrapAttempt(currentAttempt, readMigrationBootstrapAttempt(env, options))) {
+            throw new Error('migration_legacy_attempt_changed');
+        }
+    };
+    let activeOwner;
+    if (rollbackRetry) {
+        // Track only the payload written by this retry. A different owner's terminal
+        // journal is never evidence that our own rollback completed.
+        const write = options.writeFile ?? defaultWriteTextFile;
+        stateOptions.writeFile = (path, content) => {
+            if (!activeOwner)
+                throw new Error('migration_rollback_owner_unconfirmed');
+            activeOwner();
+            assertRolledBackRetryCurrent(env, rollbackRetry, options);
+            write(path, content);
+            rollbackRetry.canonical = content;
+        };
+    }
     // A prior active canonical record remains the recovery authority until this owner publishes
     // a new authoritative install/registration transition. Advisory progress/failure writes must
     // never erase the only durable evidence of possible artifact or child ownership.
@@ -2233,15 +2355,50 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
     if (!hadPriorAmbiguity && recentBootstrapFailure(env, readText, now)) {
         return skipped('cooldown', 'one-time standalone migration skipped (recent bootstrap failure cooldown)');
     }
-    const retryCurrentAfterStoredRollback = async () => {
-        const markerOwnedByRolledBackMigration = recordedBootstrapAttemptOutcome(env, readText) === 'migration_ambiguous';
-        const retried = await migrateToStandaloneBinary(env, platform, options);
-        if (!markerOwnedByRolledBackMigration
-            || retried.requiresForegroundExit === true
-            || !retireRolledBackMigrationAmbiguity(env, { ...options, ...recordOptions })) {
-            return retried;
+    const retryCurrentAfterStoredRollback = async (rolledBack) => {
+        if (!rolledBack)
+            return migrateToStandaloneBinary(env, platform, options);
+        try {
+            assertRolledBackRetryCurrent(env, rolledBack, options);
+            if (rolledBack.attempt.status === 'ambiguous' && !rolledBack.retireAmbiguity) {
+                throw new Error('migration_rollback_attempt_unresolved');
+            }
+            const originalAttempt = rolledBack.attempt;
+            const retried = await migrateStandalone(env, platform, options, rolledBack);
+            if (retried.requiresForegroundExit === true || retried.outcome === 'migrated')
+                return retried;
+            return await withMigrationLock(resolveBootstrapStateDir(env), async (assertOwnerCurrent) => {
+                assertRolledBackRetryCurrent(env, rolledBack, options);
+                assertOwnerCurrent();
+                if (rolledBack.attempt.status === 'ambiguous') {
+                    if (!sameBootstrapAttempt(originalAttempt, rolledBack.attempt)) {
+                        throw new Error('migration_retry_new_ambiguity');
+                    }
+                    const retired = recordBootstrapAttempt(env, {
+                        ok: false,
+                        reason: 'migration_failed',
+                        detail: `${SELF_UPDATE_FAILURE_CODES.MIGRATION_REGISTER_FAILED}: stored_registration_rolled_back`,
+                    }, { ...recordOptions, assertIntentFileTrust: options.assertStateFileTrust }, rolledBack.attempt);
+                    if (retired?.status !== 'safe_non_ambiguous')
+                        throw new Error('migration_rollback_attempt_retirement_unconfirmed');
+                    rolledBack.attempt = retired;
+                }
+                assertRolledBackRetryCurrent(env, rolledBack, options);
+                return {
+                    ...retried,
+                    ...(rolledBack.retireAmbiguity ? { priorOwnershipRolledBack: true } : {}),
+                    [confirmForegroundRollback]: reason => confirmRolledBackStartup(env, options, rolledBack, reason),
+                };
+            });
         }
-        return { ...retried, priorOwnershipRolledBack: true };
+        catch (error) {
+            return {
+                outcome: 'failed',
+                reason: `${SELF_UPDATE_FAILURE_CODES.MIGRATION_REGISTER_FAILED}:rollback_authority_unconfirmed`,
+                message: `one-time standalone migration could not verify the rolled-back authority (${errorDetail(error)})`,
+                requiresForegroundExit: true,
+            };
+        }
     };
     if (startupState.classification === 'retryable'
         && startupState.record.state === 'installing') {
@@ -2271,7 +2428,7 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
             return reconciliation.result;
         // Cleanup is idempotently complete and terminal state is durable; only now may the current
         // version/home request replace the old transaction authority.
-        return retryCurrentAfterStoredRollback();
+        return retryCurrentAfterStoredRollback(reconciliation.rolledBack);
     }
     if (startupState.classification === 'retryable'
         && isCanonicalMigrationRegistrationState(startupState.record)) {
@@ -2287,7 +2444,7 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
             return reconciliation.result;
         // The exact old transaction is now durably rolled back. Re-read canonical state before
         // beginning the current version/home request so no stale in-memory authority crosses it.
-        return retryCurrentAfterStoredRollback();
+        return retryCurrentAfterStoredRollback(reconciliation.rolledBack);
     }
     // RESOLVE: version, asset name, dest path.
     const version = resolveMigrationVersion(env);
@@ -2306,16 +2463,53 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
     }
     const migrationHome = resolveMigrationHome(env);
     const destPath = join(migrationHome, 'bin', assetName);
+    const recordRetryAttempt = (assertOwner, outcome) => {
+        // A lost registration lease still needs a fail-closed marker. The attempt lock and
+        // generation check protect its successor. A normal failure still requires ownership.
+        if (rollbackRetry || !canonicalMutationStateActive || outcome.reason !== 'migration_ambiguous')
+            assertOwner();
+        if (rollbackRetry) {
+            assertRolledBackRetryCurrent(env, rollbackRetry, options);
+        }
+        const recorded = recordBootstrapAttempt(env, outcome, { ...recordOptions, assertIntentFileTrust: options.assertStateFileTrust }, rollbackRetry?.attempt ?? currentAttempt);
+        if (currentAttempt) {
+            // Cleanup can supersede a failed registration with a stronger ambiguity marker.
+            // Authorize that second write only against our own previous generation.
+            if (recorded)
+                currentAttempt = recorded;
+            else {
+                try {
+                    assertAttemptCurrent();
+                }
+                catch {
+                    return false;
+                }
+            }
+        }
+        if (rollbackRetry) {
+            // A newly blocked registration still needs to persist its own blocked journal.
+            // Keep its generation for that write without granting foreground admission.
+            if (recorded?.status === 'safe_non_ambiguous' || recorded?.status === 'ambiguous') {
+                rollbackRetry.attempt = recorded;
+            }
+            else {
+                rollbackRetry.uncertain = true;
+            }
+        }
+        return true;
+    };
     const fail = (reason, message, attemptDetail, requiresForegroundExit = false, preserveCanonicalState = false) => {
-        const mustExit = requiresForegroundExit || hadPriorAmbiguity;
-        if (ownerLeaseHeld) {
-            recordBootstrapAttempt(env, {
+        let mustExit = requiresForegroundExit || hadPriorAmbiguity;
+        if (activeOwner) {
+            const current = recordRetryAttempt(activeOwner, {
                 ok: false,
                 reason: mustExit ? 'migration_ambiguous' : 'migration_failed',
                 detail: attemptDetail ?? reason,
-            }, recordOptions);
+            });
+            if (!current)
+                mustExit = true;
             if (!canonicalMutationStateActive && !preserveCanonicalState && !mustExit) {
-                writeMigrationState(env, { state: 'failed', version, destPath, reason }, options);
+                writeMigrationState(env, { state: 'failed', version, destPath, reason }, stateOptions);
             }
         }
         return {
@@ -2327,15 +2521,17 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
         };
     };
     const failTimeout = (reason, message, attemptDetail, requiresForegroundExit = true) => {
-        const mustExit = requiresForegroundExit || hadPriorAmbiguity;
-        if (ownerLeaseHeld) {
-            recordBootstrapAttempt(env, {
+        let mustExit = requiresForegroundExit || hadPriorAmbiguity;
+        if (activeOwner) {
+            const current = recordRetryAttempt(activeOwner, {
                 ok: false,
                 reason: mustExit ? 'migration_ambiguous' : 'migration_timeout',
                 detail: attemptDetail,
-            }, recordOptions);
+            });
+            if (!current)
+                mustExit = true;
             if (!canonicalMutationStateActive && !mustExit) {
-                writeMigrationState(env, { state: 'failed', version, destPath, reason }, options);
+                writeMigrationState(env, { state: 'failed', version, destPath, reason }, stateOptions);
             }
         }
         return {
@@ -2420,9 +2616,45 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
         const code = SELF_UPDATE_FAILURE_CODES.MIGRATION_INSTALL_FAILED;
         return fail(`${code}:${errorDetail(err)}`, `one-time standalone migration failed (${code})`, `${code}: ${errorDetail(err)}`);
     }
+    const runCurrentMigration = async (operation) => withMigrationLock(migrationLockDirectory, async (assertOwnerLeaseCurrent) => {
+        if (rollbackRetry)
+            assertRolledBackRetryCurrent(env, rollbackRetry, options);
+        if (currentAttempt) {
+            assertAttemptCurrent();
+            const current = inspectMigrationStartupState(env, stateOptions);
+            if (current.classification === 'unsafe' || current.raw !== startupState.raw) {
+                return {
+                    outcome: 'failed',
+                    reason: `${SELF_UPDATE_FAILURE_CODES.MIGRATION_INSTALL_FAILED}:recovery_failed`,
+                    destPath,
+                    message: 'one-time standalone migration found a changed transaction or target before acquiring ownership',
+                    requiresForegroundExit: true,
+                };
+            }
+        }
+        activeOwner = assertOwnerLeaseCurrent;
+        try {
+            const result = await operation(assertOwnerLeaseCurrent);
+            if (rollbackRetry && result.requiresForegroundExit !== true && result.outcome !== 'migrated') {
+                assertOwnerLeaseCurrent();
+                const path = join(migrationLockDirectory, MIGRATION_STATE_FILE);
+                const current = readTrustedMigrationStateText(path, stateOptions);
+                const record = current && parseCanonicalMigrationState(current);
+                if (!current || !record || (record.state !== 'rolled_back' && record.state !== 'failed')) {
+                    throw new Error('migration_rollback_terminal_state_unconfirmed');
+                }
+                assertRolledBackRetryCurrent(env, rollbackRetry, options);
+            }
+            return result;
+        }
+        finally {
+            // The outer failure handler runs after the lease is released or no longer provable.
+            // It must not publish another attempt over the outcome recorded inside this operation.
+            activeOwner = undefined;
+        }
+    });
     try {
-        return await withMigrationLock(migrationLockDirectory, async (assertOwnerLeaseCurrent) => {
-            ownerLeaseHeld = true;
+        return await runCurrentMigration(async (assertOwnerLeaseCurrent) => {
             try {
                 const recoveredInstall = await recoverPendingMigrationInstall({
                     env,
@@ -2456,7 +2688,7 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
                 return fail(`${code}:${errorDetail(err)}`, `one-time standalone migration failed (${code})`, `${code}: ${errorDetail(err)}`);
             }
             if (!canonicalMutationStateActive) {
-                writeMigrationState(env, { state: 'in_progress', version, destPath }, options);
+                writeMigrationState(env, { state: 'in_progress', version, destPath }, stateOptions);
             }
             // DOWNLOAD: signed manifest + staged binary under tmpdir.
             const directive = { required_version: version };
@@ -2767,8 +2999,9 @@ export async function migrateToStandaloneBinary(env, platform = process.platform
                 const code = SELF_UPDATE_FAILURE_CODES.MIGRATION_REGISTER_FAILED;
                 return fail(`${code}:commit_persistence_failed`, `one-time standalone migration failed (${code}:commit_persistence_failed)`, `${code}: commit_persistence_failed:${errorDetail(error)}`, true);
             }
-            recordBootstrapAttempt(env, { ok: true, reason: 'migrated', detail: destPath }, recordOptions);
-            return registration;
+            return recordCommittedMigration(env, registration, destPath, {
+                ...recordOptions, assertStateFileTrust: options.assertStateFileTrust,
+            }, rollbackRetry?.attempt ?? currentAttempt);
         });
     }
     catch (error) {

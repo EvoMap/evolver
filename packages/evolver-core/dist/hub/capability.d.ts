@@ -75,12 +75,15 @@ export type FetchTrial = {
     assetId: string;
     withheldId: string;
 };
-/** How a turn ended that a trial Gene was held back from. */
+/**
+ * How a turn ended that a trial Gene was held back from. `passed` is absent when the turn ran no check with a known
+ * result; a later report under the turn's `:retention` or `:correction` task settles it from the next turn.
+ */
 export interface TrialControlReport {
     assetId: string;
     withheldId: string;
     taskId: string;
-    passed: boolean;
+    passed?: boolean;
     platform?: string;
     env?: RuntimeEnvClass;
 }
@@ -211,6 +214,8 @@ export interface ReuseResultReceipt {
     /** Hub HTTP status behind a terminal rejection. */
     status?: number;
 }
+/** Decode direct or wrapped feedback before acknowledging a report or applying local evidence. */
+export declare function normalizeReuseResultReceipt(value: unknown, isTerminalStatus: (status: unknown) => boolean): ReuseResultReceipt;
 export type LearningAssetType = 'memory' | 'skill' | 'playbook' | 'eval';
 export type LearningAssetStatus = 'pending_review' | 'active' | 'disabled' | 'stale' | 'archived';
 export type LearningAssetEffectiveStatus = LearningAssetStatus | 'expired';

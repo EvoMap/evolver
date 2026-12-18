@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { util } from '@evomap/evolver-core';
 import { type MigrationOptions } from './migration.js';
 import { type LaunchdServiceProbe } from './legacyLaunchdAbsentServiceBlock.js';
+export declare const BOOTSTRAP_ATTEMPT_FILE = "bootstrap-attempt.json";
 export declare const RECOVERY_CONTROLLER_LIFECYCLE_OWNER_CAPABILITY_ENV = "EVOLVER_INTERNAL_RECOVERY_CONTROLLER_LIFECYCLE_OWNER";
 type BootstrapProcessKill = (pid: number, signal: NodeJS.Signals | 0) => boolean;
 type BootstrapSkipReason = 'already_supervised' | 'already_bootstrapped' | 'unsupported_install_shape' | 'policy_not_auto' | 'bootstrap_disabled' | 'ci_environment' | 'container_environment' | 'recent_failure' | 'migration_ambiguous' | 'bootstrap_attempt_invalid' | 'bootstrap_intent_pending' | 'bootstrap_attempt_pending';
@@ -122,6 +123,22 @@ export declare function acquireLifecycleBootstrapOwnerLease(env: NodeJS.ProcessE
     waitMs?: number;
 }): LifecycleBootstrapOwnerLease;
 export declare function looksLikeContainer(exists: (path: string) => boolean, readFile: (path: string) => string): boolean;
+type RecordedBootstrapAttempt = {
+    attemptedAt: number;
+    outcome: string;
+    raw: string;
+    generation?: string;
+};
+export type BootstrapAttemptState = {
+    status: 'absent';
+} | ({
+    status: 'safe_non_ambiguous' | 'ambiguous';
+} & RecordedBootstrapAttempt) | {
+    status: 'invalid';
+};
+type BootstrapAttemptReadOptions = Pick<BootstrapRunOptions, 'exists' | 'readFile' | 'assertIntentFileTrust'>;
+export declare function sameBootstrapAttempt(expected: BootstrapAttemptState, actual: BootstrapAttemptState): boolean;
+export declare function readBootstrapAttempt(env: NodeJS.ProcessEnv, options: BootstrapAttemptReadOptions): BootstrapAttemptState;
 /** True when a recent bootstrap/migration attempt failed within the cooldown window. */
 export declare function recentBootstrapFailure(env: NodeJS.ProcessEnv, optionsOrReadFile: Pick<BootstrapRunOptions, 'exists' | 'readFile' | 'assertIntentFileTrust'> | ((path: string) => string), now: number): boolean;
 /**
@@ -138,8 +155,8 @@ export declare function resolveBootstrapCliInvocation(options?: Pick<BootstrapRu
     command: string;
     args: string[];
 } | undefined;
-/** Best-effort attempt marker; never throws — bootstrap bookkeeping must not break startup. */
-export declare function recordBootstrapAttempt(env: NodeJS.ProcessEnv, outcome: BootstrapOutcome, options?: Pick<BootstrapRunOptions, 'writeFile' | 'now'>): void;
+/** Ordinary bookkeeping is best effort. Retirement must prove which generation it replaced. */
+export declare function recordBootstrapAttempt(env: NodeJS.ProcessEnv, outcome: BootstrapOutcome, options?: Pick<BootstrapRunOptions, 'writeFile' | 'now' | 'assertIntentFileTrust'>, expected?: BootstrapAttemptState): BootstrapAttemptState | undefined;
 /** Spawn `evolver lifecycle bootstrap` and await its result within a bounded timeout. */
 export declare function runBootstrap(options: BootstrapRunOptions): Promise<BootstrapOutcome>;
 interface BootstrapWindowsAclCheck {

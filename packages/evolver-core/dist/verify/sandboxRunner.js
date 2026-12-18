@@ -634,14 +634,17 @@ export function makeSandboxRunner(opts = {}) {
             });
             let childClosed = false;
             let limitExceeded;
+            let limitDetail;
             let out = '';
             const cap = (d) => { if (out.length < MAX_OUTPUT_CHARS)
                 out += String(d); };
             child.stdout?.on('data', cap);
             child.stderr?.on('data', cap);
             const complete = async (result) => {
-                if (limitExceeded)
-                    result = { exitCode: 137, stdout: `${result.stdout}\n[sandbox] aggregate ${limitExceeded} limit exceeded`.trimStart() };
+                if (limitExceeded) {
+                    const why = limitDetail ? ` (${limitDetail})` : '';
+                    result = { exitCode: 137, stdout: `${result.stdout}\n[sandbox] aggregate ${limitExceeded} limit exceeded${why}`.trimStart() };
+                }
                 await watchdog?.stop();
                 if (terminationStarted)
                     await waitForProcessTreeExit(child.pid);
@@ -678,8 +681,9 @@ export function makeSandboxRunner(opts = {}) {
             };
             if (seatbelt && child.pid !== undefined) {
                 const limits = opts.resourceLimits ? budget : { memoryBytes: Infinity, processes: Infinity };
-                watchdog = watchProcessGroup(child.pid, limits, (reason) => {
+                watchdog = watchProcessGroup(child.pid, limits, (reason, detail) => {
                     limitExceeded = reason;
+                    limitDetail = detail;
                     terminate('resource');
                 }, { marker: `${RUN_MARKER_VAR}=${runId}`, roots: runDirectories(cwd, opts.readOnlyRoot, opts.writableTmpDir) });
             }

@@ -991,7 +991,7 @@ export function makeAppliedUseFeedbackSender(cap, expectedDestinationId, reportE
         if (!cap.recordReuseResult)
             return { status: 'terminal', reason: 'reuse_result_not_supported' };
         try {
-            return reuseReceiptSendResult(await cap.recordReuseResult(row.report));
+            return reuseReceiptSendResult(reuseReceipt(await cap.recordReuseResult(row.report)));
         }
         catch (error) {
             if (error instanceof OAuthCredentialBindingError || error instanceof OAuthAuthenticationPreflightError) {
@@ -1948,35 +1948,7 @@ function assetMatchesId(asset, assetId) {
     return Boolean(asset && asset.asset_id === assetId);
 }
 function reuseReceipt(value) {
-    const r = record(value);
-    const payload = record(r['payload']);
-    const source = r['payload'] === undefined ? r : payload;
-    const permitsSuccess = (value) => value === undefined || value === true;
-    const rejected = !permitsSuccess(r['ok']) || !permitsSuccess(payload['ok'])
-        || (source !== r && r['recorded'] !== undefined && r['recorded'] !== source['recorded'])
-        || (source !== r && r['terminal'] !== undefined && source['terminal'] !== undefined
-            && r['terminal'] !== source['terminal'])
-        || (r['error'] !== undefined && r['error'] !== null)
-        || (payload['error'] !== undefined && payload['error'] !== null);
-    const terminalDeclared = source['terminal'] === true || r['terminal'] === true;
-    const recorded = source['recorded'] === true && !rejected && !terminalDeclared;
-    const reason = typeof source['reason'] === 'string' ? source['reason'] : undefined;
-    const confirmedDuplicate = source['recorded'] === false && !rejected && !terminalDeclared;
-    const status = source['status'];
-    const outerStatus = r['status'];
-    const terminal = source['recorded'] === false && !rejected && terminalDeclared
-        && terminalReuseStatus(status) && terminalReuseStatus(outerStatus)
-        && (status === undefined || outerStatus === undefined || status === outerStatus);
-    return {
-        recorded,
-        ...(reason !== undefined ? { reason: reason === 'duplicate_report' && !recorded && !confirmedDuplicate && !terminal
-                ? 'reuse_receipt_unconfirmed' : reason } : {}),
-        ...(recorded && typeof source['id'] === 'string' ? { id: source['id'] } : {}),
-        ...(recorded && typeof source['eligible'] === 'boolean' ? { eligible: source['eligible'] } : {}),
-        ...(recorded && typeof source['counted'] === 'boolean' ? { counted: source['counted'] } : {}),
-        ...(recorded && typeof source['weight'] === 'number' && Number.isFinite(source['weight']) ? { weight: source['weight'] } : {}),
-        ...(terminal ? { terminal: true, ...(typeof status === 'number' ? { status } : {}) } : {}),
-    };
+    return hubNs.normalizeReuseResultReceipt(value, isTerminalHubRejectionStatus);
 }
 function record(value) {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};

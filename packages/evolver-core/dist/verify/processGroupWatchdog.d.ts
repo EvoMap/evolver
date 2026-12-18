@@ -4,6 +4,10 @@ export interface AggregateLimits {
 }
 /** 'monitor' means the tree could not be sampled; an unmeasured budget is treated as exceeded. */
 export type AggregateLimitExceeded = 'memory' | 'processes' | 'monitor';
+/** Runs `ps` with the watchdog's arguments; the process boundary a test replaces. */
+export type ProcessSampler = (args: readonly string[], options: {
+    timeout: number;
+}, done: (error: Error | null, stdout: string) => void) => void;
 export interface ProcessGroupWatchdog {
     /** Kill every process currently attributed to the tree. Synchronous so timeout/abort paths can rely on it. */
     terminate(): void;
@@ -23,4 +27,4 @@ export interface RunIdentity {
  * cgroup this is not kernel-enforced: a burst between samples can overshoot, and pages the kernel compressed or
  * swapped out are not counted in RSS.
  */
-export declare function watchProcessGroup(rootPid: number, limits: AggregateLimits, onExceeded: (reason: AggregateLimitExceeded) => void, run: RunIdentity): ProcessGroupWatchdog;
+export declare function watchProcessGroup(rootPid: number, limits: AggregateLimits, onExceeded: (reason: AggregateLimitExceeded, detail?: string) => void, run: RunIdentity, sampler?: ProcessSampler): ProcessGroupWatchdog;

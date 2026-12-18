@@ -293,7 +293,7 @@ export declare class ProxyDaemon {
     private enqueueVerifiedDistillation;
     private trackStoredDraft;
     private enqueueDraftCandidate;
-    /** The control arm of a Hub trial: a turn that ran its checks with the Hub's trial Gene withheld. */
+    /** The control arm of a Hub trial: a turn the Hub's trial Gene was withheld from, settled by its check or a follow-up. */
     private recordTrialControl;
     /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
     private relayReuseResult;

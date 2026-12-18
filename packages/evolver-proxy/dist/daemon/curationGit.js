@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { exec } from '@evomap/evolver-core';
 const GIT_TIMEOUT_MS = 60_000;
@@ -12,7 +12,7 @@ const SAFE_GIT_OPTIONS = [
     '-c', 'submodule.recurse=false', '-c', 'protocol.allow=never',
     '-c', 'gc.auto=0', '-c', 'maintenance.auto=false',
 ];
-export class RecordedTreeMismatch extends Error {
+class RecordedTreeMismatch extends Error {
 }
 function inside(root, path) {
     const name = relative(root, path);
@@ -187,7 +187,7 @@ export async function createRecordedCheckout(context, parent) {
     return copy;
 }
 /** A check recorded in a directory the recorded tree lacks ran somewhere else (a scratch dir), so no rerun can reach it. */
-export function hasEveryCheckDirectory(copy, checks) {
+function hasEveryCheckDirectory(copy, checks) {
     const root = realpathSync(copy);
     return checks.every(({ cwd }) => {
         if (!cwd)
@@ -200,4 +200,24 @@ export function hasEveryCheckDirectory(copy, checks) {
             return false;
         }
     });
+}
+export async function withValidationCopy(context, scratchDir, use) {
+    let parent;
+    try {
+        let copy;
+        try {
+            parent = mkdtempSync(join(scratchDir, 'evolver-validation-'));
+            copy = await createRecordedCheckout(context, parent);
+        }
+        catch (error) {
+            return error instanceof RecordedTreeMismatch ? 'not_reproducible' : 'git_setup_failed';
+        }
+        if (!hasEveryCheckDirectory(copy, context.checks))
+            return 'not_reproducible';
+        return await use(copy);
+    }
+    finally {
+        if (parent)
+            rmSync(parent, { recursive: true, force: true });
+    }
 }

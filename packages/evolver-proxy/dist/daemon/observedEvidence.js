@@ -100,6 +100,10 @@ export function curationContextOf(body, gene, capsule, now, checks) {
         return draftCandidateContextOf(gene, capsule, now);
     return hubNs.hasObservedPass(capsule) ? { ...planned, draftCapsuleAssetId: capsule.asset_id } : planned;
 }
+/** A success or an unverified pass carries the checks to rerun; a failed draft carries none, so it never gets a plan. */
+export function isCuratableDraft(capsule) {
+    return capsule['outcome']?.status === 'success' || capsule['resolution_status'] === 'pending';
+}
 /** A draft nothing here can rerun: background curation sends it to the Hub's trial as a candidate instead. */
 export function draftCandidateContextOf(gene, capsule, now) {
     return {

@@ -1,8 +1,7 @@
-import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { algo, assetstore, ops, wire } from '@evomap/evolver-core';
-import { createRecordedCheckout, hasEveryCheckDirectory, RecordedTreeMismatch } from './curationGit.js';
+import { PROXY_ADMISSION, recordUncuratedAdmissions } from './curationAdmissions.js';
+import { withValidationCopy } from './curationGit.js';
 import { hasVerificationPlan } from './observedEvidence.js';
 import { attemptOf, awaitsQueue, quarantinableGenes } from './curationAttempts.js';
 import { isVerificationFailure } from './verificationFailure.js';
@@ -17,31 +16,10 @@ export const FAILED_QUEUE_INTERVAL_MS = 30 * 60_000;
 // queue runs while the Proxy is idle and nothing waits on it, so a whole JavaScript suite gets minutes there.
 const CHECK_TIMEOUT_MS = { publish: 2 * 60_000, failed: 10 * 60_000 };
 const CURATION_SETUP_ALLOWANCE_MS = 60_000;
-export const PROXY_ADMISSION = 'proxy-admission';
 // Proxies before admission approved its distillations wrote this hold; it is released like a fresh admission.
 const LEGACY_ADMISSION_HOLD = 'host-observed distillation — on trial until promoted';
 function geneDigest(gene) {
     return wire.canonicalize(gene);
-}
-async function withValidationCopy(context, scratchDir, use) {
-    let parent;
-    try {
-        let copy;
-        try {
-            parent = mkdtempSync(join(scratchDir, 'evolver-validation-'));
-            copy = await createRecordedCheckout(context, parent);
-        }
-        catch (error) {
-            return error instanceof RecordedTreeMismatch ? 'not_reproducible' : 'git_setup_failed';
-        }
-        if (!hasEveryCheckDirectory(copy, context.checks))
-            return 'not_reproducible';
-        return await use(copy);
-    }
-    finally {
-        if (parent)
-            rmSync(parent, { recursive: true, force: true });
-    }
 }
 function verifiedCapsule(context, gene, calls) {
     const { capsule } = algo.solidify({
@@ -61,20 +39,43 @@ async function storeVerifiedCapsule(store, context, gene, calls) {
     return capsule.asset_id;
 }
 const RERUN_UNAVAILABLE = new Set(['not_reproducible', 'git_setup_failed']);
+function curationAction(deps, context) {
+    if (deps.verifierForRoot && hasVerificationPlan(context))
+        return 'run';
+    if (context.draftCapsuleAssetId !== undefined)
+        return deps.submitCandidate ? 'run' : 'wait';
+    return deps.verifierForRoot ? 'retire' : 'wait';
+}
+// The Gene lookup yields. A replacement plan, a new draft or a hold may have arrived in the meantime.
+function retireOldObservation(deps, context, queue) {
+    const current = currentObservation(deps.contexts, context);
+    if (!current || !awaitsQueue(current, queue) || curationAction(deps, current) !== 'retire')
+        return;
+    if (deps.publishMode?.() === 'manual' || verificationBlockReason(deps, current.geneAssetId))
+        return;
+    deps.contexts.put({ ...current, lastAttempt: attemptOf(current, 'verification_plan_unavailable', deps.now()) });
+}
 async function pendingCandidate(deps, queue) {
-    const curable = (context) => (hasVerificationPlan(context) && deps.verifierForRoot !== undefined)
-        || candidateOf(deps, context) !== undefined;
     const waiting = deps.contexts.list()
-        .filter((context) => awaitsQueue(context, queue) && curable(context))
+        .filter((context) => awaitsQueue(context, queue))
         .sort((a, b) => (a.lastAttempt?.at ?? '').localeCompare(b.lastAttempt?.at ?? ''));
+    // Bound cleanup to one old observation per pass without consuming the queue's actual verification slot.
+    let checkedOld = false;
     for (const context of waiting) {
+        const action = curationAction(deps, context);
+        if (action === 'wait' || (action === 'retire' && checkedOld))
+            continue;
         if (deps.hasPendingReuseHold?.(context.geneAssetId))
             continue;
         if (deps.review.get(context.geneAssetId)?.state !== 'approved')
             continue;
         const gene = await deps.store.get(context.geneAssetId);
-        if (gene?.type === 'Gene')
+        if (gene?.type !== 'Gene')
+            continue;
+        if (action === 'run')
             return { context, gene };
+        retireOldObservation(deps, context, queue);
+        checkedOld = true;
     }
     return undefined;
 }
@@ -247,6 +248,7 @@ export async function runCurationTick(deps) {
         && (summaryComplete || deps.hasSuccessfulReuse?.(assetId) === true);
     const currentDeps = { ...deps, hasPendingReuseHold: (assetId) => !mayCurate(assetId) };
     base.promoted = releaseLegacyAdmissionHolds(deps.review, mayCurate);
+    await recordUncuratedAdmissions(deps.store, deps.review, deps.contexts, deps.now());
     if (deps.publishMode?.() === 'manual')
         return base;
     return { ...base, ...await attemptNext(currentDeps, 'publish') };

@@ -8,7 +8,21 @@ const PS_ARGS = ['-A', '-o', 'pid=,ppid=,pgid=,rss=,lstart='];
 const START_SLACK_MS = 2_000;
 const POLL_INTERVAL_MS = 100;
 const PS_TIMEOUT_MS = 2_000;
+// One failed sample under memory pressure must not kill a ten-minute check; a tree that stays unmeasured still does.
+const MAX_CONSECUTIVE_SAMPLE_FAILURES = 3;
 const REAP_WAIT_MS = 5_000;
+const systemSampler = (args, { timeout }, done) => {
+    execFile(SYSTEM_PS, [...args], { encoding: 'utf8', timeout, env: {}, maxBuffer: 16 * 1024 * 1024 }, done);
+};
+function sampleFailureOf(error) {
+    if (error.killed)
+        return `ps timed out after ${PS_TIMEOUT_MS}ms`;
+    if (typeof error.code === 'string')
+        return `ps ${error.code}`;
+    if (error.signal)
+        return `ps killed by ${String(error.signal)}`;
+    return `ps exited ${String(error.code ?? 'abnormally')}`;
+}
 function parseSnapshot(output) {
     const rows = [];
     for (const line of output.split('\n')) {
@@ -136,12 +150,13 @@ function processExists(pid) {
  * cgroup this is not kernel-enforced: a burst between samples can overshoot, and pages the kernel compressed or
  * swapped out are not counted in RSS.
  */
-export function watchProcessGroup(rootPid, limits, onExceeded, run) {
+export function watchProcessGroup(rootPid, limits, onExceeded, run, sampler = systemSampler) {
     const known = new Set();
     const attribution = { rootPid, ...run, since: Date.now() - START_SLACK_MS, known, cleared: new Set() };
     const killed = new Map();
     let stopped = false;
     let sampling = false;
+    let failedSamples = 0;
     const snapshotSync = () => {
         const result = spawnSync(SYSTEM_PS, PS_ARGS, { encoding: 'utf8', timeout: PS_TIMEOUT_MS, env: {} });
         return attributeMembers(parseSnapshot(result.stdout ?? ''), attribution);
@@ -153,15 +168,19 @@ export function watchProcessGroup(rootPid, limits, onExceeded, run) {
         if (stopped || sampling)
             return;
         sampling = true;
-        execFile(SYSTEM_PS, PS_ARGS, { encoding: 'utf8', timeout: PS_TIMEOUT_MS, env: {}, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
+        sampler(PS_ARGS, { timeout: PS_TIMEOUT_MS }, (error, stdout) => {
             sampling = false;
             if (stopped)
                 return;
             if (error) {
+                failedSamples += 1;
+                if (failedSamples < MAX_CONSECUTIVE_SAMPLE_FAILURES)
+                    return;
                 terminate();
-                onExceeded('monitor');
+                onExceeded('monitor', `${sampleFailureOf(error)}, ${failedSamples} samples in a row`);
                 return;
             }
+            failedSamples = 0;
             const members = attributeMembers(parseSnapshot(stdout), attribution);
             const reason = exceeded(members, limits);
             if (!reason)

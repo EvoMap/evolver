@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { reference, mailbox, hub as hubNs, shadow as shadow_, assetstore, wire, util, verify, events, ops, algo } from '@evomap/evolver-core';
-import { AuthError, HubClientError, HubUnreachableError, isHubAntiAbuseBlock, terminalHubRejection } from '@evomap/evolver-adapter-public';
+import { AuthError, HubClientError, HubUnreachableError, isHubAntiAbuseBlock, isTerminalHubRejectionStatus, terminalHubRejection } from '@evomap/evolver-adapter-public';
 import { HUB_AUTH_FAILED, HUB_AUTH_STATUS_STATE_KEY, isSupersededHubAuthFailure, recordHubAuthFailure } from './hubAuthFailure.js';
 import { SyncEngine, SYNC_INTERVALS } from '../sync/engine.js';
 import { LifecycleManager } from '../lifecycle/manager.js';
@@ -19,9 +19,10 @@ import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
 import { LOCAL_RECALL_STALE_MS, LOCAL_RECALL_TIMEOUT_MS, MAX_OUTSTANDING_LOCAL_READS, recallFromLocalStore, rootEventReuseTallies } from './localRecall.js';
 import { PublishBindingLedger } from './publishBindingLedger.js';
 import { recallContextOf } from './recallContext.js';
-import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, FAILED_QUEUE_INTERVAL_MS, PROXY_ADMISSION, runCurationTick, runFailedQueueTick } from './backgroundCuration.js';
+import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, FAILED_QUEUE_INTERVAL_MS, runCurationTick, runFailedQueueTick } from './backgroundCuration.js';
 import { curationStatus } from './curationAttempts.js';
-import { VerificationContextStore, curationContextOf, hasVerificationPlan, isObservedCheckEvidence, recordObservedReuse } from './observedEvidence.js';
+import { PROXY_ADMISSION } from './curationAdmissions.js';
+import { VerificationContextStore, curationContextOf, hasVerificationPlan, isCuratableDraft, isObservedCheckEvidence, recordObservedReuse } from './observedEvidence.js';
 import { DistillOutcomeLog, distillOutcomeOf } from './distillMeasures.js';
 import { isVerificationFailure, verificationFailure } from './verificationFailure.js';
 import { HubTrialAllocations, hubTrialDelivery, runtimeEnvClass, withTrialAllocation } from './hubTrial.js';
@@ -684,8 +685,7 @@ export class ProxyDaemon {
         // A Gene its distiller bound to this project is never published, so it never needs a verification copy.
         if (hubNs.isProjectBoundGene(gene))
             return;
-        // A success or an unverified pass carries the checks to rerun; a failed draft carries none, so it never gets a plan.
-        if (capsule['outcome']?.status !== 'success' && capsule['resolution_status'] !== 'pending')
+        if (!isCuratableDraft(capsule))
             return;
         const now = new Date(this.now());
         const context = curationContextOf(body, gene, capsule, now, checks);
@@ -709,7 +709,7 @@ export class ProxyDaemon {
         return { queued: outcome === 'stored', ...(outcome === 'not_stored' ? { reason: 'not_stored' } : {}),
             envelopeId: envelope.id, assetIds: [gene.asset_id, candidate.asset_id] };
     }
-    /** The control arm of a Hub trial: a turn that ran its checks with the Hub's trial Gene withheld. */
+    /** The control arm of a Hub trial: a turn the Hub's trial Gene was withheld from, settled by its check or a follow-up. */
     async recordTrialControl(body) {
         const input = asRecord(body);
         const assetId = input['asset_id'];
@@ -717,19 +717,22 @@ export class ProxyDaemon {
         const taskId = input['task_id'];
         const passed = input['passed'];
         const platform = input['platform'];
-        if (!isId(assetId) || !isId(withheldId) || !isId(taskId) || typeof passed !== 'boolean' || (platform !== undefined && !isId(platform))) {
+        if (!isId(assetId) || !isId(withheldId) || !isId(taskId) || (passed !== undefined && typeof passed !== 'boolean') || (platform !== undefined && !isId(platform))) {
             return [400, { recorded: false, error: 'invalid_trial_control' }];
         }
         if (!this.trialControlReporter)
             return [200, { recorded: false, reason: 'trial_control_unavailable' }];
-        return [200, await this.relayTrialControl(this.trialControlReporter, { assetId, withheldId, taskId, passed }, platform)];
+        const report = { assetId, withheldId, taskId, ...(typeof passed === 'boolean' ? { passed } : {}) };
+        return [200, await this.relayTrialControl(this.trialControlReporter, report, platform)];
     }
     /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
     async relayReuseResult(report, platform) {
         const sent = withTrialAllocation(report, this.hubTrials?.allocationOf(report.assetId, new Date(this.now())), platform);
-        const receipt = await this.reuseResultReporter.recordReuseResult(sent);
-        if (sent.allocationId && (receipt.recorded || receipt.reason === 'duplicate_report'))
+        const receipt = proxyReuseReceipt(await this.reuseResultReporter.recordReuseResult(sent));
+        // A terminal rejection can itself be named duplicate_report.
+        if (sent.allocationId && !receipt.terminal && (receipt.recorded || receipt.reason === 'duplicate_report')) {
             this.hubTrials?.reported(sent.assetId, sent.allocationId, new Date(this.now()));
+        }
         return receipt;
     }
     /** A failure to reach the Hub stays retryable. */
@@ -2596,16 +2599,21 @@ export class ProxyDaemon {
             }
             try {
                 const receipt = expectedDestination !== undefined
-                    ? await boundFeedback.recordReuseResultBound(parsed.report, adapterDestination)
+                    ? proxyReuseReceipt(await boundFeedback.recordReuseResultBound(parsed.report, adapterDestination))
                     : await this.relayReuseResult(parsed.report, parsed.platform);
                 this.afterReuseResultRecorded(parsed.report, receipt, expectedDestination);
                 ctx.json(200, receipt);
             }
             catch (e) {
                 const rejection = terminalHubRejection(e);
-                ctx.json(200, rejection
-                    ? { recorded: false, terminal: true, ...rejection }
-                    : { recorded: false, reason: safeDaemonErrorMessage(e, MAX_PROXY_TICK_ERROR_LENGTH) });
+                if (rejection) {
+                    ctx.json(200, { recorded: false, terminal: true, ...rejection });
+                }
+                else {
+                    // An adapter exception is not a Hub acknowledgement, even when its text matches one.
+                    const reason = safeDaemonErrorMessage(e, MAX_PROXY_TICK_ERROR_LENGTH);
+                    ctx.json(200, { recorded: false, reason: reason === 'duplicate_report' ? 'reuse_receipt_unconfirmed' : reason });
+                }
             }
             return true;
         }
@@ -3555,6 +3563,21 @@ function isAssetByIdFetcher(value) {
 }
 function isTrialControlReporter(value) {
     return Boolean(value && typeof value === 'object' && typeof value.recordTrialControl === 'function');
+}
+/** Treat a dynamically loaded adapter like the IPC peer. Only a recorded report can carry aggregate statistics. */
+function proxyReuseReceipt(value) {
+    const receipt = hubNs.normalizeReuseResultReceipt(value, isTerminalHubRejectionStatus);
+    if (!receipt.recorded)
+        return receipt;
+    const envelope = asRecord(value);
+    const source = envelope['payload'] === undefined ? envelope : asRecord(envelope['payload']);
+    const { total, success, successRate } = asRecord(source['reuseStats']);
+    const isCount = (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+    if (isCount(total) && isCount(success) && success <= total
+        && typeof successRate === 'number' && Number.isFinite(successRate) && successRate >= 0 && successRate <= 1) {
+        return { ...receipt, reuseStats: { total, success, successRate } };
+    }
+    return receipt;
 }
 function isReuseResultReporter(value) {
     return Boolean(value && typeof value === 'object' && typeof value.recordReuseResult === 'function');

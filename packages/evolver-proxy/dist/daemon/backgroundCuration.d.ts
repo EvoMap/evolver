@@ -5,7 +5,6 @@ export declare const CURATION_INTERVAL_MS: number;
 export declare const CURATION_IDLE_MS: number;
 export declare const CURATION_POLL_MS = 30000;
 export declare const FAILED_QUEUE_INTERVAL_MS: number;
-export declare const PROXY_ADMISSION = "proxy-admission";
 export type ExecutionVerifier = (input: hubNs.ConversationDistillInput, signal: AbortSignal) => Promise<hubNs.ConversationDistillVerifiedExecution | VerificationFailure | null>;
 export interface CuratedPublication {
     queued: boolean;

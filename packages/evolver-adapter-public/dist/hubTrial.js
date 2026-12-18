@@ -30,7 +30,7 @@ export function trialControlBody(report) {
         asset_id: report.assetId,
         withheld_id: report.withheldId,
         task_id: report.taskId,
-        passed: report.passed,
+        ...(typeof report.passed === 'boolean' ? { passed: report.passed } : {}),
         ...(report.platform ? { platform: report.platform } : {}),
         ...(report.env ? { env: report.env } : {}),
     };

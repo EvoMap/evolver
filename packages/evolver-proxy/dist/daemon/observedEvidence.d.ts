@@ -49,6 +49,8 @@ export declare function verificationContextOf(body: hubNs.ConversationDistillInp
  * draft rides along so a copy that cannot reproduce the session falls back to sending it as a candidate.
  */
 export declare function curationContextOf(body: hubNs.ConversationDistillInput, gene: assetstore.AssetRecord, capsule: assetstore.AssetRecord, now: Date, checks: readonly verify.ObservedCheck[] | undefined): VerificationContext;
+/** A success or an unverified pass carries the checks to rerun; a failed draft carries none, so it never gets a plan. */
+export declare function isCuratableDraft(capsule: assetstore.AssetRecord): boolean;
 /** A draft nothing here can rerun: background curation sends it to the Hub's trial as a candidate instead. */
 export declare function draftCandidateContextOf(gene: assetstore.AssetRecord, capsule: assetstore.AssetRecord, now: Date): VerificationContext;
 /** Whether a host hook observed the reused turn's last check and its result; agent-reported evidence never qualifies. */

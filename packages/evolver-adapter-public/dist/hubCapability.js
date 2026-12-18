@@ -710,7 +710,7 @@ export class PublicHubCapability {
                 ...(report.allocationId ? { allocation_id: report.allocationId } : {}),
             });
             const payload = body['payload'] === undefined ? body : asRecord(body['payload']) ?? {};
-            const terminalDeclared = payload['terminal'] === true || body['terminal'] === true;
+            const terminalDeclared = [payload['terminal'], body['terminal']].some((flag) => flag !== undefined && flag !== false);
             const recorded = confirmedFeedbackReceipt(body, payload) && !terminalDeclared;
             const rawReason = feedbackReceiptReason(body, payload);
             const confirmedDuplicate = payload['reason'] === 'duplicate_report'

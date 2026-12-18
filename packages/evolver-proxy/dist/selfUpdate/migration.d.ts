@@ -119,7 +119,9 @@ export interface MigrationOptions {
     /** High-level seam: preflight (defaults to preflightManagedStagedBinary with options.probe). */
     preflightFn?: (targetPath: string, expectedVersion: string) => Promise<void>;
 }
+export declare const confirmForegroundRollback: unique symbol;
 export interface MigrationResult {
+    [confirmForegroundRollback]?: (skippedReason?: string) => boolean;
     outcome: 'migrated' | 'skipped' | 'failed';
     /**
      * Structured reason: 'migrated' / 'disabled' / 'root_user' / 'ci_environment' /

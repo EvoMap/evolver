@@ -23,10 +23,10 @@ import { assetstore, bootstrap as coreBootstrap, util } from '@evomap/evolver-co
 import { isSelfUpdateExplicit, resolveSelfUpdatePolicy, selfUpdateSupervisorAttested, } from './policy.js';
 import { isStandaloneReleaseBinaryName, resolveSelfUpdateTarget, } from './releaseBinary.js';
 import { expandHomePath, parseEnvFile } from '../bin/envFile.js';
-import { migrateToStandaloneBinary, } from './migration.js';
+import { confirmForegroundRollback, migrateToStandaloneBinary, } from './migration.js';
 import { isLegacyAbsentServicePreflightBlock, } from './legacyLaunchdAbsentServiceBlock.js';
 const requireFromHere = createRequire(import.meta.url);
-const BOOTSTRAP_ATTEMPT_FILE = 'bootstrap-attempt.json';
+export const BOOTSTRAP_ATTEMPT_FILE = 'bootstrap-attempt.json';
 const BOOTSTRAP_REGISTRATION_INTENT_FILE = coreBootstrap.LIFECYCLE_BOOTSTRAP_REGISTRATION_INTENT_FILE;
 const BOOTSTRAP_REGISTRATION_INTENT_TERMINAL_FILE = coreBootstrap.LIFECYCLE_BOOTSTRAP_REGISTRATION_INTENT_TERMINAL_FILE;
 const BOOTSTRAP_REGISTRATION_INTENT_CLEARING_FILE = coreBootstrap.LIFECYCLE_BOOTSTRAP_REGISTRATION_INTENT_CLEARING_FILE;
@@ -148,10 +148,12 @@ function boundedBootstrapDetail(value) {
 }
 function readBoundedBootstrapStateFile(path, options, maxBytes = MAX_BOOTSTRAP_STATE_BYTES) {
     const injected = options.exists !== undefined || options.readFile !== undefined;
+    let observed = false;
     try {
         if (injected) {
             if (!(options.exists ?? existsSync)(path))
                 return { status: 'absent' };
+            observed = true;
             const raw = (options.readFile ?? defaultReadTextFile)(path);
             if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
                 return { status: 'invalid', detail: `oversized durable state: ${basename(path)}` };
@@ -159,6 +161,7 @@ function readBoundedBootstrapStateFile(path, options, maxBytes = MAX_BOOTSTRAP_S
             return { status: 'present', raw };
         }
         const before = assetstore.lstatWithAssetFileIdentity(path);
+        observed = true;
         if (!before.isFile() || before.isSymbolicLink() || before.nlink !== 1n
             || before.size > BigInt(maxBytes)
             || before.dev <= 0n || before.ino <= 0n) {
@@ -196,14 +199,15 @@ function readBoundedBootstrapStateFile(path, options, maxBytes = MAX_BOOTSTRAP_S
                 || settled.mtimeNs !== opened.mtimeNs || settled.ctimeNs !== opened.ctimeNs) {
                 return { status: 'invalid', detail: `changed durable state: ${basename(path)}` };
             }
-            return { status: 'present', raw };
+            const generation = [opened.dev, opened.ino, opened.birthtimeNs, opened.mtimeNs, opened.ctimeNs].join(':');
+            return { status: 'present', raw, generation };
         }
         finally {
             closeSync(descriptor);
         }
     }
     catch (error) {
-        if (isErrno(error, 'ENOENT'))
+        if (!observed && isErrno(error, 'ENOENT'))
             return { status: 'absent' };
         return {
             status: 'invalid',
@@ -1189,6 +1193,12 @@ export function looksLikeContainer(exists, readFile) {
         return false;
     }
 }
+export function sameBootstrapAttempt(expected, actual) {
+    if (expected.status === 'absent')
+        return actual.status === 'absent';
+    return 'raw' in expected && 'raw' in actual && expected.generation !== undefined
+        && expected.generation === actual.generation && expected.raw === actual.raw;
+}
 const BOOTSTRAP_ATTEMPT_OUTCOMES = new Set([
     'already_supervised',
     'already_bootstrapped',
@@ -1221,7 +1231,7 @@ const BOOTSTRAP_ATTEMPT_PENDING_OUTCOMES = new Set([
     'signal',
     'migration_ambiguous',
 ]);
-function readBootstrapAttempt(env, options) {
+export function readBootstrapAttempt(env, options) {
     try {
         const state = readBoundedBootstrapStateFile(join(resolveBootstrapStateDir(env), BOOTSTRAP_ATTEMPT_FILE), options, MAX_BOOTSTRAP_ATTEMPT_BYTES);
         if (state.status === 'absent')
@@ -1245,9 +1255,13 @@ function readBootstrapAttempt(env, options) {
                 && typeof record['detail'] !== 'string')) {
             return { status: 'invalid' };
         }
-        return BOOTSTRAP_ATTEMPT_PENDING_OUTCOMES.has(record['outcome'])
-            ? { status: 'ambiguous', attemptedAt }
-            : { status: 'safe_non_ambiguous', attemptedAt, outcome: record['outcome'] };
+        return {
+            status: BOOTSTRAP_ATTEMPT_PENDING_OUTCOMES.has(record['outcome']) ? 'ambiguous' : 'safe_non_ambiguous',
+            attemptedAt,
+            outcome: record['outcome'],
+            raw: state.raw,
+            generation: state.generation,
+        };
     }
     catch {
         return { status: 'invalid' };
@@ -1395,17 +1409,30 @@ export function resolveBootstrapCliInvocation(options = {}) {
         return { command: execPath, args: [local, 'lifecycle', 'bootstrap'] };
     return undefined;
 }
-/** Best-effort attempt marker; never throws — bootstrap bookkeeping must not break startup. */
-export function recordBootstrapAttempt(env, outcome, options = {}) {
+/** Ordinary bookkeeping is best effort. Retirement must prove which generation it replaced. */
+export function recordBootstrapAttempt(env, outcome, options = {}, expected) {
     const path = join(resolveBootstrapStateDir(env), BOOTSTRAP_ATTEMPT_FILE);
     const record = {
         attemptedAt: new Date(options.now ?? Date.now()).toISOString(),
         outcome: outcome.reason,
         ...(outcome.detail ? { detail: boundedBootstrapDetail(outcome.detail) } : {}),
     };
+    const lockPath = path + '.lock';
+    let owner;
     try {
+        if (!expected)
+            mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        owner = util.acquireLock(lockPath, { maxTries: 1, waitMs: 0 });
+    }
+    catch {
+        return undefined;
+    }
+    let written;
+    try {
+        const readOptions = { assertIntentFileTrust: options.assertIntentFileTrust };
+        if (expected && !sameBootstrapAttempt(expected, readBootstrapAttempt(env, readOptions)))
+            return undefined;
         const writeFile = options.writeFile ?? ((target, content) => {
-            mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
             const temporary = join(dirname(target), `.${basename(target)}.${process.pid}.${randomUUID()}.tmp`);
             let descriptor;
             try {
@@ -1415,6 +1442,15 @@ export function recordBootstrapAttempt(env, outcome, options = {}) {
                 closeSync(descriptor);
                 descriptor = undefined;
                 renameSync(temporary, target);
+                if (expected && process.platform !== 'win32') {
+                    const directory = openSync(dirname(target), constants.O_RDONLY);
+                    try {
+                        fsyncSync(directory);
+                    }
+                    finally {
+                        closeSync(directory);
+                    }
+                }
             }
             finally {
                 if (descriptor !== undefined)
@@ -1422,11 +1458,23 @@ export function recordBootstrapAttempt(env, outcome, options = {}) {
                 rmSync(temporary, { force: true });
             }
         });
-        writeFile(path, `${JSON.stringify(record)}\n`);
+        const raw = `${JSON.stringify(record)}\n`;
+        writeFile(path, raw);
+        if (expected) {
+            const current = readBootstrapAttempt(env, readOptions);
+            if ('raw' in current && current.raw === raw)
+                written = current;
+        }
     }
     catch {
-        // Marker is advisory; startup continues regardless.
+        // Advisory writes do not change startup status.
     }
+    finally {
+        const released = util.releaseLock(lockPath, owner);
+        if (!released.released || released.reason !== 'released')
+            written = undefined;
+    }
+    return written;
 }
 function captureBootstrapOutput(stream) {
     const chunks = [];
@@ -3420,7 +3468,11 @@ export async function bootstrapDegradedSelfUpdateStartup(env, platform = process
         const pendingOwnershipUnresolved = recoveringPendingOwnership
             && migration.outcome !== 'migrated'
             && migration.priorOwnershipRolledBack !== true;
-        if (migration.requiresForegroundExit === true || pendingOwnershipUnresolved) {
+        const recordSkip = migration.outcome === 'skipped' && migration.reason !== 'cooldown'
+            && migration.priorOwnershipRolledBack !== true;
+        const confirm = migration[confirmForegroundRollback];
+        if (migration.requiresForegroundExit === true || pendingOwnershipUnresolved
+            || (confirm && !confirm(recordSkip ? reason : undefined))) {
             return {
                 disposition: 'fail_closed',
                 handedOver: false,
@@ -3441,9 +3493,7 @@ export async function bootstrapDegradedSelfUpdateStartup(env, platform = process
                 message: migration.message,
             };
         }
-        if (migration.outcome === 'skipped'
-            && migration.reason !== 'cooldown'
-            && migration.priorOwnershipRolledBack !== true) {
+        if (recordSkip && !confirm) {
             recordBootstrapAttempt(bootstrapEnv, { ok: false, reason }, options);
         }
         return {

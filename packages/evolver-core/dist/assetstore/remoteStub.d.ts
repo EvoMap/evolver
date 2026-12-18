@@ -25,6 +25,7 @@ export declare class RemoteStubProvider implements AssetStoreProvider {
 /** 内存传输桩(测试/本地演示用). */
 export declare class InMemoryTransport implements RemoteTransport {
     private readonly db;
+    private recentCandidates;
     listRecentRemote(kind: AssetKind, limit: number): Promise<AssetRecord[]>;
     putRemote(record: AssetRecord): Promise<{
         stored: boolean;
