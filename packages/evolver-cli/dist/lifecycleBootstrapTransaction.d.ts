@@ -47,7 +47,7 @@ export interface BootstrapCanonicalQuarantine {
     };
 }
 export interface BootstrapTransactionJournal {
-    schema: typeof BOOTSTRAP_JOURNAL_SCHEMA;
+    schema: typeof BOOTSTRAP_JOURNAL_SCHEMA | typeof coreBootstrap.LIFECYCLE_BOOTSTRAP_STALE_REMOVAL_JOURNAL_SCHEMA;
     transactionId: string;
     owner: util.FileLockOwnerRecord & {
         acquiredAt: string;
@@ -67,6 +67,16 @@ export interface BootstrapTransactionJournal {
     artifactsRestored?: boolean;
     activationStarted?: boolean;
     terminalAction?: 'remove_committed';
+    staleRemoval?: {
+        binding?: {
+            targetPath: string;
+            stateDir: string;
+        };
+        retireMigration?: true;
+        migrationReceipt?: coreBootstrap.DetachedMigrationReceipt;
+        cleanupReceipt?: coreBootstrap.ServiceMigrationCleanupReceipt;
+        readiness?: coreBootstrap.LifecycleBootstrapReadiness;
+    };
     lastError?: string;
     updatedAt: string;
 }
@@ -156,6 +166,7 @@ export declare function ensureBootstrapManualTransition(stateDir: string, source
     service: string;
 }, now?: number): coreBootstrap.LifecycleBootstrapManualTransition;
 export declare function removeBootstrapManualTransition(stateDir: string, transitionId: string): void;
+export declare function assertBootstrapRemovalJournalFits(journal: BootstrapTransactionJournal, deadlineMs: number, now?: number): void;
 export declare function writeBootstrapJournal(stateDir: string, journal: BootstrapTransactionJournal): void;
 export declare function removeBootstrapJournal(stateDir: string): void;
 export declare function parseBootstrapJournal(value: unknown): BootstrapTransactionJournal | undefined;

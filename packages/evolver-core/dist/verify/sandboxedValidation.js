@@ -26,6 +26,14 @@ export function privateRootIsolationAvailable() {
         return false;
     if (privateRootIsolationAvailableCache !== undefined)
         return privateRootIsolationAvailableCache;
+    // A cold runtime can miss its deadline under contention. Never relax isolation
+    // or retry a denial, failed cleanup, or ordinary non-zero exit.
+    const first = probePrivateRoot();
+    privateRootIsolationAvailableCache = first === 'timeout' ? probePrivateRoot() === true : first;
+    return privateRootIsolationAvailableCache;
+}
+function probePrivateRoot() {
+    let outcome = false;
     let probeRoot;
     const runtimeCleanups = [];
     try {
@@ -50,15 +58,17 @@ export function privateRootIsolationAvailable() {
         const supervise = "const {spawn}=require('node:child_process'); const child=spawn(process.argv[1],process.argv.slice(2),{stdio:['pipe','ignore','ignore']}); child.on('error',()=>process.exit(1)); child.on('close',code=>process.exit(code??1));";
         const outer = trustedValidationRuntime(supervise, [probe.cmd, ...probe.args]);
         runtimeCleanups.push(outer.cleanup);
-        privateRootIsolationAvailableCache = spawnSync(outer.cmd, outer.args, {
+        const result = spawnSync(outer.cmd, outer.args, {
             cwd: outer.cwd,
             env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', ...outer.env },
             timeout: 5_000,
             stdio: 'ignore',
-        }).status === 0;
+        });
+        outcome = result.error?.code === 'ETIMEDOUT'
+            ? 'timeout' : !result.error && result.status === 0;
     }
     catch {
-        privateRootIsolationAvailableCache = false;
+        outcome = false;
     }
     finally {
         for (const cleanup of runtimeCleanups) {
@@ -66,7 +76,7 @@ export function privateRootIsolationAvailable() {
                 cleanup();
             }
             catch {
-                privateRootIsolationAvailableCache = false;
+                outcome = false;
             }
         }
         if (probeRoot) {
@@ -74,11 +84,11 @@ export function privateRootIsolationAvailable() {
                 rmSync(probeRoot, { recursive: true, force: true });
             }
             catch {
-                privateRootIsolationAvailableCache = false;
+                outcome = false;
             }
         }
     }
-    return privateRootIsolationAvailableCache;
+    return outcome;
 }
 export function readOnlyFilesystemIsolationAvailable() {
     if (process.platform !== 'linux')

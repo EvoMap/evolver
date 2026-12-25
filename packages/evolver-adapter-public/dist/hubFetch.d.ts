@@ -177,6 +177,8 @@ type RawFetch = (url: string, init: Record<string, unknown>) => Promise<HubFetch
 export declare function _setFetchImplForTest(fn?: RawFetch): void;
 /** Test seam: reset the one-time insecure-warning latch. */
 export declare function _resetInsecureWarningForTest(): void;
+/** Build a production Hub fetch transport bound to a specific env snapshot (e.g., after loading EVOLVER_ENV_FILE or phub-active.env). */
+export declare function createHubFetchLike(env: Record<string, string | undefined>): FetchLike;
 /** Default production transport: secure mode = https guard + forced TLS dispatcher; escape-hatch mode = skip both (local dev). */
 export declare const globalFetchLike: FetchLike;
 export {};

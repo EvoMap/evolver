@@ -413,10 +413,10 @@ export function materialHasRuntimeSessionSnapshot(material) {
 export function materialSourceAvailable(material) {
     return existsSync(material.sourcePath);
 }
-export function runtimeSessionSourcesForMaterialDetails(material, readSource, nativeSessionHome) {
+export function runtimeSessionSourcesForMaterialDetails(material, readSource, nativeSessionHome, env) {
     let sourceError;
     try {
-        const liveSources = parseRuntimeSessionSources(material.sourcePath, readSource, nativeSessionHome);
+        const liveSources = parseRuntimeSessionSources(material.sourcePath, readSource, nativeSessionHome, env);
         const sourcesWithTurns = liveSources.filter((source) => source.turns.length > 0);
         if (sourcesWithTurns.length > 0)
             return { sources: sourcesWithTurns, liveSources };
@@ -436,6 +436,6 @@ export function runtimeSessionSourcesForMaterialDetails(material, readSource, na
         throw sourceError;
     return { sources: [] };
 }
-export function runtimeSessionSourcesForMaterial(material, readSource, nativeSessionHome) {
-    return runtimeSessionSourcesForMaterialDetails(material, readSource, nativeSessionHome).sources;
+export function runtimeSessionSourcesForMaterial(material, readSource, nativeSessionHome, env) {
+    return runtimeSessionSourcesForMaterialDetails(material, readSource, nativeSessionHome, env).sources;
 }

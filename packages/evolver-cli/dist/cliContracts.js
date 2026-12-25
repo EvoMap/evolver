@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { inspect, format } from 'node:util';
 import { assetrepair, assetstore, events, hub, wire, algo, verify, reference } from '@evomap/evolver-core';
 import { hasReferenceEvidenceMode, validateReferencePublishBundle, validReferenceReceipt } from './referencePublish.js';
-import { AuthError, HubClientError, HubFetch, HubUnreachableError, connectPublicHub, gepEnvelope, globalFetchLike, isHubDryRunEnabled, resolveHubUrl, } from '@evomap/evolver-adapter-public';
+import { AuthError, HubClientError, HubFetch, HubUnreachableError, connectPublicHub, createHubFetchLike, gepEnvelope, isHubDryRunEnabled, resolveHubUrl, } from '@evomap/evolver-adapter-public';
 import { loadEnvFileFromEnv, proxyClientFromEnv } from '@evomap/evolver-mcp';
 import { persistNodeSecretVersion, persistRecipeNodeId, persistRotatedNodeSecret, resolvePublicHubCredentials, } from './publicHubCredentials.js';
 import { storeRepairedAsset } from './repairedAssetStore.js';
@@ -704,22 +704,19 @@ async function assessPublishGeneEvidence(original, deps) {
     if (!geneId)
         return null;
     const geneIds = new Set([businessId, assetId].filter((id) => Boolean(id)));
-    const hasBundleSeed = hasVerifiedSuccessfulBundleCapsule(original, geneIds);
+    let provenance;
+    try {
+        const dir = deps.assetStore ? storeBaseDir(deps.assetStore, deps) : contractAssetsDir(deps);
+        provenance = new assetstore.ProvenanceStore(dir).snapshot();
+    }
+    catch {
+        // Without the trust ledger a revoked seed cannot be distinguished from a new local one.
+        return { eligible: false, source: 'none' };
+    }
+    const hasBundleSeed = hasVerifiedSuccessfulBundleCapsule(original, geneIds, provenance);
     try {
         const store = deps.assetStore ?? new assetstore.LocalJsonlProvider(contractAssetsDir(deps));
-        const primary = await algo.assessGenePublishEvidence(store, geneId);
-        // Capsules key their `gene` link by the gene's business id in production;
-        // some stores (and legacy fixtures) key it by asset_id. Mixed histories can
-        // contain failures under the business id and a success under asset_id, so
-        // both aliases must contribute to the gate rather than only falling back
-        // when the primary alias has no rows at all.
-        const byAssetId = assetId && assetId !== geneId
-            ? await algo.assessGenePublishEvidence(store, assetId)
-            : undefined;
-        const localEvidence = {
-            success: primary.success + (byAssetId?.success ?? 0),
-            inert: primary.inert + (byAssetId?.inert ?? 0),
-        };
+        const localEvidence = await assetstore.aggregateLearningHistory(store, geneId, undefined, [...geneIds], provenance);
         if (algo.isGenePublishEligible(localEvidence))
             return { eligible: true, source: 'local_history' };
         if (hasBundleSeed)
@@ -743,9 +740,10 @@ async function assessPublishGeneEvidence(original, deps) {
  * 失败或缺少成功 outcome 的 Capsule 不会解锁 quality gate。该证据只用于
  * 本地预检，Hub 仍然负责最终质量判定和持久化。
  */
-function hasVerifiedSuccessfulBundleCapsule(original, geneIds) {
+function hasVerifiedSuccessfulBundleCapsule(original, geneIds, provenance) {
     const capsule = original.find((asset) => (asset.type === 'Capsule' && geneIds.has(stringField(asset, 'gene') ?? '')));
-    if (!capsule || !wire.validateWireDeep(capsule).ok || !wire.verifyAssetId(capsule)) {
+    if (!capsule || provenance.get(capsule.asset_id)?.trusted === false
+        || !wire.validateWireDeep(capsule).ok || !wire.verifyAssetId(capsule)) {
         return false;
     }
     return stringField(asRecord(capsule['outcome']), 'status') === 'success';
@@ -1219,15 +1217,16 @@ function connectDefaultPublicTransport(env, opts, resolveProxy) {
     const credentials = resolvePublicHubCredentials(env, { preferOAuthOverAmbientLegacy: true });
     let sender = credentials.senderId;
     const senderId = () => sender;
+    const fetchFn = createHubFetchLike(env);
     const connected = credentials.nodeSecret
         ? connectPublicHub({
             hubUrl, authMode: 'legacy', evomapDir: credentials.evomapDir, nodeSecret: credentials.nodeSecret,
             ...(credentials.nodeSecretVersion !== undefined ? { nodeSecretVersion: credentials.nodeSecretVersion } : {}),
-            senderId,
+            senderId, fetchFn, env,
             onNodeSecretRotated: (secret, version) => persistRotatedNodeSecret(secret, version, sender, env, credentials.rotatePersistDir),
             onNodeSecretVersionUpdated: (version) => persistNodeSecretVersion(version, env, credentials.rotatePersistDir),
         })
-        : connectPublicHub({ hubUrl, authMode: 'oauth', evomapDir: credentials.evomapDir, senderId });
+        : connectPublicHub({ hubUrl, authMode: 'oauth', evomapDir: credentials.evomapDir, senderId, fetchFn, env });
     const ensureIdentity = bestEffortEnsurePublishIdentity({
         hello: () => connected.hub.hello({ rotate: false, evolverVersion: getCliVersion(), preserveCredentials: true }),
         env,
@@ -1235,7 +1234,7 @@ function connectDefaultPublicTransport(env, opts, resolveProxy) {
         getSender: senderId,
         setSender: (nodeId) => { sender = nodeId; },
     });
-    const http = new HubFetch({ baseUrl: hubUrl, auth: connected.auth, fetchFn: globalFetchLike, senderId });
+    const http = new HubFetch({ baseUrl: hubUrl, auth: connected.auth, fetchFn, senderId, env });
     const call = (path, messageType, bundle) => callDefaultPublicEndpoint(http, ensureIdentity, path, messageType, bundle);
     return {
         fetchAssetById: async (assetId) => {

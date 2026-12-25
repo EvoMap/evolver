@@ -9,7 +9,7 @@ import { bootstrap as coreBootstrap, events as coreEvents, util as coreUtil } fr
 import { activateAutoexecCompanion, autoexecCompanionActions, } from './lifecycleAutoexecCompanion.js';
 import { protectedAuditInstallReport, } from './protectedAuditStatus.js';
 import { expandHomePath, loadEnvFile, loadEnvFileFromEnv, parseEnvFile } from '@evomap/evolver-mcp';
-import { acquireBootstrapOwnerLock, acquireBootstrapReadinessLock, adoptLegacyBootstrapMarker, applyBootstrapCanonicalQuarantine, assertTrustedArtifactParent, assertActiveBootstrapRegistrationIntentToken, assertPlannedArtifactsAbsent, assertBootstrapTransactionClaimsAbsent, bootstrapArtifactClaimPath, bootstrapArtifactContentIdentityForFile, bootstrapArtifactIdentityForBytes, bootstrapJournalPath, bootstrapJournalFromMarker, bootstrapJournalManagerArtifactPath, bootstrapMarkerPath, bootstrapReadinessPath, captureBootstrapArtifactIdentities, createLegacyBootstrapRemovalJournal, createBootstrapJournal, ensureBootstrapManualTransition, finalizeBootstrapCanonicalQuarantine, planBootstrapCanonicalQuarantine, readBootstrapJournal, readBootstrapArtifactFile, readLegacyBootstrapMarker, readBootstrapManualTransition, readBootstrapMarker, readBootstrapReadiness, recordPublishedBootstrapArtifact, removeBootstrapJournal, removeBootstrapManualTransition, removeBootstrapReadiness, removeDurableFile, removeOwnedBootstrapArtifacts, restoreBootstrapCanonicalQuarantine, sameDurableFile, updateBootstrapJournal, writeBootstrapJournal, writeDurableBytesExclusive, writeDurableJsonExclusive, writeDurableTextExclusive, LEGACY_BOOTSTRAP_REMOVAL_OPERATION, } from './lifecycleBootstrapTransaction.js';
+import { acquireBootstrapOwnerLock, acquireBootstrapReadinessLock, adoptLegacyBootstrapMarker, applyBootstrapCanonicalQuarantine, assertTrustedArtifactParent, assertActiveBootstrapRegistrationIntentToken, assertBootstrapRemovalJournalFits, assertPlannedArtifactsAbsent, assertBootstrapTransactionClaimsAbsent, bootstrapArtifactClaimPath, bootstrapArtifactContentIdentityForFile, bootstrapArtifactIdentityForBytes, bootstrapJournalPath, bootstrapJournalFromMarker, bootstrapJournalManagerArtifactPath, bootstrapMarkerPath, bootstrapReadinessPath, captureBootstrapArtifactIdentities, createLegacyBootstrapRemovalJournal, createBootstrapJournal, ensureBootstrapManualTransition, finalizeBootstrapCanonicalQuarantine, planBootstrapCanonicalQuarantine, readBootstrapJournal, readBootstrapArtifactFile, readLegacyBootstrapMarker, readBootstrapManualTransition, readBootstrapMarker, readBootstrapReadiness, recordPublishedBootstrapArtifact, removeBootstrapJournal, removeBootstrapManualTransition, removeBootstrapReadiness, removeDurableFile, removeOwnedBootstrapArtifacts, restoreBootstrapCanonicalQuarantine, sameDurableFile, updateBootstrapJournal, writeBootstrapJournal, writeDurableBytesExclusive, writeDurableJsonExclusive, writeDurableTextExclusive, LEGACY_BOOTSTRAP_REMOVAL_OPERATION, } from './lifecycleBootstrapTransaction.js';
 import { cleanupLegacyWindowsDaemonTasks, legacyTaskProbeSkipped, restoreLegacyTaskPreimage, sweepLegacyWindowsDaemonTasksAfterBootstrap, LEGACY_TASK_SKIP_ENV, } from './windowsLegacyTaskCleanup.js';
 const requireFromHere = createRequire(import.meta.url);
 const DEFAULT_DAEMON_NAME = 'evolver-proxy';
@@ -294,8 +294,11 @@ async function runLifecycleCommandInner(argv, deps) {
                     });
                     assertOwner();
                     readinessLock = acquireBootstrapReadinessLock(stateDir);
-                    if (readBootstrapJournal(stateDir)) {
-                        throw new Error('install-service refused while first-run bootstrap recovery is pending; run lifecycle bootstrap before replacing the service');
+                    const pending = readBootstrapJournal(stateDir);
+                    if (pending) {
+                        throw new Error(pending.staleRemoval
+                            ? `install-service refused until stale removal completes; rerun lifecycle remove-service --target=${pending.target}`
+                            : 'install-service refused while first-run bootstrap recovery is pending; run lifecycle bootstrap before replacing the service');
                     }
                     let marker;
                     let legacyMarker;
@@ -482,7 +485,8 @@ export async function maybeAutoRestartProxyForSessionStart(env = process.env, ar
     stderr?.(`[evolver-session-start] proxy daemon unhealthy (${status.reason ?? 'unknown'}); attempted background restart (PID ${child.pid}).\n`);
 }
 export async function startLifecycle(paths, env = process.env) {
-    loadEnvFileFromEnv(env);
+    const childBaseEnv = { ...env };
+    const loadedEnv = loadEnvFileFromEnv(env);
     mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
     mkdirSync(paths.logDir, { recursive: true, mode: 0o700 });
     const current = await lifecycleStatus(paths, env);
@@ -503,7 +507,7 @@ export async function startLifecycle(paths, env = process.env) {
         cwd,
         detached: true,
         stdio: ['ignore', out, err],
-        env: oneShotChildEnv(env),
+        env: oneShotChildEnv(loadedEnv.source === 'phub_active' ? childBaseEnv : env),
         windowsHide: true,
     });
     child.once('error', (err) => {
@@ -1530,7 +1534,7 @@ function sameLifecyclePath(left, right, target) {
 function canonicalLifecycleBindingPath(value, target, label) {
     return canonicalLegacyPath(value, target, label);
 }
-function exactMarkerArtifactReceipt(artifacts, path, target) {
+function exactMarkerArtifactReceipt(artifacts, path, target, allowMissing) {
     const canonical = canonicalLifecycleBindingPath(path, target, 'self-update controller');
     const matches = artifacts.filter((artifact) => sameLifecyclePath(artifact.path, canonical, target));
     if (matches.length !== 1) {
@@ -1540,12 +1544,17 @@ function exactMarkerArtifactReceipt(artifacts, path, target) {
     if (!expected.device || !expected.inode) {
         throw new Error('committed lifecycle recovery controller has no exact durable identity');
     }
+    if (allowMissing && !filesystemEntryExists(canonical)) {
+        assertTrustedArtifactParent(canonical, process.platform, process.getuid?.());
+        return true;
+    }
     const actual = readBootstrapArtifactFile(canonical, undefined, { role: 'owned' }).identity;
     if (actual.size !== expected.size
         || actual.sha256 !== expected.sha256
         || !sameDurableFile(expected, actual)) {
         throw new Error('committed lifecycle recovery controller changed after its receipt');
     }
+    return false;
 }
 function unixManagerSelfUpdateBinding(input) {
     const source = input.bytes.toString('utf8');
@@ -1592,8 +1601,8 @@ function unixManagerSelfUpdateBinding(input) {
         || managerArguments[2] !== '--evolver-unix-recovery-controller') {
         throw new Error('committed lifecycle manager does not invoke its exact recovery controller');
     }
-    exactMarkerArtifactReceipt(input.artifacts, expectedController, input.target);
-    return { targetPath: canonicalTarget, stateDir: canonicalStateDir };
+    const controllerMissing = exactMarkerArtifactReceipt(input.artifacts, expectedController, input.target, input.allowMissingController === true);
+    return { targetPath: canonicalTarget, stateDir: canonicalStateDir, controllerMissing };
 }
 function windowsManagerSelfUpdateBinding(input) {
     const journal = {
@@ -1634,8 +1643,8 @@ function windowsManagerSelfUpdateBinding(input) {
     if (!sameLifecyclePath(parsed.controllerExecutable, expectedController, 'windows')) {
         throw new Error('committed Windows lifecycle manager does not invoke its exact recovery controller');
     }
-    exactMarkerArtifactReceipt(input.artifacts, expectedController, 'windows');
-    return { targetPath, stateDir: selfUpdateStateDir };
+    const controllerMissing = exactMarkerArtifactReceipt(input.artifacts, expectedController, 'windows', input.allowMissingController === true);
+    return { targetPath, stateDir: selfUpdateStateDir, controllerMissing };
 }
 function managerSelfUpdateBinding(input) {
     return input.target === 'windows'
@@ -1713,13 +1722,39 @@ function readLegacyLifecycleSelfUpdateSnapshot(input) {
         ...(managerState ? { managerState } : {}),
     };
 }
+function readDetachedRemovalSnapshot(stateDir, pending) {
+    if (!pending.staleRemoval || pending.managerDetached !== true)
+        return undefined;
+    const managerPath = bootstrapJournalManagerArtifactPath(pending);
+    if (filesystemEntryExists(managerPath))
+        return undefined;
+    assertTrustedArtifactParent(managerPath, process.platform, process.getuid?.());
+    const marker = readBootstrapMarker(stateDir);
+    if (marker)
+        assertBootstrapMarkerMatchesJournal(marker, pending);
+    else if (pending.artifactsRestored !== true) {
+        throw new Error('stale removal lost its committed marker before artifact cleanup completed');
+    }
+    return {
+        kind: 'detached-removal',
+        journal: pending,
+        ...(marker ? { marker } : {}),
+        ...(pending.staleRemoval.binding ? { binding: pending.staleRemoval.binding } : {}),
+    };
+}
 function readCommittedLifecycleSelfUpdateSnapshot(input) {
     if (input.action === 'remove-service') {
         const pending = readBootstrapJournal(input.stateDir);
-        if (pending?.terminalAction === 'remove_committed'
-            && pending.managerDetached === true
-            && pending.artifactsRestored === true) {
-            return { kind: 'absent' };
+        if (pending?.terminalAction === 'remove_committed') {
+            if (pending.target !== input.target) {
+                throw new Error('remove-service target does not match the pending committed removal');
+            }
+            const detached = readDetachedRemovalSnapshot(input.stateDir, pending);
+            if (detached)
+                return detached;
+            if (pending.managerDetached === true && pending.artifactsRestored === true) {
+                return { kind: 'absent' };
+            }
         }
     }
     const markerPath = bootstrapMarkerPath(input.stateDir);
@@ -1773,6 +1808,7 @@ function readCommittedLifecycleSelfUpdateSnapshot(input) {
         artifacts: marker.artifacts,
         managerArtifactPath: marker.managerArtifactPath,
         bytes: managerArtifact,
+        allowMissingController: input.action === 'remove-service' && bindingKind === 'transaction',
     });
     return { kind: 'current', marker, ...(binding ? { binding } : {}) };
 }
@@ -1790,8 +1826,13 @@ function sameCommittedLifecycleSelfUpdateSnapshot(left, right) {
     }
     if (left.kind === 'invalid' || right.kind === 'invalid')
         return false;
+    if (left.kind === 'detached-removal' && right.kind === 'detached-removal') {
+        return JSON.stringify(left.journal) === JSON.stringify(right.journal)
+            && JSON.stringify(left.marker) === JSON.stringify(right.marker);
+    }
     const sameBinding = left.binding?.targetPath === right.binding?.targetPath
-        && left.binding?.stateDir === right.binding?.stateDir;
+        && left.binding?.stateDir === right.binding?.stateDir
+        && left.binding?.controllerMissing === right.binding?.controllerMissing;
     if (!sameBinding)
         return false;
     if (left.kind === 'current' && right.kind === 'current') {
@@ -1821,9 +1862,9 @@ function configuredLifecycleSelfUpdateBindings(input, committed) {
                 : pathApi.join(pathApi.dirname(canonicalConfiguredTarget), '.evolver-update'),
         }
         : undefined;
-    const committedBinding = committed.kind === 'current' || committed.kind === 'legacy'
-        ? committed.binding
-        : undefined;
+    const committedBinding = committed.kind === 'absent' || committed.kind === 'invalid'
+        ? undefined
+        : committed.binding;
     if (committedBinding) {
         const targetMismatch = canonicalConfiguredTarget !== undefined
             && !sameLifecyclePath(canonicalConfiguredTarget, committedBinding.targetPath, input.target);
@@ -1841,7 +1882,7 @@ function configuredLifecycleSelfUpdateBindings(input, committed) {
             ? 'configured self-update target does not match the committed lifecycle manager'
             : 'configured self-update state directory does not match the committed lifecycle manager');
     }
-    if (committed.kind === 'current' || committed.kind === 'legacy') {
+    if (committed.kind === 'current' || committed.kind === 'legacy' || committed.kind === 'detached-removal') {
         if (!configuredTarget && !configuredStateDir)
             return [];
         if (input.action !== 'bootstrap' || !configuredBinding) {
@@ -1903,6 +1944,10 @@ async function assertNoActiveDurableSelfUpdateRecovery(input) {
         throw new Error('committed lifecycle self-update authority changed during inspection');
     }
     input.ownerLock.assertOwned();
+    if (committed.kind === 'current' && (committed.marker.managerBindingKind ?? 'transaction') === 'transaction') {
+        return committed.binding;
+    }
+    return undefined;
 }
 async function installService(target, flags, env, argv1, loadUnixRecoveryController = () => import('@evomap/evolver-proxy'), options = {}) {
     const dryRun = flags['dry-run'] === true;
@@ -2475,7 +2520,9 @@ async function bootstrapService(flags, env, argv1, deps, loadUnixRecoveryControl
             }
             const recovered = recoverBootstrapTransaction(stateDir, ownerRun, uid, now, deadlineMs, assertOwner);
             if (recovered.status === 'remove-completed') {
-                throw new BootstrapRolledBackError(`manual service removal completed; run lifecycle install-service --target=${recovered.target} explicitly before automatic bootstrap can resume`);
+                throw new BootstrapRolledBackError(recovered.staleRemoval
+                    ? `stale service removal awaits migration recovery; rerun lifecycle remove-service --target=${recovered.target}`
+                    : `manual service removal completed; run lifecycle install-service --target=${recovered.target} explicitly before automatic bootstrap can resume`);
             }
             const manualTransition = readBootstrapManualTransition(stateDir);
             if (manualTransition) {
@@ -3764,6 +3811,8 @@ function recoverBootstrapTransaction(stateDir, run, uid, now, deadlineMs, assert
         const marker = readBootstrapMarker(stateDir);
         if (marker)
             assertBootstrapMarkerMatchesJournal(marker, journal);
+        if (journal.stage === 'rollback_pending')
+            assertBootstrapRemovalJournalFits(journal, deadlineMs, now());
         assertOwner();
         ensureBootstrapManualTransition(stateDir, journal, now());
         if (journal.stage === 'rolled_back') {
@@ -3779,8 +3828,10 @@ function recoverBootstrapTransaction(stateDir, run, uid, now, deadlineMs, assert
             beforeMove: () => assertOwner(),
             afterMove: () => assertOwner(),
         });
-        assertOwner();
-        removeBootstrapJournal(stateDir);
+        if (!journal.staleRemoval) {
+            assertOwner();
+            removeBootstrapJournal(stateDir);
+        }
         return {
             status: 'remove-completed',
             transactionId: journal.transactionId,
@@ -3788,6 +3839,7 @@ function recoverBootstrapTransaction(stateDir, run, uid, now, deadlineMs, assert
             service: journal.service,
             files: journal.artifacts.map((artifact) => artifact.path),
             preservedFiles: (journal.preservedArtifacts ?? []).map((artifact) => artifact.path),
+            ...(journal.staleRemoval ? { staleRemoval: true } : {}),
         };
     }
     if (journal.stage === 'prepared' || journal.stage === 'rolled_back') {
@@ -4862,6 +4914,73 @@ function rollbackBootstrapTransaction(stateDir, initialJournal, run, uid, now, d
     }
 }
 const STALE_SERVICE_NEXT_STEP = 'stale service reclaimed; run evolver lifecycle start to reinstall the standalone binary and service';
+function completedStaleRemoval(stateDir, transactionId) {
+    const completed = readBootstrapJournal(stateDir);
+    if (!completed?.staleRemoval || completed.transactionId !== transactionId
+        || completed.terminalAction !== 'remove_committed' || completed.stage !== 'rolled_back'
+        || completed.managerDetached !== true || completed.artifactsRestored !== true
+        || filesystemEntryExists(bootstrapMarkerPath(stateDir))
+        || filesystemEntryExists(bootstrapReadinessPath(stateDir))) {
+        throw new Error('stale lifecycle removal has no complete durable cleanup evidence');
+    }
+    return { completed, receipt: completed.staleRemoval };
+}
+async function reclaimCapturedMigration(stateDir, targetPath, ipcUrl, cleanupReceipt, cleanup, assertDetached) {
+    // The controller disappeared, but the standalone binary still belongs
+    // to the user. Only reclaim the journal and attempt captured at detach.
+    if (cleanup) {
+        if (cleanup.targetPath !== targetPath
+            || cleanup.receipt.afterAttempt !== cleanupReceipt.afterAttempt
+            || (cleanup.receipt.snapshot !== cleanupReceipt.snapshot
+                && cleanup.receipt.snapshot !== cleanupReceipt.afterAttempt)) {
+            throw new Error('detached_migration_generation_changed');
+        }
+        await cleanup.reclaim(assertDetached, ipcUrl);
+    }
+    else if (filesystemEntryExists(join(stateDir, 'migration.json'))
+        || filesystemEntryExists(join(stateDir, 'bootstrap-attempt.json'))) {
+        throw new Error('detached_migration_generation_changed');
+    }
+}
+async function finalizeStaleBootstrapRemoval(stateDir, transactionId, env, deps, assertOwner, assertManagerAbsent, cleanup) {
+    assertOwner();
+    const { completed, receipt } = completedStaleRemoval(stateDir, transactionId);
+    const transition = ensureBootstrapManualTransition(stateDir, completed, (deps.now ?? Date.now)());
+    const { binding, retireMigration, readiness, cleanupReceipt } = receipt;
+    const assertRemovalCurrent = (verifyManager) => {
+        if (verifyManager) {
+            assertManagerAbsent();
+            if (readiness && inspectBootstrapReadinessProcessAttestations(readiness, deps)
+                .some((status) => status !== 'dead' && status !== 'pid_reused')) {
+                throw new Error('stale lifecycle removal cannot prove the attested proxy and supervisor have exited');
+            }
+        }
+        assertOwner();
+        if (filesystemEntryExists(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_READINESS_LOCK_FILE))) {
+            throw new Error('remove-service cannot retire a migration with a current lifecycle owner');
+        }
+        const current = readBootstrapJournal(stateDir);
+        if (JSON.stringify(current) !== JSON.stringify(completed)
+            || JSON.stringify(readBootstrapManualTransition(stateDir)) !== JSON.stringify(transition)
+            || filesystemEntryExists(bootstrapMarkerPath(stateDir))
+            || filesystemEntryExists(bootstrapReadinessPath(stateDir))) {
+            throw new Error('stale lifecycle removal changed during migration recovery');
+        }
+    };
+    if (cleanupReceipt && binding && readiness) {
+        await reclaimCapturedMigration(stateDir, binding.targetPath, readiness.ipcUrl, cleanupReceipt, cleanup, () => assertRemovalCurrent(true));
+    }
+    else if (retireMigration && binding && readiness) {
+        const finalize = deps.finalizeDetachedMigration
+            ?? (await import('@evomap/evolver-proxy')).finalizeDetachedStandaloneMigration;
+        assertRemovalCurrent();
+        await finalize({ ...env, EVOLVER_LIFECYCLE_STATE_DIR: stateDir }, binding.targetPath, assertRemovalCurrent, readiness.ipcUrl, receipt.migrationReceipt ?? null);
+    }
+    assertRemovalCurrent(true);
+    removeBootstrapManualTransition(stateDir, transition.transitionId);
+    assertOwner();
+    removeBootstrapJournal(stateDir);
+}
 async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnixRecoveryController, installFlags) {
     const stateDir = lifecyclePaths(env).stateDir;
     const markerPath = bootstrapMarkerPath(stateDir);
@@ -4979,11 +5098,14 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
     const ownerLock = acquireBootstrapOwnerLock(stateDir, deps.lock ?? { maxTries: 1_200, waitMs: 100 });
     const assertOwner = () => ownerLock.assertOwned();
     const ownerRun = ownerGuardedServiceRun(run, assertOwner);
+    const assertManagerAbsent = () => {
+        requireBootstrapManagerState(probeBootstrapManagerState(target, ownerRun, uid, commandTimeout(deadlineMs, now, 0)), ['absent'], 'verify manager is absent before completing stale removal');
+    };
     let operationError;
     let operationFailed = false;
     let outcome;
     try {
-        await assertNoActiveDurableSelfUpdateRecovery({
+        const binding = await assertNoActiveDurableSelfUpdateRecovery({
             action: 'remove-service',
             target,
             stateDir,
@@ -4993,17 +5115,27 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
             deps,
         });
         assertOwner();
+        const reclaimMigration = filesystemEntryExists(join(stateDir, 'migration.json'))
+            ? (await import('@evomap/evolver-proxy')).captureServiceMigrationCleanup(stateDir, env, () => readBootstrapReadiness(stateDir)?.ipcUrl
+                ?? readProxySettings(lifecyclePaths(env).settingsFile, { throwReadError: true }).url)
+            : undefined;
+        assertOwner();
         const recovered = recoverBootstrapTransaction(stateDir, ownerRun, uid, now, deadlineMs, assertOwner);
+        let handledStaleRemoval = false;
         if (recovered.status === 'remove-completed') {
             if (recovered.target !== target) {
                 throw new Error(`remove-service target ${target} does not match recovered removal target ${recovered.target}`);
+            }
+            if (recovered.staleRemoval) {
+                await finalizeStaleBootstrapRemoval(stateDir, recovered.transactionId, env, deps, assertOwner, assertManagerAbsent, reclaimMigration);
+                handledStaleRemoval = true;
             }
             outcome = {
                 status: 'removed',
                 files: recovered.files,
                 preservedFiles: recovered.preservedFiles,
                 service: recovered.service,
-                actions: [],
+                actions: recovered.staleRemoval ? [STALE_SERVICE_NEXT_STEP] : [],
             };
         }
         let marker;
@@ -5055,6 +5187,32 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
             const missingFiles = journal.artifacts
                 .filter((artifact) => !filesystemEntryExists(artifact.path))
                 .map((artifact) => artifact.path);
+            const missingMigrationTarget = binding && !filesystemEntryExists(binding.targetPath)
+                ? binding.targetPath
+                : undefined;
+            if (missingMigrationTarget) {
+                if (!readiness)
+                    throw new Error('remove-service cannot prove the missing standalone target IPC endpoint without committed readiness');
+                assertTrustedArtifactParent(missingMigrationTarget, process.platform, uid);
+                missingFiles.push(missingMigrationTarget);
+            }
+            const migrationReceipt = missingMigrationTarget
+                ? await (await import('@evomap/evolver-proxy')).prepareDetachedStandaloneMigration(stateDir, missingMigrationTarget, assertOwner)
+                : undefined;
+            const cleanupReceipt = missingFiles.length > 0 && !missingMigrationTarget && binding
+                && reclaimMigration?.targetPath === binding.targetPath
+                ? reclaimMigration.receipt : undefined;
+            if (cleanupReceipt && !readiness) {
+                throw new Error('remove-service cannot verify migration process exit without committed readiness');
+            }
+            const staleRemoval = missingFiles.length === 0
+                ? undefined
+                : {
+                    ...(binding ? { binding: { targetPath: binding.targetPath, stateDir: binding.stateDir } } : {}),
+                    ...(migrationReceipt ? { retireMigration: true, migrationReceipt } : {}),
+                    ...(cleanupReceipt ? { cleanupReceipt } : {}),
+                    ...((missingMigrationTarget || cleanupReceipt) && readiness ? { readiness } : {}),
+                };
             const managerState = probeBootstrapManagerState(target, ownerRun, uid, commandTimeout(deadlineMs, now, BOOTSTRAP_ROLLBACK_RESERVE_MS));
             if (managerState === 'unavailable' || managerState === 'inconclusive') {
                 throw new Error(`remove-service cannot prove the committed manager state: ${managerState}`);
@@ -5062,20 +5220,22 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
             if (managerState !== 'absent') {
                 assertBootstrapManagerBinding(journal, ownerRun, uid, commandTimeout(deadlineMs, now, BOOTSTRAP_ROLLBACK_RESERVE_MS), false, false, managerState === 'disabled');
             }
-            assertOwner();
-            const transition = ensureBootstrapManualTransition(stateDir, marker, now());
             journal = updateBootstrapJournal(journal, {
                 stage: 'rollback_pending',
                 terminalAction: 'remove_committed',
+                ...(staleRemoval ? { staleRemoval } : {}),
                 deadlineMs,
                 lastError: 'operator requested committed bootstrap service removal',
             }, now());
+            assertBootstrapRemovalJournalFits(journal, deadlineMs, now());
+            assertOwner();
+            ensureBootstrapManualTransition(stateDir, marker, now());
             assertOwner();
             writeBootstrapJournal(stateDir, journal);
-            rollbackBootstrapTransaction(stateDir, journal, ownerRun, uid, now, deadlineMs, true, false, assertOwner);
-            if (missingFiles.length > 0) {
-                assertOwner();
-                removeBootstrapManualTransition(stateDir, transition.transitionId);
+            rollbackBootstrapTransaction(stateDir, journal, ownerRun, uid, now, deadlineMs, true, staleRemoval !== undefined, assertOwner);
+            if (staleRemoval) {
+                await finalizeStaleBootstrapRemoval(stateDir, journal.transactionId, env, deps, assertOwner, assertManagerAbsent, reclaimMigration);
+                handledStaleRemoval = true;
             }
             outcome = {
                 status: 'removed',
@@ -5095,9 +5255,23 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
                     : {}),
             };
         }
-        if (outcome.status === 'removed' || outcome.status === 'already-removed') {
+        // Stale removal settled its generation under the migration lock. A second
+        // unguarded cleanup could consume a later owner's journal or attempt.
+        if (!handledStaleRemoval && (outcome.status === 'removed' || outcome.status === 'already-removed')) {
             assertOwner();
-            reclaimMigrationRecordsOnServiceRemoval(stateDir);
+            if (reclaimMigration) {
+                await reclaimMigration.reclaim(() => {
+                    assertManagerAbsent();
+                    assertOwner();
+                    if ([bootstrapMarkerPath(stateDir), bootstrapReadinessPath(stateDir), bootstrapJournalPath(stateDir),
+                        join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_READINESS_LOCK_FILE)].some(filesystemEntryExists)) {
+                        throw new Error('remove-service cannot retire a migration with a current lifecycle owner');
+                    }
+                });
+            }
+            else {
+                reclaimLegacyMigrationRecords(stateDir);
+            }
         }
     }
     catch (error) {
@@ -5122,7 +5296,12 @@ async function removeBootstrapService(target, dryRun, env, deps, argv1, loadUnix
         throw new Error('remove-service completed without an outcome');
     return outcome;
 }
-function reclaimMigrationRecordsOnServiceRemoval(stateDir) {
+// With no committed service left, only legacy diagnostics lack generation data.
+function hasMigrationGeneration(record) {
+    return ['schemaVersion', 'intentId', 'targetIdentity', 'installOwnership', 'attemptedAt']
+        .some(key => Object.hasOwn(record, key));
+}
+function reclaimLegacyMigrationRecords(stateDir) {
     const removeIfMatched = (file, shouldRemove) => {
         const filePath = join(stateDir, file);
         try {
@@ -5131,6 +5310,7 @@ function reclaimMigrationRecordsOnServiceRemoval(stateDir) {
                 return;
             const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
             if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                && !hasMigrationGeneration(parsed)
                 && shouldRemove(parsed)) {
                 rmSync(filePath, { force: true });
             }

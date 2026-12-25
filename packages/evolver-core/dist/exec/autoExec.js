@@ -285,7 +285,8 @@ export async function runAutoExecTask(deps, rawTask, safety) {
         const message = error instanceof Error ? error.message : String(error);
         console.warn(`[ExplicitSignals] Failed to consume pending signals (non-fatal): ${message}`);
     }
-    let seededStrategyGeneId;
+    // #308: a task strategy is mandatory unless the task explicitly selects a different Gene.
+    let seededStrategyAssetId;
     if (task.strategy && task.strategy.length > 0) {
         const gi = intakeGene({
             category: 'repair', signals_match: cycleSignals, strategy: [...task.strategy],
@@ -294,9 +295,13 @@ export async function runAutoExecTask(deps, rawTask, safety) {
             // run/evolve), not a skill/session transcription → `evolved` per V1 #302 classifyProvenance.
             generation_meta: { source: 'evolved' },
         });
-        if (gi.ok && gi.gene) {
-            await deps.store.put(gi.gene);
-            seededStrategyGeneId = cleanForcedGeneId(gi.gene.id);
+        if (!gi.ok || !gi.gene) {
+            return { taskId: task.id, status: 'refused', reason: `invalid task strategy: ${gi.errors.join('; ')}` };
+        }
+        await deps.store.put(gi.gene);
+        // Signal-derived logical ids collide across strategies.
+        if (!task.forcedGeneId || task.forcedGeneId === gi.gene.id || task.forcedGeneId === gi.gene.asset_id) {
+            seededStrategyAssetId = gi.gene.asset_id;
         }
     }
     // Reuse-before-solve (#110): if the seam is wired, resolve hub candidates BEFORE the cycle so they compete
@@ -366,6 +371,7 @@ export async function runAutoExecTask(deps, rawTask, safety) {
     };
     let resolvedSelectedGene;
     const safeExecute = makeSafeExecute(task.repo, deps.store, safety, {
+        requiredStrategyAssetId: seededStrategyAssetId,
         onResolvedGene: selected => {
             resolvedSelectedGene = undefined;
             try {
@@ -492,12 +498,6 @@ export async function runAutoExecTask(deps, rawTask, safety) {
         }
         : safeExecute;
     const strategyName = task.strategyName ?? deps.strategyName;
-    // Intentional semantics (see #308 review M1): a task carrying `strategy` — even without an
-    // explicit forcedGeneId — force-selects the gene seeded from that strategy above, rather than
-    // letting it compete in normal ranking. Supplying a strategy is treated as "use this strategy".
-    // The forced pick still passes every hard gate downstream (candidate pool, ban, epigenetic
-    // suppression), so this never bypasses trust/review/inert filtering.
-    const cycleForcedGeneId = task.forcedGeneId ?? seededStrategyGeneId;
     let memoryGraphAdvice;
     if (deps.memoryGraph) {
         try {
@@ -524,7 +524,7 @@ export async function runAutoExecTask(deps, rawTask, safety) {
             ...(deps.selectionPolicy ? { selectionPolicy: deps.selectionPolicy } : {}),
             ...(deps.selectionGuard ? { selectionGuard: deps.selectionGuard } : {}),
             ...(deps.selectionFloor !== undefined ? { selectionFloor: deps.selectionFloor } : {}),
-            ...(cycleForcedGeneId !== undefined ? { forcedGeneId: cycleForcedGeneId } : {}),
+            ...(seededStrategyAssetId ? { requiredStrategyAssetId: seededStrategyAssetId } : { forcedGeneId: task.forcedGeneId }),
             cycleId,
             problem: {
                 id: task.id, signature: `sig:${task.id}`, signatureV: 1,
@@ -615,11 +615,13 @@ export async function runAutoExecTask(deps, rawTask, safety) {
             return { taskId: task.id, status: 'failed', binding_digest: binding.binding_digest, run_id: binding.correlation.run_id, reason: `binding_provenance_unavailable: ${detail}` };
         }
     }
+    const abortedWithoutVerdict = res.finalStage === 'aborted'
+        && (res.execution?.postExecutionCleanupFailed === true || res.failureKind === 'cancelled');
     const status = res.execution?.executionTerminal?.disposition === 'unsafe_to_replay'
         ? 'unsafe_to_replay'
         : res.execution?.executionTerminal?.disposition === 'denied'
             ? 'refused'
-            : res.finalStage === 'aborted' && res.execution?.postExecutionCleanupFailed === true
+            : abortedWithoutVerdict
                 ? 'failed'
                 : res.finalStage === 'solidified' ? 'solidified' : res.finalStage === 'failed' ? 'failed' : res.finalStage === 'aborted' ? 'refused' : 'innovated';
     const cap = res.capsule;
@@ -646,10 +648,10 @@ export async function runAutoExecTask(deps, rawTask, safety) {
             }
         }
         catch { /* observability only */ }
-        // Cleanup-only aborts have an observed invocation but no quality verdict. The packet
+        // Cleanup failures and pre-invocation cancellations have no quality verdict. The packet
         // schema has only success/failed completion, so leave this trace uncompleted and do
         // not submit it as negative offline learning evidence. Started/model events remain live.
-        if (res.execution?.postExecutionCleanupFailed !== true) {
+        if (!abortedWithoutVerdict) {
             try {
                 traceRecorder.runCompleted({
                     status: res.finalStage === 'solidified' ? 'success' : 'failed',

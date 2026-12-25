@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { mailbox } from '@evomap/evolver-core';
+import { hub, mailbox } from '@evomap/evolver-core';
 import { loadEnvFileFromEnv } from '@evomap/evolver-mcp';
 import { resolveExplicitNodeCredentials, resolveIdentityHome } from './identityHome.js';
 import { AtpHubClient, ATP_PROOF_STATUSES, ATP_ROLES, ATP_ROUTING_MODES, ATP_VERIFY_ACTIONS, ATP_VERIFY_MODES, connectPublicHub, globalFetchLike, resolveHubUrl, } from '@evomap/evolver-adapter-public';
+export const { resolveAtpHome, atpConsentPath, getAtpConsent } = hub;
 export function parseBuyArgs(args) {
     if (args.length === 0)
         return { ok: false, error: 'buy requires <capabilities>: comma-separated list (e.g. code_review,bug_fix)' };
@@ -208,6 +208,8 @@ export async function runAtp(opts, deps = {}) {
             const reservations = ledger ? Object.values(ledger.reservations) : [];
             log(`[ATP] auto-spend: ${consent.enabled ? 'ENABLED' : 'DISABLED'}  (source: ${consent.source})`);
             log(`      ack file: ${consent.ackPath}`);
+            if (consent.needsReconfirmation)
+                log('      Cannot match HOME to the account profile. Verify the path before running `evolver atp enable` for this directory.');
             log(`      Caps: daily=${dailyCap}, per-order=${perOrderCap} credits`);
             log(`      Unresolved reservations: ${reservations.length}`);
             for (const reservation of reservations) {
@@ -239,11 +241,11 @@ export async function runAtp(opts, deps = {}) {
             return { exitCode: 0, data: { reservationId: opts.reservationId, outcome: opts.outcome } };
         }
         const enabled = opts.sub === 'enable';
-        const body = setAtpConsent(enabled, ackPath, deps.now ?? (() => new Date()));
+        const body = setAtpConsent(enabled, ackPath, deps.now, env);
         log(`[ATP] auto-spend ${enabled ? 'ENABLED' : 'DISABLED'} (consent recorded ${body.acknowledged_at}).`);
         log(`      Caps: daily=${dailyCap}, per-order=${perOrderCap} credits`);
         log('      Manual `evolver buy` orders are unaffected; this consent gates the autoexec capability-gap auto-buyer.');
-        const override = envOverride(env);
+        const override = hub.atpConsentOverride(env);
         if (override !== null && override !== enabled) {
             const label = override ? 'on' : 'off';
             log('');
@@ -309,25 +311,6 @@ export function createAtpClientFromEnv(env = process.env) {
     return new AtpHubClient({ baseUrl: hubUrl, auth: connected.auth, fetchFn: globalFetchLike, senderId });
 }
 export { resolveIdentityHome as resolveAtpIdentityHome } from './identityHome.js';
-export function resolveAtpHome(env = process.env) {
-    const configured = [env['EVOMAP_DIR'], env['EVOLVER_HOME'], env['EVOMAP_HOME']]
-        .map((value) => value?.trim())
-        .find((value) => Boolean(value));
-    const home = env['HOME']?.trim();
-    return configured ?? join(home || homedir(), '.evomap');
-}
-export function atpConsentPath(env = process.env) {
-    return join(resolveAtpHome(env), 'evolution', 'atp-autobuy-ack.json');
-}
-export function getAtpConsent(env = process.env, ackPath = atpConsentPath(env)) {
-    const override = envOverride(env);
-    if (override !== null)
-        return { enabled: override, source: 'env', ackPath };
-    const ack = readAck(ackPath);
-    if (ack)
-        return { enabled: ack.enabled, source: 'ack', ackPath };
-    return { enabled: false, source: 'default', ackPath };
-}
 /** Thrown when an autonomous (non-explicit) spend is attempted without recorded/enabled auto-spend consent (#177). */
 export class AtpSpendConsentError extends Error {
     source;
@@ -362,8 +345,9 @@ export async function placeAtpOrderWithConsent(client, order, consent = {}) {
     assertAtpSpendConsent(consent); // throws AtpSpendConsentError → a rejected promise (async), before any spend
     return client.placeOrder(order);
 }
-export function setAtpConsent(enabled, ackPath = atpConsentPath(), now = () => new Date()) {
-    const body = { enabled, acknowledged_at: now().toISOString(), version: 1 };
+export function setAtpConsent(enabled, ackPath = atpConsentPath(), now = () => new Date(), env = process.env) {
+    const body = { enabled, acknowledged_at: now().toISOString(), version: 1,
+        ...(enabled && hub.splitAtpConsentHome(env, ackPath) ? { shared_home: true } : {}) };
     mkdirSync(dirname(ackPath), { recursive: true });
     const tmp = `${ackPath}.${randomUUID()}.tmp`;
     try {
@@ -472,35 +456,6 @@ function proofsFrom(value) {
 }
 function asRecord(value) {
     return value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
-}
-function readAck(path) {
-    try {
-        if (!existsSync(path))
-            return null;
-        const parsed = JSON.parse(readFileSync(path, 'utf8'));
-        const rec = asRecord(parsed);
-        return typeof rec?.['enabled'] === 'boolean' ? { enabled: rec['enabled'] } : null;
-    }
-    catch {
-        return null;
-    }
-}
-// Allowlist-to-ENABLE on a money/spend gate: this toggles AUTONOMOUS spending, so only an explicit enable value
-// turns it on. The old denylist ("anything not off/0/false = enabled") fail-OPENed on ambiguous values — e.g.
-// EVOLVER_ATP_AUTOBUY=no / disable / disabled / n all enabled auto-spend, the opposite of the operator's intent.
-// Unrecognized values now fail CLOSED (not enabled) rather than green-light spending on a typo.
-function envOverride(env) {
-    const raw = env['EVOLVER_ATP_AUTOBUY'];
-    if (typeof raw !== 'string')
-        return null;
-    const s = raw.trim().toLowerCase();
-    if (!s)
-        return null;
-    if (s === 'on' || s === '1' || s === 'true' || s === 'yes' || s === 'enable' || s === 'enabled')
-        return true;
-    if (s === 'off' || s === '0' || s === 'false' || s === 'no' || s === 'disable' || s === 'disabled' || s === 'none')
-        return false;
-    return false; // ambiguous value on a spend gate → fail closed (never auto-enable spending on an unexpected/typo value)
 }
 function proxyStoreCandidates(env) {
     const explicit = env['EVOLVER_PROXY_STORE']?.trim();

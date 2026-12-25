@@ -1578,19 +1578,18 @@ function readStdinBounded(timeoutMs = 500) {
         }
     });
 }
-/** Extract `session_id` from the SessionStart hook payload (Claude Code delivers JSON on stdin). Best-effort: any
- *  read/parse error is swallowed (the injection must never fail for a missing session id), and a runtime that
- *  exposes no per-session id simply yields undefined. */
-async function readHookSessionId(read) {
+/** Read the hook once. Missing or malformed input cannot establish project scope. */
+async function readHookSession(read) {
     try {
         const raw = read ? read() : await readStdinBounded();
-        if (!raw || !raw.trim())
-            return undefined;
+        if (!raw?.trim())
+            return {};
         const obj = JSON.parse(raw);
-        return typeof obj.session_id === 'string' && obj.session_id.length > 0 ? obj.session_id : undefined;
+        return { sessionId: typeof obj.session_id === 'string' && obj.session_id.length > 0 ? obj.session_id : undefined,
+            cwd: obj.cwd, source: obj.source };
     }
     catch {
-        return undefined;
+        return {};
     }
 }
 /** A prompt-time provider owns its operation until its terminal receipt has
@@ -1660,6 +1659,7 @@ async function readSessionStartSnapshotV1(store, deadlineAt) {
 }
 /**
  * `evolver inject session-start`: the SessionStart hook entrypoint (the command every installer registers).
+ * Installed hooks admit only witnessed project methods on startup/resume. Manual reads retain the approved pool.
  * It selects the eligible local genes, composes the SessionStart injection WITH the value recap (#113) through
  * core's `composeSessionStartWithRecap`, prints only a quiet memory hint when at least one approved gene actually
  * lands in the prompt, AND — this is #123 — wires the inject emission seam so a `value.inject` root_event is
@@ -1717,7 +1717,7 @@ async function runInjectOwned(argv, deps) {
         maybeEmitNonGitWorkspaceNotice(deps.nonGitNotice);
         const auditReadiness = (deps.protectedAuditNotice?.readiness ?? events.protectedAuditReadiness)();
         if (auditReadiness.state === 'unavailable') {
-            await writeProtectedAuditSessionNotice(deps.sessionId ?? await readHookSessionId(deps.readHookInput), auditReadiness, deps.protectedAuditNotice?.statePath ?? protectedAuditNoticeStatePath(events.evomapHome()), deps);
+            await writeProtectedAuditSessionNotice(deps.sessionId ?? (await readHookSession(deps.readHookInput)).sessionId, auditReadiness, deps.protectedAuditNotice?.statePath ?? protectedAuditNoticeStatePath(events.evomapHome()), deps);
             return 0;
         }
     }
@@ -1734,6 +1734,10 @@ async function runInjectOwned(argv, deps) {
     const ingestor = deps.ingestor ?? new events.Ingestor({ path: deps.eventsPath ?? events.rootEventsPath() });
     if (contentMode === 'context' && ingestor.recoverContextDeliveries)
         await waitContextDelivery(Promise.resolve().then(() => ingestor.recoverContextDeliveries({ deadlineAt: Date.now() + 100 })).catch(() => undefined), 120);
+    const hook = fromHookStdin || deps.readHookInput ? await readHookSession(deps.readHookInput) : undefined;
+    // Compaction continues an existing task. Even old hooks with no matcher must not replay session history.
+    if (fromHookStdin && hook?.source !== 'startup' && hook?.source !== 'resume')
+        return finishSessionStart(fromHookStdin, deps);
     const localDir = assetstore.LocalJsonlProvider.isBuiltInPromptReader(store)
         ? Object.getOwnPropertyDescriptor(store, 'baseDir')?.value : undefined;
     const sidecarDir = typeof localDir === 'string' ? localDir : events.assetsDir();
@@ -1748,14 +1752,14 @@ async function runInjectOwned(argv, deps) {
     const evts = readEvents(deps.eventsPath ?? events.rootEventsPath());
     const prices = deps.prices ?? loadPriceTable();
     const summary = ops.loadValueSummary({ traces, events: evts, prices, referenceScope: reference.referenceScopeForEventsPath(deps.eventsPath ?? events.rootEventsPath()) }, ops.windowFromSpec('7d', now));
-    // Plain CLI calls never read stdin; installed hooks opt in explicitly (#205).
-    const sessionId = deps.sessionId ?? ((fromHookStdin || deps.readHookInput) ? await readHookSessionId(deps.readHookInput) : undefined);
-    // Gene pool → injection candidates: the most recent TRUSTED + REVIEW-APPROVED local genes (bounded), rendered as
-    // compact hint lines. The provenance gate keeps untrusted hub assets out until promotion; the review gate (A2a)
-    // keeps auto-distilled UNPROVEN drafts out until approval.
+    const sessionId = deps.sessionId ?? hook?.sessionId;
+    const projectDir = hook ? hook.cwd : process.cwd();
+    // A manual request can inspect the approved pool. Automatic starts need evidence for this checkout.
+    const scope = { projectDir, projectBoundOnly: fromHookStdin };
     let sourceQualifications;
     const contextDeadlineAt = Date.now() + Math.max(0, Math.min(60000, deps.contextTimeoutMs ?? 1000));
     let contextSnapshot;
+    let exampleProjectFingerprint;
     let genes;
     try {
         if (contentMode === 'context') {
@@ -1768,13 +1772,17 @@ async function runInjectOwned(argv, deps) {
                 ...(deps.review ? { review: review.snapshot() } : {}),
                 ...(deps.provenance ? { provenance: provenance.snapshot() } : {}),
             };
-            genes = assetstore.approvedGenesFromSnapshot(contextSnapshot, maxGenes, {
+            genes = await assetstore.approvedGenesForProject(store, contextSnapshot, maxGenes, {
+                ...scope,
+                onProjectFingerprint: (fingerprint) => { if (fromHookStdin)
+                    exampleProjectFingerprint = fingerprint; },
                 ...(benchmark ? { benchmark } : {}), deadlineAt: contextDeadlineAt,
                 onQualification: (receipts) => { sourceQualifications = receipts; },
             });
         }
         else {
             const select = async (signal) => listApprovedGenes(store, review, maxGenes, provenance, {
+                ...scope,
                 ...(signal ? { signal, deadlineAt: contextDeadlineAt } : {}),
                 onQualification: (receipts) => { if (!signal?.aborted)
                     sourceQualifications = receipts; },
@@ -1821,9 +1829,10 @@ async function runInjectOwned(argv, deps) {
             return 1;
         }
         let context = methods;
-        if (methods.text && budget.maxExamplesPerGene > 0 && Date.now() < deadlineAt) {
+        if (methods.text && budget.maxExamplesPerGene > 0 && Date.now() < deadlineAt && (!fromHookStdin || exampleProjectFingerprint)) {
             try {
-                context = await assetstore.assembleGeneContext({ selectedGenes: genes.slice(0, 64), store, eligibility,
+                context = await assetstore.assembleGeneContext({ selectedGenes: genes.slice(0, 64), store,
+                    eligibility: { ...eligibility, exampleProjectFingerprint },
                     assertPromptAdapter: () => {
                         if (!assetstore.isBuiltInPromptProvider(store))
                             throw new Error('unsupported_unsupervised_prompt_provider_v1');
@@ -1938,6 +1947,9 @@ async function runInjectOwned(argv, deps) {
             await emitter.flush();
         }
     }
+    return finishSessionStart(fromHookStdin, deps);
+}
+function finishSessionStart(fromHookStdin, deps) {
     // Legacy v1 Windows scheduled-task sweep (#956): runs AFTER the injection is on stdout so a worst-case
     // sweep (probe 20s + lock wait 3s + 2×(export 20s + mutation 40s) ≈ 143s) can never push the injection
     // past the host SessionStart hook timeout and lose it — injection lands first, sweep is trailing.

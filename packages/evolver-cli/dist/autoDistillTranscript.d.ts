@@ -50,6 +50,9 @@ export declare function shouldTranscriptDistill(turns: readonly signals.SignalSo
 /** Build the LLM prompt from the session's prose. Redacted + capped (off-box egress). Mirrors the Gene JSON shape
  *  the autoDistillLlm path uses so parseDistillOutput/asGeneCandidate handle the response unchanged. */
 export declare function buildTranscriptDistillPrompt(turns: readonly signals.SignalSourceTurn[]): string;
+/** Emit gene.distilled ONCE per (assetId, source): a re-run / duplicate-content put must not re-emit (mirrors
+ *  autoDistillLlm.emitDistilledEventIfAbsent), so the event rail stays idempotent even when store.put is a no-op. */
+export declare function emitDistilledEventIfAbsent(ingestor: events.Ingestor | undefined, gene: assetstore.AssetRecord, sourceLabel?: string): Promise<void>;
 /**
  * Run the LLM-over-transcript distill for ONE session. Default OFF. Gated by shouldTranscriptDistill. The output
  * gene is QUARANTINED (review decides), never auto-trusted. Best-effort and side-effect-safe; persistent

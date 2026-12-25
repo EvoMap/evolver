@@ -545,6 +545,7 @@ export function buildEvolverTools(deps) {
                     throw new Error('benchmark_correlation_id_too_long');
                 let sourceQualifications;
                 const genes = await assetstore.listApprovedGenes(deps.store, review, limit, provenance, {
+                    projectDir: process.cwd(),
                     ...(benchmark ? { benchmark } : {}), onQualification: (receipts) => { sourceQualifications = receipts; },
                 });
                 // Supplemental assembly never changes curated selection or truncates the legacy strategy array.
@@ -870,18 +871,18 @@ export function buildEvolverTools(deps) {
             },
         },
         handler: async (a) => {
-            // Validate numeric args FIRST so a bad request rejects before any local emit or hub forward.
-            // Keep validating the deprecated field for caller compatibility, but never forward it as ROI by itself.
-            optionalNonNegativeNumberArg(a, 'tokensSaved', 'invalid_tokens_saved');
-            const timeSavedSeconds = optionalNonNegativeNumberArg(a, 'timeSavedSeconds', 'invalid_time_saved_seconds');
-            const evidence = agentReportedEvidence(optionalEvidenceArg(a));
+            const details = reuseReportDetails(a);
+            const { evidence } = details;
             const assetId = str(a['assetId']);
             if (!reference.isExecutionEligible(a, referenceScope))
                 return { recorded: false, reason: 'reference_not_execution_evidence' };
             const outcome = reuseOutcome(a['outcome']);
             const taskId = optionalTaskIdArg(a);
+            const disposition = hub.reuseEvidenceDisposition(outcome, evidence);
+            if (disposition === 'conflict')
+                return { recorded: false, terminal: true, reason: 'unused_reuse_conflict' };
             // Ancestry is the caller's current declaration, ordered before asynchronous feedback ACKs.
-            declareAppliedSource(taskId, assetId, evidence?.['applied']);
+            declareAppliedSource(taskId, assetId, disposition === 'unused' ? false : evidence?.['applied']);
             // A stable Hub-side idempotency key may only be minted by the layer that KNOWS the logical
             // identity of the reuse. An explicit taskId is exactly that handle: the same
             // (session, asset, task, outcome) report is one logical reuse, so a network retry of it must
@@ -903,14 +904,13 @@ export function buildEvolverTools(deps) {
                 remoteResult = await deps.proxy.recordReuseResult({
                     assetId, outcome, taskId: taskId ?? sessionTaskId,
                     ...(idempotencyKey ? { idempotencyKey } : {}),
-                    ...(typeof a['traceId'] === 'string' ? { traceId: a['traceId'] } : {}),
-                    ...(timeSavedSeconds !== undefined ? { timeSavedSeconds } : {}),
-                    ...(typeof a['reason'] === 'string' ? { reason: a['reason'] } : {}),
-                    ...(evidence !== undefined ? { evidence } : {}),
+                    ...details,
                 });
                 if (record(remoteResult)['reason'] === 'reference_not_execution_evidence')
                     return remoteResult;
             }
+            if (disposition === 'unused')
+                return deps.proxy ? remoteResult : { recorded: false, local: false, reason: 'unused' };
             let creditedLocally = false;
             if (outcome === 'success')
                 creditedLocally = await emitReuseHit(assetId, taskId);
@@ -1102,9 +1102,17 @@ function agentSearchArgs(args) {
     };
 }
 /** An MCP agent describes its own run; only a host hook may label a trace as observed. */
-// An agent's own report is never host-observed evidence, whatever source it names.
-function agentReportedEvidence(evidence) {
-    return evidence && { ...evidence, source: 'reported' };
+function reuseReportDetails(args) {
+    // Validate before any local event or Hub call. The deprecated token estimate is never forwarded as ROI.
+    optionalNonNegativeNumberArg(args, 'tokensSaved', 'invalid_tokens_saved');
+    const timeSavedSeconds = optionalNonNegativeNumberArg(args, 'timeSavedSeconds', 'invalid_time_saved_seconds');
+    const evidence = optionalEvidenceArg(args);
+    return {
+        ...(typeof args['traceId'] === 'string' ? { traceId: args['traceId'] } : {}),
+        ...(timeSavedSeconds !== undefined ? { timeSavedSeconds } : {}),
+        ...(typeof args['reason'] === 'string' ? { reason: args['reason'] } : {}),
+        ...(evidence !== undefined ? { evidence: { ...evidence, source: 'reported' } } : {}),
+    };
 }
 function agentReportedExecution(args) {
     const execution = args['execution'];

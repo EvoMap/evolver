@@ -2,7 +2,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { hub as hubNs } from '@evomap/evolver-core';
 import { PublicHubCapability } from './hubCapability.js';
-import { globalFetchLike } from './hubFetch.js';
+import { createHubFetchLike, globalFetchLike } from './hubFetch.js';
 import { LegacyAuthShim } from './auth/legacyShim.js';
 import { PublicOAuthProvider } from './auth/oauthDeviceToken.js';
 import { createOAuthHttpTransport } from './auth/oauthHttpTransport.js';
@@ -11,7 +11,7 @@ import { resolveWorkspaceId, resolveWorkspaceRootForIdentity } from './auth/work
 /** 选址装配公版 hub(M6-7): 按 authMode 组 AuthProvider(M6-5) + PublicHubCapability(M6-6). */
 export function connectPublicHub(opts) {
     const dir = opts.evomapDir ?? join(homedir(), '.evomap');
-    const fetchFn = opts.fetchFn ?? globalFetchLike;
+    const fetchFn = opts.fetchFn ?? (opts.env ? createHubFetchLike(opts.env) : globalFetchLike);
     let auth;
     switch (opts.authMode) {
         case 'legacy':
@@ -50,6 +50,7 @@ export function connectPublicHub(opts) {
             senderId: opts.senderId,
             antiAbuse: withWorkspaceIdResolver(opts.antiAbuse),
             ...clientsOf(opts),
+            ...(opts.env ? { env: opts.env } : {}),
             ...(opts.onMalformedPublishReceipt ? { onMalformedPublishReceipt: opts.onMalformedPublishReceipt } : {}),
         }),
         auth,

@@ -13,7 +13,8 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { algo, assetstore, events, hub, signals } from '@evomap/evolver-core';
-import { adapterForPath, readSessionLog } from '@evomap/evolver-runtime-adapters';
+import { readSessionLog } from '@evomap/evolver-runtime-adapters';
+import { runtimeSessionAdapter } from './runtimeSessionSource.js';
 import { asGeneCandidate, parseDistillOutput, normalizeValidation, jaccardDuplicate, resolveDistillRunner, attachDistillModelName, p3Decide, } from './autoDistillLlm.js';
 import { sessionsDistilledByHost, transcriptSessionIdOf } from './distillAdmission.js';
 import { runRequiredSandboxedValidation } from './requiredSandboxValidation.js';
@@ -51,6 +52,8 @@ export function shouldTranscriptDistill(turns, opts = {}) {
     const chars = textTurns.reduce((n, t) => n + String(t.text).length, 0);
     if (textTurns.length < minTurns || chars < minChars)
         return { distill: false, reason: 'insufficient_substance' };
+    if (signals.hasUnresolvedTestFailures(turns))
+        return { distill: false, reason: 'unresolved_test_failure' };
     const sig = signals.extractSignals(turns);
     if (sig.some((s) => s.strength === 'strong' || s.strength === 'agent'))
         return { distill: false, reason: 'structural_signal_present' };
@@ -73,10 +76,10 @@ export function buildTranscriptDistillPrompt(turns) {
         '- Produce a single Gene object.',
         '- signals_match: the generic problem signals this gene applies to (not file names).',
         '- strategy: concrete, defensive, reusable steps.',
-        '- Validation must be light. Prefer ["node --version"]. Do not use test suites, node --test, jest, mocha, or node -e.',
+        '- Use a relevant existing lightweight node script from the session as validation. Never invent a file or use version checks. If none exists return {"type":"none"}. Do not use test suites, node --test, jest, mocha, or node -e.',
         '',
         'Required JSON shape:',
-        '{"type":"Gene","id":"gene_distilled_<descriptive-kebab-name>","summary":"...","category":"repair|optimize|innovate|explore","signals_match":["signal"],"preconditions":["condition"],"strategy":["step"],"constraints":{"max_files":3,"forbidden_paths":[".git","node_modules"]},"validation":["node --version"]}',
+        '{"type":"Gene","id":"gene_distilled_<descriptive-kebab-name>","summary":"...","category":"repair|optimize|innovate|explore","signals_match":["signal"],"preconditions":["condition"],"strategy":["step"],"constraints":{"max_files":3,"forbidden_paths":[".git","node_modules"]},"validation":["node <existing-check-script>"]}',
         '',
         'SESSION_TRANSCRIPT:',
         redacted,
@@ -90,7 +93,7 @@ function existingGeneRefs(records) {
 }
 /** Emit gene.distilled ONCE per (assetId, source): a re-run / duplicate-content put must not re-emit (mirrors
  *  autoDistillLlm.emitDistilledEventIfAbsent), so the event rail stays idempotent even when store.put is a no-op. */
-async function emitDistilledEventIfAbsent(ingestor, gene, sourceLabel) {
+export async function emitDistilledEventIfAbsent(ingestor, gene, sourceLabel) {
     if (!ingestor)
         return;
     const assetId = gene.asset_id;
@@ -103,7 +106,7 @@ async function emitDistilledEventIfAbsent(ingestor, gene, sourceLabel) {
     await ingestor.ingest({
         type: 'gene.distilled',
         payload: { geneId: gene['id'], assetId, source: 'auto-distill-transcript', ...(sourceLabel ? { sourceLabel } : {}) },
-        human: { title: `transcript-distilled gene ${String(gene['id'] ?? assetId)}`, severity: 'info' },
+        human: { title: `transcript-distilled gene ${String(gene['id'] ?? assetId)}`.slice(0, 80), severity: 'info' },
         actor: { kind: 'machine', id: 'auto-distill-transcript' },
     });
 }
@@ -273,7 +276,7 @@ export async function runTranscriptDistillTick(deps) {
     for (const file of deps.files) {
         if (spawned >= maxPerTick)
             break;
-        const adapter = adapterForPath(file);
+        const adapter = runtimeSessionAdapter(file, env);
         if (!adapter)
             continue;
         let turns;

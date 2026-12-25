@@ -51,7 +51,11 @@ function capsulesByGene(records) {
         const gene = stringField(record, 'gene');
         if (!gene)
             continue;
-        byGene.set(gene, [...(byGene.get(gene) ?? []), record]);
+        const bucket = byGene.get(gene);
+        if (bucket)
+            bucket.push(record);
+        else
+            byGene.set(gene, [record]);
     }
     return byGene;
 }

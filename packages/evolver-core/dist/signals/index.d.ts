@@ -1,4 +1,5 @@
 export * from './extractor.js';
+export { hasUnresolvedTestFailures } from './testCounts.js';
 export * from './signalGate.js';
 export * from './expand.js';
 export * from './traceSignals.js';

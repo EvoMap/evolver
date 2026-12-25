@@ -67,14 +67,6 @@ function recalledAsset(hit) {
         },
     };
 }
-/** A project-bound Gene is recalled only in the project one of its Capsules was distilled in. */
-function isBoundHere(gene, capsules, fingerprint) {
-    if (!fingerprint)
-        return false;
-    const geneId = String(gene['id'] ?? gene.asset_id);
-    return capsules.some((capsule) => capsule['gene'] === geneId
-        && capsule['content']?.project_fingerprint === fingerprint);
-}
 function diagnosticsOf(result) {
     return {
         considered: result.considered,
@@ -111,8 +103,13 @@ export async function recallFromLocalStore(store, text, projectDir) {
     const contexts = typeof store.readLocalContextsV1 === 'function' && capsules.length > 0
         ? await store.readLocalContextsV1(capsules.map((capsule) => capsule.asset_id)) : [];
     const query = { text, projectFingerprint: await assetstore.projectFingerprint(projectDir) };
-    const inScope = genes.filter((gene) => !hub.isProjectBoundGene(gene) || isBoundHere(gene, capsules, query.projectFingerprint));
     return { finish: (eligibility, reuse, limit) => {
+            // A truncated Gene window cannot prove that a logical id denotes a single version.
+            const identities = allGenes.length > MAX_LOCAL_RECALL_RECORDS ? [] : genes;
+            const witnessed = query.projectFingerprint && genes.some(hub.isProjectBoundGene)
+                ? assetstore.projectWitnesses(identities, capsules, query.projectFingerprint, eligibility)
+                : undefined;
+            const inScope = genes.filter((gene) => !hub.isProjectBoundGene(gene) || witnessed?.has(gene.asset_id));
             const qualified = [...inScope, ...capsules].filter((asset) => assetstore.assetContextEligibilityReason(asset, eligibility) === undefined);
             const result = assetstore.recallLocalAssets(qualified, { ...query, limit }, reuse, contexts);
             const rawAssets = new Map(result.hits.map((hit) => [recalledAsset(hit), hit.gene]));

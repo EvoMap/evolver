@@ -1,5 +1,5 @@
 import { type spawn } from 'node:child_process';
-import { ops } from '@evomap/evolver-core';
+import { bootstrap as coreBootstrap, ops } from '@evomap/evolver-core';
 import type { DownloadResult, ForceUpdateDirective } from './executor.js';
 import { type ReleaseBinaryOptions } from './releaseBinary.js';
 import { type StagedBinaryProbe } from './transaction.js';
@@ -161,6 +161,16 @@ interface MigrationWindowsAclCheck {
     parentOnly: boolean;
 }
 export declare function windowsMigrationAclScript(checks: readonly MigrationWindowsAclCheck[]): string;
+interface ServiceMigrationCleanup {
+    targetPath: string;
+    receipt: coreBootstrap.ServiceMigrationCleanupReceipt;
+    reclaim: (assertDetached: () => void, attestedIpc?: string) => Promise<void>;
+}
+export declare function captureServiceMigrationCleanup(stateDir: string, runtime: NodeJS.ProcessEnv, publishedIpc: () => string | undefined): ServiceMigrationCleanup | undefined;
+/** Capture the exact journal and attempt before the CLI detaches the manager. */
+export declare function prepareDetachedStandaloneMigration(stateDir: string, targetPath: string, assertLifecycleOwner: () => void): Promise<coreBootstrap.DetachedMigrationReceipt>;
+/** Complete stale binary recovery only after the CLI has durably detached the bound service. */
+export declare function finalizeDetachedStandaloneMigration(env: NodeJS.ProcessEnv, targetPath: string, assertLifecycleOwner: (verifyManager?: true) => void, ipcUrl: string, receipt?: coreBootstrap.DetachedMigrationReceipt | null): Promise<void>;
 /**
  * One-time migration of the npm/JS install shape to the standalone release binary.
  * Never throws: every failure/skip becomes a structured MigrationResult. Only a proven clean

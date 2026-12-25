@@ -16,15 +16,18 @@ const asStrings = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'strin
  * only hub-ingested (untrusted) and auto-distilled (unreviewed) drafts are withheld. Looks up by id or asset_id.
  */
 export function makeTrustedGeneResolver(store, provenance, review, benchmark, onResolvedGene) {
+    const lookup = async (geneId) => {
+        // 内容地址不受逻辑 ID 查询窗口限制，也不能回退到同名别名。
+        const canonical = geneId.length === 71 && sha256Hash.safeParse(geneId).success;
+        const eligible = (x) => !benchmark || assessSourceEligibility(x, provenance?.get(x.asset_id), benchmark).allowed;
+        if (canonical) {
+            const record = await store.get(geneId);
+            return record?.type === 'Gene' && record.asset_id === geneId && eligible(record) ? record : null;
+        }
+        return (await store.list('Gene', 1000)).find(x => (x.asset_id === geneId || x['id'] === geneId) && eligible(x));
+    };
     return async (geneId) => {
-        const genes = await store.list('Gene', 1000);
-        // 只识别完整digest；长度检查也防止正则$把尾随换行当作结束位置。
-        const canonicalOnly = benchmark !== undefined && geneId.length === 71 && sha256Hash.safeParse(geneId).success;
-        const g = genes.find((x) => {
-            // benchmark逻辑ID先过滤来源资格；canonical引用不能回退到其他资产的logical别名。
-            const matches = String(x.asset_id) === geneId || (!canonicalOnly && String(x['id']) === geneId);
-            return matches && (!benchmark || assessSourceEligibility(x, provenance?.get(x.asset_id), benchmark).allowed);
-        });
+        const g = await lookup(geneId);
         if (!g || !isExecutionEligible(g, store.referenceScope))
             return null;
         const summary = g['summary'];
@@ -40,6 +43,18 @@ export function makeTrustedGeneResolver(store, provenance, review, benchmark, on
         };
         onResolvedGene?.(g);
         return info;
+    };
+}
+// The store or review state may change between selection and prompt resolution.
+function requireTaskStrategy(resolve, requiredAssetId) {
+    if (!requiredAssetId)
+        return resolve;
+    return async (id) => {
+        const gene = await resolve(id);
+        if (id !== requiredAssetId || !gene?.trusted || !gene.strategy?.length) {
+            throw new Error(`task strategy ${requiredAssetId} no longer available for execution`);
+        }
+        return gene;
     };
 }
 // Keep Claude's project path checks enabled and expose only file/search tools.
@@ -125,6 +140,7 @@ export function makeSafeExecute(repo, store, safety, opts = {}) {
     if (!opts.agent && runner === 'codex') {
         throw new UnsupportedAutonomousCodexRunnerError();
     }
+    const resolveGene = makeTrustedGeneResolver(store, opts.provenance, opts.review, opts.benchmark, opts.onResolvedGene);
     return makeClaudeExecBridge({
         ...(safety.declarativeValidationOnly ? { declarativeValidationOnly: true } : {}),
         cwd: repo,
@@ -144,7 +160,7 @@ export function makeSafeExecute(repo, store, safety, opts = {}) {
         agentOptions: resolveAutonomousAgentOptions(runner, safety.isolation, safety.agentOptions),
         ...(safety.timeoutMs !== undefined ? { timeoutMs: safety.timeoutMs } : {}),
         ...(safety.signal ? { signal: safety.signal } : {}),
-        resolveGene: makeTrustedGeneResolver(store, opts.provenance, opts.review, opts.benchmark, opts.onResolvedGene),
+        resolveGene: requireTaskStrategy(resolveGene, opts.requiredStrategyAssetId),
         resolveContext: makeExecContextResolver(store, opts, opts),
         ...(opts.validate ? { validate: opts.validate } : {}),
         ...(opts.validationCmds ? { validationCmds: opts.validationCmds } : {}),

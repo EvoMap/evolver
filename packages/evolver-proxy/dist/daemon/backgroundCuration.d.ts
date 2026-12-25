@@ -1,4 +1,5 @@
 import { algo, assetstore, ops, type hub as hubNs, type verify } from '@evomap/evolver-core';
+import { type DeliveryStateOf } from './curationReceipts.js';
 import { type VerificationContextStore } from './observedEvidence.js';
 import { type VerificationFailure } from './verificationFailure.js';
 export declare const CURATION_INTERVAL_MS: number;
@@ -30,6 +31,8 @@ export interface CurationDeps {
     /** Absent where drafts are never offered to the Hub's trial. */
     submitCandidate?: (geneAssetId: string, draftCapsuleAssetId: string, commit: CuratedMailboxCommit) => Promise<CuratedPublication>;
     now: () => Date;
+    /** Absent where the mailbox is not readable: publication marks then stand as written. */
+    deliveryStateOf?: DeliveryStateOf;
     scratchDir?: string;
     /** The node's publish policy, reread every pass; `manual` keeps promotion but never enqueues a publish. */
     publishMode?: () => assetstore.PublishMode;
@@ -49,6 +52,7 @@ export interface CurationReport {
     promoted: string[];
     quarantined?: string[];
     quarantineIncomplete?: true;
+    quarantineIncompleteCause?: string;
     attempted?: {
         geneAssetId: string;
         result: string;
@@ -62,6 +66,7 @@ export declare function runCurationTick(deps: CurationDeps): Promise<CurationRep
 /**
  * One idle pass of the failed queue: rerun one Gene the publish queue moved aside, on the longer budget. It runs on its
  * own schedule so a slow suite never holds the publish queue. The reuse quarantine stays the publish pass's job; a Gene
- * the latest reuse summary would quarantine, or any Gene when that summary cannot be read, waits for that pass.
+ * the latest reuse summary would quarantine waits for that pass. A summary that cannot be read throws, so the caller
+ * records why the pass ran nothing.
  */
 export declare function runFailedQueueTick(deps: CurationDeps): Promise<Pick<CurationReport, 'attempted'>>;

@@ -5,6 +5,10 @@ export function isReadOnlyStatusInvocation(argv) {
 /** Executable-only routing; launchers retain their exit contract and prompt hooks arm a process watchdog. */
 export async function runCliEntry(argv) {
     checkV1EnvCompat(process.env);
+    if (argv[0] === 'desktop-memory') {
+        const { runDesktopMemory } = await import('./desktopMemory.js');
+        return runDesktopMemory(argv[1] ?? '');
+    }
     if (isReadOnlyStatusInvocation(argv)) {
         const { runLiveStatus } = await import('./liveStatus.js');
         return runLiveStatus(argv.slice(1));

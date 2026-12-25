@@ -32,6 +32,22 @@ export class VerificationContextStore {
         writeFileSync(tmp, `${JSON.stringify(published ? { ...context, published } : context)}\n`, { mode: 0o600 });
         renameSync(tmp, path);
     }
+    /** The one write that drops a publication mark: its envelope was dead-lettered, so the Hub never took it. */
+    retractPublication(geneAssetId, envelopeId, lastAttempt) {
+        const current = this.get(geneAssetId);
+        if (!current?.published || current.published.envelopeId !== envelopeId)
+            return false;
+        const { published, ...unpublished } = current;
+        this.write({ ...unpublished, refusedPublication: published, lastAttempt });
+        return true;
+    }
+    write(context) {
+        mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+        const path = this.pathOf(context.geneAssetId);
+        const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+        writeFileSync(tmp, `${JSON.stringify(context)}\n`, { mode: 0o600 });
+        renameSync(tmp, path);
+    }
     list() {
         if (!existsSync(this.dir))
             return [];
@@ -128,9 +144,10 @@ export async function recordObservedReuse(store, assetId, taskId, passed) {
         taskId,
         passed,
     });
-    const existing = await store.search({ kind: 'Capsule', gene: String(gene['id'] ?? gene.asset_id), limit: 10_000 });
-    if (existing.some((c) => c['id'] === capsule.id))
-        return 'duplicate';
-    await store.put(capsule);
-    return 'recorded';
+    // The observation ID binds asset + task. A changed verdict changes only the content hash.
+    if (!assetstore.supportsAtomicConditionalPut(store))
+        throw new Error('asset store does not support conditional writes');
+    const record = capsule;
+    const result = assetstore.validateConditionalPutResult(await store.putConditional(record), record.asset_id);
+    return result.stored ? 'recorded' : 'duplicate';
 }

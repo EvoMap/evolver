@@ -84,6 +84,8 @@ export interface PublicHubOptions {
     clients?: () => readonly hub.SeenClient[];
     /** The client a one-shot process acts for when no Proxy request scope names one. */
     processClient?: hub.ClientIdentity;
+    /** Optional env snapshot forwarded to HubFetch (for loaded env files such as phub-active.env). */
+    env?: Record<string, string | undefined>;
     /** Best-effort notification for malformed 2xx publish responses; receives no Hub body or credential data. */
     onMalformedPublishReceipt?: (event: MalformedPublishReceiptEvent) => void;
 }
@@ -167,6 +169,7 @@ export declare class PublicHubCapability implements hub.HubCapability {
     private clientsForWire;
     private withRequestClient;
     private envFingerprintForWire;
+    private postHelloEnvelope;
     hello(opts: PublicHelloOptions): Promise<PublicHelloResult>;
     heartbeat(opts?: PublicHeartbeatOptions): Promise<PublicHeartbeatResult>;
     private heartbeatMeta;

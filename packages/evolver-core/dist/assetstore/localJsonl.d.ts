@@ -68,6 +68,8 @@ export declare class LocalJsonlProvider implements AssetStoreProvider {
     getMany(assetIds: readonly string[]): Promise<ReadonlyMap<string, AssetRecord>>;
     findByLogicalId(id: string, limit?: number, kind?: AssetKind): Promise<AssetRecord[]>;
     list(kind?: AssetKind, limit?: number): Promise<AssetRecord[]>;
+    /** Tail of the filtered local history, in the same insertion order as list(). */
+    listLatestMatching(kind: AssetKind, limit: number, matches: (record: AssetRecord) => boolean): AssetRecord[];
     listRecent(kind: AssetKind, limit?: number): Promise<AssetRecord[]>;
     listAll(kind?: AssetKind): AssetRecord[];
     search(q: SearchQuery): Promise<AssetRecord[]>;

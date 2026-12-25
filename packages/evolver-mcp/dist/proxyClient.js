@@ -32,6 +32,10 @@ const REVERIFICATION_FAILURE_REASONS = new Set([
 ]);
 const BOUNTY_PREVIEW_TIMEOUT_MS = 5_000;
 const DEFAULT_PROXY_TIMEOUT_MS = 120_000;
+export class ProxyDistillSubmissionConflictError extends ProxyHttpError {
+    code = hub.ATOMIC_DISTILL_SUBMISSION_CONFLICT;
+    constructor() { super(hub.ATOMIC_DISTILL_SUBMISSION_CONFLICT, 409, '/conversation/distill'); }
+}
 export class ProxyReverificationError extends Error {
     recovery;
     constructor(reason, recovery) {
@@ -498,16 +502,17 @@ export class EvolverProxyClient {
     proxyError(result, path) {
         if (isDiscoveryPath(path))
             return discoveryHttpError(result.status, result.parsed);
+        const body = recordValue(result.parsed);
+        if (path === '/conversation/distill' && result.status === 409 && body['code'] === hub.ATOMIC_DISTILL_SUBMISSION_CONFLICT) {
+            return new ProxyDistillSubmissionConflictError();
+        }
         if (path.startsWith('/recipe/')) {
-            const body = recordValue(result.parsed);
             const value = body['code'] ?? body['error'];
             const code = typeof value === 'string' && /^[a-z][a-z0-9_]{0,127}$/.test(value) ? value : 'recipe_proxy_request_failed';
             const delay = body['retryAfterMs'];
             return new hub.RecipeExecutionError(code, result.status, typeof delay === 'number' && Number.isFinite(delay) && delay >= 0 ? delay : undefined);
         }
-        const message = result.parsed && typeof result.parsed === 'object' && !Array.isArray(result.parsed) && typeof result.parsed.error === 'string'
-            ? result.parsed.error
-            : `evolver proxy ${result.status} ${path}`;
+        const message = typeof body['error'] === 'string' ? body['error'] : `evolver proxy ${result.status} ${path}`;
         return new ProxyHttpError(message, result.status, path);
     }
 }

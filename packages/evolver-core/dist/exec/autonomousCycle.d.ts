@@ -61,6 +61,7 @@ export declare function resolveAutonomousAgentOptions(runner: RunnerName | undef
  */
 export declare function makeSafeExecute(repo: string, store: AssetStoreProvider, safety: AutonomousSafety, opts?: ExecContextOptions & {
     selectedContext?: ExecContextDependencies['selectedContext'];
+    requiredStrategyAssetId?: string;
     assertPromptAdapter?: ExecContextDependencies['assertPromptAdapter'];
     benchmark?: BenchmarkContext;
     provenance?: ProvenanceStore;

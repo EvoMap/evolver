@@ -1,5 +1,5 @@
 import { fullLeakCheck, sanitizeBundle } from '../hub/sanitize.js';
-import { isProjectBoundGene } from '../hub/projectScope.js';
+import { isProjectBoundGene } from '../assetstore/projectScope.js';
 import { GENE_HINT_FIELDS, computeAssetId, stripGeneHints } from '../wire/index.js';
 const LOCAL_CONTEXT_FIELDS = ['project_notes', 'project_fingerprint', 'evidence'];
 const isRecord = (value) => !!value && typeof value === 'object' && !Array.isArray(value);

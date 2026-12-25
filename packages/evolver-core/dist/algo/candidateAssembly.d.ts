@@ -8,6 +8,8 @@ import { type CompatibilityEvidenceIndex } from '../modelCompatibility.js';
 import { type BenchmarkContext } from '../assetstore/sourceQualification.js';
 export interface AssembleOptions {
     limit?: number;
+    /** Check this exact task seed through the same gates even outside the ordinary candidate window. */
+    requiredStrategyAssetId?: string;
     benchmark?: BenchmarkContext;
     /** Build the bounded trusted pre-admission corpus used by semantic IDF. Default true. */
     includeSemanticCorpus?: boolean;

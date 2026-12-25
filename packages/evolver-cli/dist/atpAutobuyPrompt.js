@@ -13,7 +13,7 @@
 //   - no ack file yet (the operator has not already decided)
 //
 // Outcomes:
-//   - y / yes  -> ack enabled=true,  EVOLVER_ATP_AUTOBUY flipped to 'on' for this process (opt in now)
+//   - y / yes  -> ack enabled=true, no env override so a later disable reaches the resident buyer
 //   - n / no   -> ack enabled=false, never prompted again
 //   - anything -> no file written, prompted again next run ("later")
 import { createInterface } from 'node:readline';
@@ -88,7 +88,7 @@ export async function runAutobuyPrompt(opts = {}) {
     }
     let answer;
     try {
-        answer = await ask('Enable autoBuyer for this session? [y/n/later] ', { input, output }, {
+        answer = await ask('Enable autoBuyer now and on future runs until disabled? [y/n/later] ', { input, output }, {
             timeoutMs: opts.promptTimeoutMs ?? DEFAULT_AUTOBUY_PROMPT_TIMEOUT_MS,
         });
     }
@@ -97,12 +97,11 @@ export async function runAutobuyPrompt(opts = {}) {
     }
     const now = opts.now ?? (() => new Date());
     if (answer === 'y' || answer === 'yes') {
-        setAtpConsent(true, ackPath, now);
-        env['EVOLVER_ATP_AUTOBUY'] = 'on';
+        setAtpConsent(true, ackPath, now, env);
         return { prompted: true, decision: 'yes', reason: 'user_accepted' };
     }
     if (answer === 'n' || answer === 'no') {
-        setAtpConsent(false, ackPath, now);
+        setAtpConsent(false, ackPath, now, env);
         return { prompted: true, decision: 'no', reason: 'user_declined' };
     }
     return { prompted: true, decision: 'later', reason: 'user_postponed' };

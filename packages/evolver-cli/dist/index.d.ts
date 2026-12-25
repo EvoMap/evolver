@@ -169,6 +169,7 @@ export interface InjectDeps {
 }
 /**
  * `evolver inject session-start`: the SessionStart hook entrypoint (the command every installer registers).
+ * Installed hooks admit only witnessed project methods on startup/resume. Manual reads retain the approved pool.
  * It selects the eligible local genes, composes the SessionStart injection WITH the value recap (#113) through
  * core's `composeSessionStartWithRecap`, prints only a quiet memory hint when at least one approved gene actually
  * lands in the prompt, AND — this is #123 — wires the inject emission seam so a `value.inject` root_event is

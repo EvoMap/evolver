@@ -1029,7 +1029,7 @@ export async function runSetupHooks(argv, store, review, deps = {}) {
     // has a real production caller even without the daemon running.
     const cursorStore = runtime === 'cursor' ? store ?? new assetstore.LocalJsonlProvider(events.assetsDir()) : undefined;
     const cursorGenes = cursorStore
-        ? await currentTopCursorGenes(cursorStore, review ?? reviewLedgerForStore(cursorStore))
+        ? await currentTopCursorGenes(cursorStore, review ?? reviewLedgerForStore(cursorStore), undefined, undefined, configRoot)
         : undefined;
     let r;
     try {

@@ -184,6 +184,7 @@ export class PublicHubCapability {
         this.http = new HubFetch({
             baseUrl: opts.baseUrl, auth: opts.auth, fetchFn: opts.fetchFn, senderId: opts.senderId,
             authTimeoutMs: opts.authTimeoutMs, deadlineScheduler: opts.deadlineScheduler,
+            ...(opts.env ? { env: opts.env } : {}),
         });
         this.recipes.execution = createRecipeExecution(opts);
         this.triggerFeedback = createTriggerFeedbackCapability(async (method, path, body) => {
@@ -228,11 +229,27 @@ export class PublicHubCapability {
             delete fingerprint.evolver_version;
         return fingerprint;
     }
+    async postHelloEnvelope(payload) {
+        const envelope = gepEnvelope('hello', payload);
+        const messageId = typeof envelope['message_id'] === 'string' ? envelope['message_id'] : undefined;
+        try {
+            return await this.http.call('POST', '/a2a/hello', envelope);
+        }
+        catch (err) {
+            if (err instanceof HubClientError && err.status === 400 && isUnsupportedRecipeCapabilitiesError(err)) {
+                return await this.http.call('POST', '/a2a/hello', gepEnvelope('hello', {
+                    ...payload,
+                    capabilities: { supported_types: ['publish', 'fetch', 'mailbox', 'questions'] },
+                }, messageId ? { messageId } : {}));
+            }
+            throw err;
+        }
+    }
     async hello(opts) {
         try {
             const sender = this.opts.senderId();
             const evolverVersion = this.evolverVersionForWire(opts.evolverVersion);
-            const body = await this.http.call('POST', '/a2a/hello', gepEnvelope('hello', {
+            const body = await this.postHelloEnvelope({
                 rotate_secret: opts.rotate,
                 capabilities: { supported_types: ['publish', 'fetch', 'mailbox', 'questions'], recipe_execution: { version: 1, modes: ['caller'] } },
                 agent_name: '@evomap/evolver-proxy',
@@ -246,7 +263,7 @@ export class PublicHubCapability {
                 // `missing_env_fingerprint` and 403-antibodies /a2a/fetch (#555).
                 env_fingerprint: this.envFingerprintForWire(evolverVersion),
                 ...this.clientsForWire(),
-            }));
+            });
             const payload = asRecord(body['payload']) ?? body;
             const retryAfterMs = numberField(payload, 'retry_after_ms') ?? numberField(payload, 'retryAfterMs');
             const rateLimitUntilMs = numberField(payload, 'rate_limit_until_ms') ?? numberField(payload, 'rateLimitUntilMs');
@@ -443,6 +460,7 @@ export class PublicHubCapability {
     }
     async fetchPage(query, options) {
         reference.assertExecutionEligible(query, this.referenceScope);
+        const isRecall = Boolean(query.text || query.signalsAny?.length);
         // #69: map camelCase SearchQuery → hub snake_case wire (signalsAny → signals) before sending.
         // /a2a/fetch responses are FULL GEP envelopes (buildResponse('fetch', …)); the rows live at payload.results,
         // NOT at the top level. Reading body.results here always yielded [] — every fetch silently returned nothing.
@@ -453,7 +471,7 @@ export class PublicHubCapability {
             if (confirmation)
                 return confirmation;
             const rows = assetCandidatesFromBody(body);
-            const assets = rows.map(unwrapFetchDeliveryRow);
+            const assets = rows.map(isRecall ? unwrapRecallDeliveryRow : unwrapFetchDeliveryRow);
             const payload = asRecord(body['payload']) ?? body;
             const hasResultList = [body['assets'], body['results'], payload['assets'], payload['results']].some((rows) => rows !== undefined);
             const bountyFallback = assets.length === 0 && hasResultList && consistentSearchMiss(body)
@@ -693,6 +711,9 @@ export class PublicHubCapability {
         const timeSavedSeconds = optionalReuseMetric(report, 'timeSavedSeconds', 'time_saved_seconds', 'invalid_time_saved_seconds');
         if ('reason' in timeSavedSeconds)
             return { recorded: false, reason: timeSavedSeconds.reason };
+        if (hubNs.reuseEvidenceDisposition(report.outcome, report.evidence) === 'conflict') {
+            return { recorded: false, terminal: true, reason: 'unused_reuse_conflict' };
+        }
         try {
             const evidence = report.evidence;
             const body = await this.http.call('POST', `/a2a/assets/${encodeURIComponent(assetId)}/reuse-result`, {
@@ -1322,6 +1343,21 @@ function newbieFetchConfirmation(body) {
         return undefined;
     return { assets: [], confirmRequired: true, creditCostPreview: asRecord(payload['credit_cost_preview']) ?? {} };
 }
+// Similarity belongs to the recall query. By-id, sync and account reads must not pick up
+// an extra field that can change the canonical hash used by publish verification.
+function unwrapRecallDeliveryRow(row) {
+    const asset = unwrapFetchDeliveryRow(row);
+    if (asset === row)
+        return asset;
+    const outer = row['similarity'];
+    if (typeof outer !== 'number' || !Number.isFinite(outer))
+        return asset;
+    // Neither layer should lift a lower score above the consumer's threshold.
+    const inner = asset['similarity'];
+    if (typeof inner === 'number' && Number.isFinite(inner) && inner <= outer)
+        return asset;
+    return { ...asset, similarity: outer };
+}
 // Delivery-row metadata carried over onto the unwrapped GEP record. Ranking fields are consumed by
 // hubReuse and stripped before canonical storage. `payload_backfill_reason` must also survive this
 // boundary so integrity consumers can report that the Hub synthesized the payload (#570). Do not
@@ -1921,6 +1957,14 @@ function heartbeatResultFromBody(httpStatus, body) {
         ...(forceUpdate ? { forceUpdate } : {}),
         ...(capabilityGaps !== undefined ? { capabilityGaps } : {}),
     };
+}
+function isUnsupportedRecipeCapabilitiesError(err) {
+    const rec = asRecord(err.body);
+    const code = String(rec?.['code'] ?? rec?.['error'] ?? '').toLowerCase();
+    if (code === 'invalid_capabilities')
+        return true;
+    const message = String(rec?.['message'] ?? '').toLowerCase();
+    return message.includes('supported_types') && message.includes('capabilities');
 }
 function isNodeMergedResponse(body, payload) {
     return [

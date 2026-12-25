@@ -3,7 +3,7 @@ export { contextDeliveryRejectionCode, measureContextReadStage, startContextRead
 export { acquireContextRead, withContextRead } from './assetstore/contextRead.js';
 export { ForeignJsonlSource } from './assetstore/foreignJsonlSource.js';
 export { isBuiltInPromptProvider } from './assetstore/promptAdapterTrust.js';
-export { approvedGenesFromSnapshot, reviewLedgerForStore, provenanceStoreForStore } from './assetstore/reviewFilter.js';
+export { approvedGenesFromSnapshot, approvedGenesForProject, reviewLedgerForStore, provenanceStoreForStore } from './assetstore/reviewFilter.js';
 export { assembleGeneContext } from './assetstore/geneContext.js';
 export { benchmarkContext, compactQualificationReceipts } from './assetstore/sourceQualification.js';
 export { assetsDir, assetCallLogPath, evomapHome, rootEventsPath } from './events/paths.js';

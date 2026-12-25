@@ -29,6 +29,7 @@ export type AutoDistillLlmResult = {
     candidate?: algo.GeneCandidate;
 };
 export interface LlmDistillRunnerResult {
+    termination?: 'exit' | 'timeout' | 'cancelled';
     exitCode: number | null;
     stdout: string;
     stderr?: string;
@@ -42,7 +43,7 @@ export type LlmDistillRunner = (prompt: string, ctx: {
 export interface AutoDistillLlmOptions {
     mode?: AutoDistillLlmMode;
     env?: NodeJS.ProcessEnv;
-    store: assetstore.AssetStoreProvider;
+    store: Pick<assetstore.LocalJsonlProvider, 'list' | 'listLatestMatching' | 'put'>;
     review?: assetstore.ReviewLedger;
     ingestor?: events.Ingestor;
     statePath?: string;

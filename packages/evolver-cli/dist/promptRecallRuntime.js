@@ -22,6 +22,35 @@ const PROMPT_RECALL_TOKEN_CHARS = 96;
 const PROMPT_RECALL_GENE_FIELD_CHARS = 512;
 const PROMPT_RECALL_YIELD_EVERY_GENES = 8;
 const NON_SPACE_SCRIPT = /[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Thai}]/u;
+// Optional Desktop matching stays inside the approved snapshot and existing
+// prompt budget. Never match fragments from different truncated segments.
+function stems(words) {
+    return words.filter(w => w.length >= 3 && !/^(the|and|across|from|for|with|into|between|are|that)$/.test(w))
+        .map(w => w.replace(/([a-z]{4,})ing$/, '$1').replace(/([a-z]{2,}[^s])s$/, '$1').replace(/([a-z]{5,})e$/, '$1'));
+}
+export function phraseVariant(pattern, segments) {
+    if (!/^[a-z ]{12,120}$/i.test(pattern))
+        return false;
+    const need = stems(pattern.toLowerCase().split(/ +/));
+    if (need.length < 3 || need.length > 10 || new Set(need).size < 3)
+        return false;
+    return segments.some(have => have.some((word, start) => {
+        if (word !== need[0])
+            return false;
+        let matched = 1;
+        let extra = 0;
+        for (let k = start + 1; k < have.length && matched < need.length; k++) {
+            if (have[k] === need[matched])
+                matched++;
+            else if (++extra > 1 || /^(not|never|without|exclude|avoid)$/.test(have[k]))
+                break;
+        }
+        if (matched === need.length)
+            return true;
+        // A diagnostic often ends in a symptom absent in a how-to question.
+        return matched >= 3 && /^(?:(?:calculated|reported|computed|counted) )?(?:incorrectly|wrong|mismatch|error|failed)$/.test(need.slice(matched).join(' '));
+    }));
+}
 function promptRecallMaxGenes(env) {
     const parsed = Number.parseInt(String(env['EVOLVER_RECALL_MAX'] ?? ''), 10);
     return Number.isFinite(parsed) && parsed > 0 && parsed <= PROMPT_RECALL_MAX_GENES
@@ -235,6 +264,7 @@ function literalSignalHits(promptIndex, patterns, literalSegments) {
                 || (trimmed.startsWith('/') && trimmed.lastIndexOf('/') > 0))
                 return false;
             return containsSequence(promptIndex, normalizedAliasTokens(trimmed))
+                || (promptIndex.segments !== undefined && phraseVariant(trimmed, promptIndex.segments))
                 || (literalSegments.length > 0 && containsNonSpaceLiteral(literalSegments, trimmed));
         });
         if (matched)
@@ -287,16 +317,19 @@ async function rankPromptGenes(approved, receipts, promptIndex, literalSegments,
     }
     return ranked.sort((left, right) => (right.literalHits - left.literalHits || right.semanticScore - left.semanticScore || left.assetKey.localeCompare(right.assetKey)));
 }
-async function selectPromptMemories(prompt, snapshot, maxGenes, budget, store, env, explicitRecipes, benchmark) {
+async function selectPromptMemories(prompt, snapshot, maxGenes, budget, store, env, projectDir, explicitRecipes, benchmark) {
     const tokenSegments = promptTokenSegments(prompt);
     const promptTokens = tokenSegments.flat();
     const literalSegments = promptLiteralSegments(prompt);
     if (promptTokens.length === 0 && literalSegments.length === 0)
         return { genes: [] };
     const promptIndex = buildPromptSequenceIndex(tokenSegments);
+    if (env['EVOLVER_RECALL_VARIANTS'] === '1')
+        promptIndex.segments = tokenSegments.map(stems);
     const boundedPrompt = promptTokens.join(' ');
     const receipts = new Map();
-    const approved = recall.approvedGenesFromSnapshot(snapshot, PROMPT_RECALL_SCAN_LIMIT, {
+    const approved = await recall.approvedGenesForProject(store, snapshot, PROMPT_RECALL_SCAN_LIMIT, {
+        projectDir,
         recent: true,
         signal: budget.signal, deadlineAt: budget.deadlineAt,
         ...(benchmark ? { benchmark } : {}),
@@ -622,7 +655,7 @@ async function runPromptRecallHookOwned(argv, deps) {
                 if (deps.provenance)
                     snapshot = { ...snapshot, provenance: deps.provenance.snapshot() };
             }
-            return selectPromptMemories(prompt, snapshot, promptRecallMaxGenes(env), budget, store, env, deps.recipes, recall.benchmarkContext(env['EVOLVER_BENCHMARK_ID']));
+            return selectPromptMemories(prompt, snapshot, promptRecallMaxGenes(env), budget, store, env, input.cwd, deps.recipes, recall.benchmarkContext(env['EVOLVER_BENCHMARK_ID']));
         }));
         try {
             if (selection.genes.length > 0 && snapshot) {

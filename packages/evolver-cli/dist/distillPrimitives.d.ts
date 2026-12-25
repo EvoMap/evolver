@@ -1,4 +1,4 @@
-import { algo, type signals } from '@evomap/evolver-core';
+import { algo, signals } from '@evomap/evolver-core';
 import type { NormalizedTurn } from '@evomap/evolver-runtime-adapters';
 /** Short matchable signal tokens from STRONG signals (error classes) and SUCCESS signals (verified capabilities).
  *  Every strong signal yields ≥1 token: if it has no toolName and matches no known error class (e.g. `FAILED: …` or

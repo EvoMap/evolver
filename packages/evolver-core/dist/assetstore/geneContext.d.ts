@@ -19,6 +19,8 @@ export interface GeneContextOmission {
  * Capsule qualification is ALWAYS taken from queryRelatedCapsules' source, not from these maps.
  */
 export interface GeneContextEligibility {
+    /** When set, rank only examples from the checkout that qualified the method. */
+    exampleProjectFingerprint?: string;
     provenance: ReadonlyMap<string, ProvenanceRecord>;
     review: ReadonlyMap<string, ReviewRecord>;
     benchmark?: BenchmarkContext;
@@ -123,8 +125,17 @@ export declare function renderGeneContext(projections: readonly GeneContextProje
     contentMode?: GeneContextContentMode;
     budget?: GeneContextBudget;
 }): RenderedGeneContext;
+/** Return exact Gene hashes vouched for by this project's eligible Capsules. A logical id must identify one version. */
+export declare function projectWitnesses(genes: readonly AssetRecord[], capsules: readonly AssetRecord[], fingerprint: string, eligibility: GeneContextEligibility): Set<string>;
 /** Shared render/recall gate. The caller must supply this asset's own source maps, including for a Capsule. */
 export declare function assetContextEligibilityReason(asset: AssetRecord, eligibility: GeneContextEligibility): GeneContextOmissionReason | undefined;
+/** Scope is a selection constraint, including for summary-only reads with no example budget. */
+export declare function witnessedProjectGenes(store: AssetStoreProvider, bound: readonly AssetRecord[], eligibility: GeneContextEligibility, options: {
+    projectDir?: unknown;
+    signal?: AbortSignal;
+    deadlineAt?: number;
+    onProjectFingerprint?: (fingerprint: string) => void;
+}): Promise<Set<string>>;
 /** Assemble already-selected Genes without changing their selection order or reading remote assets.
  * @example
  * const result = await assetstore.assembleGeneContext({

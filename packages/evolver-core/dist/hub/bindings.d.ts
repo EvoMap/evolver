@@ -14,6 +14,8 @@ export declare class PublishRejectedError extends Error {
 /** makeHubBindings options. Pre-publish sanitize is on by default (both public + private adapters share this single chokepoint). */
 export interface HubBindingsOptions {
     referenceScope?: ReferenceScope;
+    /** Local asset authority may deny a valid bundle before the outbound projection. */
+    verifyPublishScope?: (bundle: readonly AssetRecord[]) => Promise<void>;
     /** 由 composition root 从宿主 durable ledger 验证，不能把客户端 receipt 当作授权。 */
     verifyPublishBinding?: (bundle: readonly AssetRecord[], receipt: unknown) => void | Promise<void>;
     sanitize?: {

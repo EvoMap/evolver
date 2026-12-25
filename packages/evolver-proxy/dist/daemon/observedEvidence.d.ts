@@ -26,6 +26,12 @@ export interface VerificationContext {
         envelopeId: string;
         assetIds: string[];
     };
+    /** A publication taken back because its envelope was dead-lettered; it is restored if that envelope is replayed and delivered. */
+    refusedPublication?: {
+        at: string;
+        envelopeId: string;
+        assetIds: string[];
+    };
     /** The stored Capsule a candidate is built from: the whole route without a plan, the fallback when a rerun cannot run. */
     draftCapsuleAssetId?: string;
 }
@@ -36,6 +42,9 @@ export declare class VerificationContextStore {
     get(geneAssetId: string): VerificationContext | undefined;
     /** A Gene is addressed by its content, so once it is published a later plan for it keeps that mark. */
     put(context: VerificationContext): void;
+    /** The one write that drops a publication mark: its envelope was dead-lettered, so the Hub never took it. */
+    retractPublication(geneAssetId: string, envelopeId: string, lastAttempt: NonNullable<VerificationContext['lastAttempt']>): boolean;
+    private write;
     list(): VerificationContext[];
 }
 /** Old sidecars may already have lost cwd occurrences and must be observed again. */

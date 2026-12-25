@@ -5,7 +5,7 @@
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, isAbsolute, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { events, assetstore, algo, exec, ops, observers, hooks, material as materialNs, util, verify, hub as hubNs, daemon as daemonNs, personality, signals as signalNs } from '@evomap/evolver-core';
 import { runRequiredSandboxedValidation } from './requiredSandboxValidation.js';
@@ -605,6 +605,19 @@ export function taskReceiverRepo(env, allowedRoots) {
 /** Runners cleared to take work off the queue, rather than only keeping the daemon alive. */
 export function canExecuteQueue(runner) {
     return runner === 'gemini' || runner === 'llm';
+}
+export function autoExecSetupHint(home, cfg) {
+    const steps = [];
+    if (!canExecuteQueue(cfg.runner)) {
+        steps.push('execute queue is disabled for the configured built-in runner. Choose "runner":"llm" with a configured provider or review the experimental "runner":"gemini" boundary.');
+    }
+    if (cfg.allowedRoots.length === 0) {
+        const example = process.platform === 'win32' ? 'C:/projects/my-repo' : '/path/to/my-repo';
+        steps.push(`allowlist empty (deny-by-default). Set "allowedRoots":${JSON.stringify([example])} using the absolute path of a trusted local Git repository.`);
+    }
+    if (!steps.length)
+        return '';
+    return `evolver autoexec: ${steps.join(' ')} Edit ${JSON.stringify(resolve(home, 'config.json'))} and restart autoexec. Non-execution daemon duties remain active.\n`;
 }
 /** Keep unsupported built-in runners away from the execution queue without stopping the resident daemon. */
 export function runnerBoundAutoExecPass(runner, dirs, runOne, options = {}) {
@@ -1960,10 +1973,13 @@ export function defaultSessionDirs(env = process.env) {
     if (override && override.trim())
         return override.split(',').map((s) => s.trim()).filter(Boolean);
     const h = homedir();
+    // Profile roots also hold plugins, caches and worktrees. A relative override must not select another profile.
+    const codexHome = env['CODEX_HOME']?.trim() || join(h, '.codex');
+    const claudeHome = env['CLAUDE_CONFIG_DIR']?.trim() || join(h, '.claude');
     const dirs = [
-        join(h, '.claude'),
+        ...(isAbsolute(claudeHome) ? [join(claudeHome, 'projects')] : []),
         join(h, '.cursor'),
-        join(h, '.codex'),
+        ...(isAbsolute(codexHome) ? [join(codexHome, 'sessions'), join(codexHome, 'archived_sessions')] : []),
         join(h, '.gemini', 'tmp'),
         join(h, '.gemini', 'antigravity'),
         join(h, '.gemini', 'antigravity-ide'),
@@ -2005,8 +2021,8 @@ export function resolveDistillProducer(env, opts) {
     const materialStore = opts.materialStore ?? new materialNs.MaterialStore({ path: events.materialStorePath() });
     const watermarkStore = opts.watermarkStore ?? new materialNs.WatermarkStore(events.materialWatermarkPath());
     const consumer = opts.consumer ?? new materialNs.ConsumerGroups({ store: materialStore, path: join(dirname(events.materialStorePath()), 'distill-consumer.json') });
-    const observer = resolveDistillObserver({ consumer, store, review, ingestor: opts.ingestor, ...(opts.maxPerTick !== undefined ? { maxPerTick: opts.maxPerTick } : {}) });
-    const tick = () => runSessionIngestTick(sessionDirs, { materialStore, watermarkStore,
+    const observer = resolveDistillObserver({ env, consumer, store, review, ingestor: opts.ingestor, ...(opts.maxPerTick !== undefined ? { maxPerTick: opts.maxPerTick } : {}) });
+    const tick = () => runSessionIngestTick(sessionDirs, { env, materialStore, watermarkStore,
         ingestor: opts.ingestor, ...(opts.contextIngestor !== undefined ? { contextIngestor: opts.contextIngestor } : {}) });
     return { enabled: true, observer, tick, sessionDirs };
 }
@@ -2046,7 +2062,7 @@ export function resolveAutoDistillTranscript(env, opts) {
     return {
         enabled: true, mode,
         tick: () => runTranscriptDistillTick({
-            files: scanSessionDirs(sessionDirs), store: opts.store, env, cwd: process.cwd(),
+            files: scanSessionDirs(sessionDirs, env), store: opts.store, env, cwd: process.cwd(),
             ...(opts.review ? { review: opts.review } : {}), ...(opts.ingestor ? { ingestor: opts.ingestor } : {}),
         }),
     };
@@ -2122,9 +2138,9 @@ export async function runAutoExec(rawArgv) {
     const home = argv.find((a) => !a.startsWith('-')) ?? join(events.evomapHome(), 'autoexec');
     const dirs = ensureAutoExecDirs(home);
     const cfg = readAutoExecConfig(home);
-    if (!canExecuteQueue(cfg.runner)) {
-        process.stderr.write('evolver autoexec: execute queue is disabled for the configured built-in runner; non-execution daemon duties remain active. Set "runner":"llm" (no agent CLI needed) or "runner":"gemini" after reviewing its experimental capability boundary\n');
-    }
+    const setupHint = autoExecSetupHint(home, cfg);
+    if (setupHint)
+        process.stderr.write(setupHint);
     // Solo mode (--solo): the "constrained wild" profile. Hard-cut network + ATP
     // at the SOURCE — in-process, before any resolve* below reads its env gate — so
     // both the startup wiring and any in-cycle path see them disabled. This is the
@@ -2346,8 +2362,6 @@ export async function runAutoExec(rawArgv) {
     const uninstallBrokenPipeGuards = installAutoexecBrokenPipeGuards();
     const reuseEnabled = process.env['EVOLVER_REUSE_BEFORE_SOLVE'] === '1' && feedbackBinding.bound() !== undefined;
     process.stdout.write(`evolver autoexec: runner=${cfg.runner} queue=${dirs.tasks} allowlist=${JSON.stringify(cfg.allowedRoots)} poll=${cfg.pollMs}ms reuse=${reuseEnabled ? 'on' : 'off'} reuse-signal=${reuseSignalOn ? 'on' : 'off'} semantic-idf=${semanticIdfOn ? 'on' : 'off'} selection-policy=${selectionPolicy} selection-guard=${selectionGuard} selection-floor=${selectionFloor === undefined ? 'unset' : selectionFloor} questions=${hubQuestionLink ? 'on' : 'off'} permit=${solidifyPermit ? 'on' : 'off'} value-digest=${digest.enabled ? 'on' : 'off'} reflection=${reflection.enabled ? 'on' : 'off'} learning-trace=${learningTrace.enabled ? `on(upload=${learningTrace.upload})` : 'off'} memory-event-mirror=${memoryEventMirror.enabled ? 'on' : `off(${memoryEventMirror.reason ?? 'no_hub'})`} cursor-rewrite=${cursorRewrite.enabled ? 'on' : `off(${cursorRewrite.reason})`} auto-distill=${distill.enabled ? 'on' : 'off'} auto-distill-llm=${llmDistill.enabled ? llmDistill.mode : 'off'} auto-distill-anti-gene=${antiGeneDistill.enabled ? antiGeneDistill.mode : 'off'} auto-distill-transcript=${transcriptDistill.enabled ? transcriptDistill.mode : 'off'} atp-autodeliver=${atpAutoDeliver.enabled ? 'on' : `off(${atpAutoDeliver.reason})`} task-receiver=${taskReceiver.enabled ? `on(repo=${taskReceiverRepo(process.env, cfg.allowedRoots)})` : `off(${taskReceiver.reason})`}\n`);
-    if (cfg.allowedRoots.length === 0)
-        process.stdout.write('  (allowlist empty → deny-by-default: nothing runs until you add a repo to config.json)\n');
     // Single-instance lock (#106): a second daemon on the same home would double-process the queue. That is harmless
     // for correctness (store + event writes are file-locked and watermark-idempotent) but wasteful, so refuse rather
     // than pile on. Stale locks (a crashed prior daemon) are auto-reclaimed by acquireLock's pid-liveness check.

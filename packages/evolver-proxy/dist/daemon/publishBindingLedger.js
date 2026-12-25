@@ -197,7 +197,7 @@ export class PublishBindingLedger {
         const capsule = bundle[0];
         if (capsule.type !== 'Capsule')
             return false;
-        const reference = parentReference(capsule);
+        const reference = capsuleParentReference(capsule);
         if (!reference)
             return false;
         // 先发 Gene：parent 之前已由本节点提交发布（发布中或已发布成功）。
@@ -273,7 +273,7 @@ export class PublishBindingLedger {
  * wire schema 用 `gene`；`gene_id` 只作为等价别名接受。
  * `gene` 存在但为空时不回退到别名——缺 parent 就该被拒。
  */
-function parentReference(capsule) {
+export function capsuleParentReference(capsule) {
     const reference = capsule['gene'] ?? capsule['gene_id'];
     return typeof reference === 'string' ? reference.trim() : '';
 }

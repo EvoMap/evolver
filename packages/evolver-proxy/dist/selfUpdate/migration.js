@@ -20,6 +20,7 @@
 // that keeps later foreground startups fail-closed until signed lifecycle reconciliation
 // proves a committed or cleanly rolled-back terminal outcome.
 import { execFileSync } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { chmod as fsChmod, link as fsLink, lstat, mkdir as fsMkdir, open as fsOpen, readFile as fsReadFile, realpath as fsRealpath, rename as fsRename, rm as fsRm, rmdir as fsRmdir, unlink as fsUnlink, writeFile as fsWriteFile, } from 'node:fs/promises';
@@ -33,7 +34,7 @@ import { resolveSelfUpdatePublicKey } from './builtinKey.js';
 import { downloadReleaseArtifact, releaseAssetName, resolveGithubReleaseManifest, } from './releaseBinary.js';
 import { preflightManagedStagedBinary } from './transaction.js';
 import { getCurrentVersion } from './version.js';
-import { BOOTSTRAP_ATTEMPT_FILE, looksLikeContainer, readBootstrapAttempt, recentBootstrapFailure, recordBootstrapAttempt, resolveBootstrapStateDir, sameBootstrapAttempt, } from './bootstrap.js';
+import { BOOTSTRAP_ATTEMPT_FILE, bootstrapRegistrationIntentPresent, durableBootstrapAttemptGeneration, looksLikeContainer, readBootstrapAttempt, recentBootstrapFailure, recordBootstrapAttempt, resolveBootstrapStateDir, sameBootstrapAttempt, } from './bootstrap.js';
 /** Canonical migration transaction state written next to the bootstrap attempt marker. */
 const MIGRATION_STATE_FILE = 'migration.json';
 // Keep the child transaction deadline shorter than its parent observation deadline so the
@@ -1089,7 +1090,9 @@ function acquireMigrationLease(directory) {
     const lockPath = join(directory, MIGRATION_LOCK_FILE);
     let owner;
     try {
-        owner = util.acquireLock(lockPath, { maxTries: 1, waitMs: 0 });
+        // Reclaiming a dead owner's lock consumes one attempt. Still acquire the
+        // lease normally on the next attempt: a competing proxy may have won it.
+        owner = util.acquireLock(lockPath, { maxTries: 2, waitMs: 0 });
     }
     catch (error) {
         const code = typeof error === 'object' && error !== null ? error.code : undefined;
@@ -1343,20 +1346,12 @@ const EXITED_PROCESS_STATUSES = new Set(['dead', 'pid_reused']);
 const IPC_RELEASE_PROBE_TIMEOUT_MS = 1_000;
 // POSIX keeps an unlinked executable running, so a removed target does not prove its service
 // released IPC ownership. The readiness receipt names the last service that bound the IPC port and
-// its processes; re-migration needs those processes proven gone and the port itself unclaimed. The
-// receipt is deliberately not bound to the migration intentId: `evolver lifecycle bootstrap` can
-// legitimately re-register the service under a newer transaction, and the port probe covers any
-// older service that might still listen regardless of which transaction started it. With no marker,
-// readiness or journal left, `lifecycle remove-service` already unloaded the committed service; the
-// port this proxy is about to bind is then the only IPC owner left to prove released.
+// its processes; re-migration needs those processes proven gone and the port itself unclaimed.
+// The lifecycle transaction may be newer than the migration intent after re-registration.
 async function attestedServiceReleasedIpc(env, options) {
     const stateDir = resolveBootstrapStateDir(env);
     const markerRaw = readTrustedMigrationStateText(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_SUCCESS_FILE), options);
     const readinessRaw = readTrustedMigrationStateText(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_READINESS_FILE), options);
-    if (markerRaw === undefined && readinessRaw === undefined) {
-        return !lifecycleBootstrapJournalPresent(stateDir)
-            && await loopbackPortRefusesConnections(configuredIpcUrl(env));
-    }
     const marker = markerRaw === undefined ? undefined : coreBootstrap.parseLifecycleBootstrapMarkerJson(markerRaw);
     const readiness = readinessRaw === undefined
         ? undefined
@@ -1369,30 +1364,14 @@ async function attestedServiceReleasedIpc(env, options) {
     ].every((owner) => EXITED_PROCESS_STATUSES.has(util.inspectFileLockOwnerProcess(owner)));
     return processesExited && await loopbackPortRefusesConnections(readiness.ipcUrl);
 }
-function lifecycleBootstrapJournalPresent(stateDir) {
-    try {
-        lstatSync(join(stateDir, coreBootstrap.LIFECYCLE_BOOTSTRAP_JOURNAL_FILE));
-        return true;
-    }
-    catch (error) {
-        return !isErrno(error, 'ENOENT');
-    }
-}
-function configuredIpcUrl(env) {
-    return `http://127.0.0.1:${resolveIpcPort(env) ?? DEFAULT_IPC_PORT}`;
-}
 function loopbackPortRefusesConnections(ipcUrl) {
-    let port;
-    try {
-        port = Number(new URL(ipcUrl).port);
-    }
-    catch {
+    const url = coreBootstrap.parseLifecycleBootstrapIpcUrl(ipcUrl);
+    if (!url)
         return Promise.resolve(false);
-    }
-    if (!Number.isInteger(port) || port <= 0)
-        return Promise.resolve(false);
+    const port = Number(url.port);
+    const host = url.hostname === '[::1]' ? '::1' : url.hostname;
     return new Promise((resolve) => {
-        const socket = connect({ host: '127.0.0.1', port });
+        const socket = connect({ host, port });
         const settle = (refused) => {
             socket.destroy();
             resolve(refused);
@@ -1401,6 +1380,248 @@ function loopbackPortRefusesConnections(ipcUrl) {
         socket.once('connect', () => settle(false));
         socket.once('error', (error) => settle(isErrno(error, 'ECONNREFUSED')));
     });
+}
+async function assertDetachedMigrationTargetAbsent(record, assertCurrent) {
+    const directory = dirname(record.destPath);
+    await assertSafeExistingMigrationTargetDirectory(dirname(directory), directory, assertTrustedMigrationDirectoryChain);
+    assertCurrent();
+    if (!await committedTargetWasRemoved(record)) {
+        throw new Error('detached_migration_target_or_quarantine_present');
+    }
+    assertCurrent();
+}
+async function assertServiceEndpointsReleased(runtime, previousUrl, published, attestedIpc) {
+    // The service can outlive its registration. Port zero requests an ephemeral
+    // listener, so only a published URL identifies the actual endpoint.
+    const port = resolveIpcPort(runtime) ?? DEFAULT_IPC_PORT;
+    const endpoints = new Set([previousUrl, published, attestedIpc]);
+    if (port !== 0)
+        endpoints.add(`http://127.0.0.1:${port}`);
+    else if (!previousUrl && !published && !attestedIpc)
+        throw new Error('detached_migration_ipc_unknown');
+    for (const url of endpoints) {
+        if (url && !await loopbackPortRefusesConnections(url))
+            throw new Error('detached_migration_ipc_not_released');
+    }
+}
+function matchesServiceMigrationAttempt(record, attempt) {
+    if (attempt.status === 'absent')
+        return true;
+    const details = JSON.parse(attempt.raw);
+    if (details['intentId'] !== undefined && details['intentId'] !== record.intentId)
+        return false;
+    // Re-registration may update only the journal, leaving an earlier
+    // success receipt or ambiguity. Never consume a later attempt.
+    if (attempt.attemptedAt > Date.parse(record.attemptedAt))
+        return false;
+    return attempt.outcome === 'migration_ambiguous'
+        || (attempt.outcome === 'migrated' && details['detail'] === record.destPath);
+}
+// Capture before probing or removing a service. A bootstrap transaction ID is
+// not a migration intent ID, and a new registration can reuse the same path.
+export function captureServiceMigrationCleanup(stateDir, runtime, publishedIpc) {
+    const env = { EVOLVER_LIFECYCLE_STATE_DIR: stateDir };
+    const path = join(stateDir, MIGRATION_STATE_FILE);
+    const raw = readTrustedMigrationStateText(path);
+    if (raw === undefined)
+        return;
+    const record = parseCanonicalMigrationState(raw);
+    if (!record || (record.state !== 'blocked' && record.state !== 'committed'))
+        return;
+    const generation = statMigrationStateLeafSync(path);
+    const attempt = readBootstrapAttempt(env, {});
+    if (attempt.status === 'invalid' || !matchesServiceMigrationAttempt(record, attempt))
+        return;
+    const previousUrl = publishedIpc();
+    // Keep both sides of the attempt-first unlink recoverable. Replacing a
+    // journal or attempt with identical bytes still creates a new generation.
+    const afterAttempt = removalDigest([raw, ...[generation.ino, generation.birthtimeNs, generation.nlink, generation.size,
+            generation.mtimeNs, generation.ctimeNs, generation.mode, generation.uid, generation.gid].map(String)]);
+    const snapshot = attempt.status === 'absent' ? afterAttempt
+        : removalDigest([afterAttempt, attempt.raw, durableBootstrapAttemptGeneration(attempt)]);
+    const reclaim = async (assertDetached, attestedIpc) => {
+        const lease = acquireMigrationLease(stateDir);
+        try {
+            const published = publishedIpc();
+            await assertServiceEndpointsReleased(runtime, previousUrl, published, attestedIpc);
+            const assertGeneration = () => {
+                lease.assertOwnershipCurrent();
+                if (bootstrapRegistrationIntentPresent(env)
+                    || lstatSync(migrationRegistrationTargetQuarantinePath(record.destPath, record.intentId), { throwIfNoEntry: false })
+                    || !sameMigrationStateFileSnapshot(generation, statMigrationStateLeafSync(path))) {
+                    throw new Error('detached_migration_generation_changed');
+                }
+                assertAuthoritativeMigrationStateCurrent(env, raw, {});
+            };
+            commitMigrationGeneration(env, raw, {}, attempt, () => {
+                assertGeneration();
+                // Remove the attempt first so an interruption always leaves the
+                // authoritative journal available to the next remove-service.
+                if (attempt.status !== 'absent')
+                    unlinkSync(join(stateDir, BOOTSTRAP_ATTEMPT_FILE));
+                assertGeneration();
+                assertAttemptCurrent(stateDir, undefined);
+                unlinkSync(path);
+            }, () => {
+                // Recheck detachment under both writer locks, before validating the files for unlink.
+                assertDetached();
+                if (publishedIpc() !== published)
+                    throw new Error('detached_migration_ipc_changed');
+            });
+        }
+        finally {
+            lease.release();
+        }
+    };
+    return { targetPath: record.destPath, receipt: { snapshot, afterAttempt }, reclaim };
+}
+function readDetachedMigration(stateDir, targetPath) {
+    const path = join(stateDir, MIGRATION_STATE_FILE);
+    const raw = readTrustedMigrationStateText(path);
+    let generation;
+    const record = raw === undefined ? undefined : parseCanonicalMigrationState(raw);
+    const evidence = readBootstrapAttempt({ EVOLVER_LIFECYCLE_STATE_DIR: stateDir }, {});
+    if (evidence.status === 'invalid')
+        throw new Error('detached_migration_invalid_attempt');
+    // A replacement with identical contents still belongs to a different writer.
+    const attempt = evidence.status === 'absent' ? undefined : [evidence.raw, durableBootstrapAttemptGeneration(evidence)];
+    if (raw === undefined) {
+        if (evidence.status === 'ambiguous' || (evidence.status === 'safe_non_ambiguous' && evidence.outcome === 'migrated')) {
+            throw new Error('detached_migration_legacy_ownership_unresolved');
+        }
+    }
+    else {
+        generation = statMigrationStateLeafSync(path);
+        if (!record || resolvePath(record.destPath) !== record.destPath
+            || migrationPathKey(record.destPath) !== migrationPathKey(targetPath)) {
+            throw new Error('detached_migration_binding_unverified');
+        }
+        if (record.state !== 'rolled_back' && record.state !== 'committed') {
+            throw new Error('detached_migration_not_committed');
+        }
+        if (record.state === 'committed' && !matchesServiceMigrationAttempt(record, evidence)) {
+            throw new Error('detached_migration_generation_changed');
+        }
+    }
+    return { raw, attempt, record, evidence, generation };
+}
+function removalDigest(parts) {
+    return ops.sha256Hex(Buffer.from(JSON.stringify(parts)));
+}
+// A retry may restore the original bytes in place, but must not retire a replacement file.
+function detachedSnapshotDigest({ raw, attempt, generation }) {
+    const identity = generation ? [generation.ino, generation.birthtimeNs].map(String) : [];
+    return removalDigest([raw, attempt, ...identity]);
+}
+// A replay may observe our own terminal write. Only the retirement time changes
+// independently of the registration and attempt observed before detachment.
+function retiredMigrationDigest({ record, attempt }) {
+    if (!record || !('intentId' in record))
+        return undefined;
+    return removalDigest([
+        record.version, record.destPath, record.intentId, record.targetIdentity, record.installOwnership, attempt,
+    ]);
+}
+function assertRemovalGeneration(current, expected) {
+    const { raw, attempt, record } = current;
+    if (expected === null && raw === undefined && attempt === undefined)
+        return;
+    if (expected?.snapshot === detachedSnapshotDigest(current))
+        return;
+    if (expected?.retired && record?.state === 'rolled_back'
+        && record.reason === 'detached_service_target_removed'
+        && expected.retired === retiredMigrationDigest(current))
+        return;
+    throw new Error('detached_migration_generation_changed');
+}
+// The probes can yield. Re-read both files under the migration lease and the
+// attempt writer lock before issuing a receipt or making a terminal write.
+function withDetachedMigrationGeneration(stateDir, current, assertOwners, commit) {
+    const env = { EVOLVER_LIFECYCLE_STATE_DIR: stateDir };
+    const { record, raw, evidence, generation } = current;
+    return commitMigrationGeneration(env, raw, {}, evidence, () => {
+        if (bootstrapRegistrationIntentPresent(env)
+            || (generation && !sameMigrationStateFileSnapshot(generation, statMigrationStateLeafSync(join(stateDir, MIGRATION_STATE_FILE))))) {
+            throw new Error('detached_migration_generation_changed');
+        }
+        if (record?.state === 'committed') {
+            const quarantine = migrationRegistrationTargetQuarantinePath(record.destPath, record.intentId);
+            if (lstatSync(record.destPath, { throwIfNoEntry: false }) || lstatSync(quarantine, { throwIfNoEntry: false })) {
+                throw new Error('detached_migration_target_or_quarantine_present');
+            }
+        }
+        return commit();
+    }, assertOwners);
+}
+/** Capture the exact journal and attempt before the CLI detaches the manager. */
+export async function prepareDetachedStandaloneMigration(stateDir, targetPath, assertLifecycleOwner) {
+    assertLifecycleOwner();
+    assertTrustedMigrationDirectoryChainSync(stateDir);
+    return withMigrationLock(stateDir, async (assertMigrationOwner) => {
+        const current = readDetachedMigration(stateDir, targetPath);
+        const { record } = current;
+        const assertOwners = () => {
+            assertLifecycleOwner();
+            assertMigrationOwner();
+        };
+        assertOwners();
+        if (record?.state === 'committed')
+            await assertDetachedMigrationTargetAbsent(record, assertOwners);
+        return withDetachedMigrationGeneration(stateDir, current, assertOwners, () => {
+            const snapshot = detachedSnapshotDigest(current);
+            const retired = record?.state === 'committed' ? retiredMigrationDigest(current) : undefined;
+            return retired === undefined ? { snapshot } : { snapshot, retired };
+        });
+    });
+}
+function assertAttemptCurrent(stateDir, attempt) {
+    if (readTrustedMigrationStateText(join(stateDir, BOOTSTRAP_ATTEMPT_FILE)) !== attempt) {
+        throw new Error('detached_migration_generation_changed');
+    }
+}
+/** Complete stale binary recovery only after the CLI has durably detached the bound service. */
+export async function finalizeDetachedStandaloneMigration(env, targetPath, assertLifecycleOwner, ipcUrl, receipt) {
+    if (!env['EVOLVER_LIFECYCLE_STATE_DIR']?.trim()
+        || !isAbsolute(targetPath) || resolvePath(targetPath) !== targetPath) {
+        throw new Error('detached_migration_binding_invalid');
+    }
+    const stateDir = resolveBootstrapStateDir(env);
+    const stateEnv = { EVOLVER_LIFECYCLE_STATE_DIR: stateDir };
+    assertLifecycleOwner();
+    assertTrustedMigrationDirectoryChainSync(stateDir);
+    await withMigrationLock(stateDir, async (assertMigrationOwner) => {
+        assertLifecycleOwner();
+        assertMigrationOwner();
+        const current = readDetachedMigration(stateDir, targetPath);
+        if (receipt !== undefined)
+            assertRemovalGeneration(current, receipt);
+        const { record } = current;
+        const assertOwners = (verifyManager) => {
+            assertLifecycleOwner(verifyManager);
+            assertMigrationOwner();
+        };
+        if (record?.state === 'committed')
+            await assertDetachedMigrationTargetAbsent(record, assertOwners);
+        if (!await loopbackPortRefusesConnections(ipcUrl))
+            throw new Error('detached_migration_ipc_not_released');
+        assertOwners(true);
+        if (record?.state === 'committed')
+            await assertDetachedMigrationTargetAbsent(record, assertOwners);
+        withDetachedMigrationGeneration(stateDir, current, () => assertOwners(true), () => {
+            if (record?.state !== 'committed')
+                return;
+            persistAuthoritativeMigrationState(stateEnv, {
+                state: 'rolled_back',
+                version: record.version,
+                destPath: record.destPath,
+                intentId: record.intentId,
+                targetIdentity: record.targetIdentity,
+                installOwnership: record.installOwnership,
+                reason: 'detached_service_target_removed',
+            }, {});
+        });
+    });
+    assertLifecycleOwner();
 }
 function sameMigrationFileId(left, right) {
     return left.dev === right.dev && left.ino === right.ino;
@@ -1919,12 +2140,14 @@ async function completeMigrationRollbackPending(input) {
     // until we can prove no attempt writer superseded the original transaction.
     if (!input.storedAttempt)
         return terminalize();
-    return commitStoredRollback(input.env, input.expectedPayload, input.stateOptions, input.storedAttempt, terminalize);
+    return commitMigrationGeneration(input.env, input.expectedPayload, input.stateOptions, input.storedAttempt, terminalize);
 }
-function commitStoredRollback(env, expectedPayload, options, expectedAttempt, terminalize) {
+function commitMigrationGeneration(env, expectedPayload, options, expectedAttempt, terminalize, assertOwners) {
     const lock = join(resolveBootstrapStateDir(env), BOOTSTRAP_ATTEMPT_FILE + '.lock');
     const owner = util.acquireLock(lock, { maxTries: 1, waitMs: 0 });
     try {
+        // The service-manager probe may block. Validate both files after it, under the writer lock.
+        assertOwners?.();
         assertAuthoritativeMigrationStateCurrent(env, expectedPayload, options);
         const attempt = readMigrationBootstrapAttempt(env, options);
         if (!sameBootstrapAttempt(expectedAttempt, attempt)) {
@@ -2245,7 +2468,15 @@ async function reconcileStoredMigrationRegistration(input) {
  * Never throws: every failure/skip becomes a structured MigrationResult. Only a proven clean
  * failure may continue degraded; ambiguous registration ownership requires foreground exit.
  */
-export function migrateToStandaloneBinary(env, platform = process.platform, options = {}) {
+export async function migrateToStandaloneBinary(env, platform = process.platform, options = {}) {
+    const result = await migrateStandalone(env, platform, options);
+    if (result.reason !== `${SELF_UPDATE_FAILURE_CODES.MIGRATION_INSTALL_FAILED}:migration_in_progress`
+        && result.reason !== `${SELF_UPDATE_FAILURE_CODES.MIGRATION_REGISTER_FAILED}:migration_in_progress`)
+        return result;
+    // Presence only bounds the wait. Re-read the journal and acquire normally even if the owner died mid-wait.
+    const path = join(resolveBootstrapStateDir(env), MIGRATION_LOCK_FILE);
+    for (let poll = 0; poll < 20 && existsSync(path); poll++)
+        await delay(50);
     return migrateStandalone(env, platform, options);
 }
 async function migrateStandalone(env, platform, options, rollbackRetry) {
@@ -2357,7 +2588,7 @@ async function migrateStandalone(env, platform, options, rollbackRetry) {
     }
     const retryCurrentAfterStoredRollback = async (rolledBack) => {
         if (!rolledBack)
-            return migrateToStandaloneBinary(env, platform, options);
+            return migrateStandalone(env, platform, options);
         try {
             assertRolledBackRetryCurrent(env, rolledBack, options);
             if (rolledBack.attempt.status === 'ambiguous' && !rolledBack.retireAmbiguity) {
@@ -2413,7 +2644,7 @@ async function migrateStandalone(env, platform, options, rollbackRetry) {
             return reconciliation.result;
         // Recovery used the exact stored version/destination transaction and durably terminalized
         // it. Re-read the environment only after that authority has been released.
-        return migrateToStandaloneBinary(env, platform, options);
+        return migrateStandalone(env, platform, options);
     }
     if (startupState.classification === 'retryable'
         && startupState.record.state === 'rollback_pending') {

@@ -34,14 +34,24 @@ function n(v) {
     const x = Number(v);
     return Number.isFinite(x) ? x : 0;
 }
-/** USD cost of a usage block under a price (absent price class → 0, never invented). */
+const tokenRates = [
+    ['input_tokens', 'input'], ['output_tokens', 'output'],
+    ['cache_creation_input_tokens', 'cacheCreation'], ['cache_read_input_tokens', 'cacheRead'],
+];
 function costOf(price, usage) {
     if (!price || !usage)
-        return 0;
-    return (n(usage.input_tokens) * n(price.input) +
-        n(usage.output_tokens) * n(price.output) +
-        n(usage.cache_creation_input_tokens) * n(price.cacheCreation) +
-        n(usage.cache_read_input_tokens) * n(price.cacheRead));
+        return undefined;
+    let cost = 0;
+    for (const [tokens, field] of tokenRates) {
+        const count = usage[tokens];
+        if (count === undefined || count === 0)
+            continue;
+        const rate = price[field];
+        if (!Number.isFinite(count) || count < 0 || rate === undefined || !Number.isFinite(rate) || rate < 0)
+            return undefined;
+        cost += count * rate;
+    }
+    return Number.isFinite(cost) ? cost : undefined;
 }
 // ── derivation: route (measured) ──────────────────────────────────────────────────────────────────────────
 /**
@@ -59,6 +69,8 @@ export function deriveRouteEntries(traces, prices) {
             continue;
         const origCost = costOf(prices.priceOf(orig), t.usage);
         const chosenCost = costOf(prices.priceOf(chosen), t.usage);
+        if (origCost === undefined || chosenCost === undefined)
+            continue;
         const saved = origCost - chosenCost;
         if (!(saved > 0))
             continue; // routing to an equal/pricier model saves nothing — never record a negative

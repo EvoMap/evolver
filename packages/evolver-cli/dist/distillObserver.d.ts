@@ -2,6 +2,7 @@ import { assetstore, events, observers, type material as materialNs } from '@evo
 /** Consumer group the distill drain claims under — independent cursor from any other material consumer. */
 export declare const DISTILL_CONSUMER_GROUP = "distill";
 export interface DistillComposition {
+    env?: NodeJS.ProcessEnv;
     /** Consumer group cursor over the MaterialStore (at-least-once claim/ack). */
     consumer: materialNs.ConsumerGroups;
     /** Asset store the draft gene is written to. */

@@ -1,6 +1,6 @@
 {
   "name": "@evomap/evolver-cli",
-  "version": "2.0.65",
+  "version": "2.0.66",
   "private": false,
   "type": "module",
   "engines": {
@@ -27,12 +27,14 @@
     }
   },
   "dependencies": {
-    "@evomap/evolver-core": "2.0.65",
-    "@evomap/evolver-adapter-public": "2.0.65",
-    "@evomap/evolver-mcp": "2.0.65",
-    "@evomap/evolver-proxy": "2.0.65",
-    "@evomap/evolver-runtime-adapters": "2.0.65",
-    "@evomap/evolver-webui": "2.0.65"
+    "@evomap/evolver-adapter-public": "2.0.66",
+    "@evomap/evolver-core": "2.0.66",
+    "@evomap/evolver-mcp": "2.0.66",
+    "@evomap/evolver-proxy": "2.0.66",
+    "@evomap/evolver-runtime-adapters": "2.0.66",
+    "@evomap/evolver-webui": "2.0.66",
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0"
   },
   "repository": {
     "type": "git",

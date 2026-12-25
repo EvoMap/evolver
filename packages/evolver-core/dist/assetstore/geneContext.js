@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import { acquireContextRead } from './contextRead.js';
+import { isBuiltInPromptProvider } from './promptAdapterTrust.js';
+import { projectFingerprint } from './projectFingerprint.js';
 import { assessSourceEligibility } from './sourceQualification.js';
 import { relatedQueryAborted, relatedQueryLimits } from './relatedCapsules.js';
 import { redactString } from '../hub/sanitize.js';
@@ -235,6 +237,28 @@ export function renderGeneContext(projections, options = {}) {
         }
     return { text, digest: hash(text), geneAssetIds, capsuleAssetIds, sections, omissions };
 }
+/** Return exact Gene hashes vouched for by this project's eligible Capsules. A logical id must identify one version. */
+export function projectWitnesses(genes, capsules, fingerprint, eligibility) {
+    const witnessed = new Set();
+    if (!fingerprint)
+        return witnessed;
+    const versions = new Map();
+    for (const gene of genes) {
+        const id = logicalId(gene);
+        if (id)
+            versions.set(id, versions.has(id) && versions.get(id) !== gene.asset_id ? null : gene.asset_id);
+    }
+    for (const capsule of capsules) {
+        const binding = capsule['gene'];
+        if (capsule.type !== 'Capsule' || typeof binding !== 'string' || object(capsule['content'])['project_fingerprint'] !== fingerprint
+            || assetContextEligibilityReason(capsule, eligibility) || computeAssetId(capsule) !== capsule.asset_id)
+            continue;
+        const hash = CANONICAL_ID.test(binding) ? binding : versions.get(binding);
+        if (hash)
+            witnessed.add(hash);
+    }
+    return witnessed;
+}
 /** Shared render/recall gate. The caller must supply this asset's own source maps, including for a Capsule. */
 export function assetContextEligibilityReason(asset, eligibility) {
     if (!isExecutionEligible(asset, eligibility.referenceScope))
@@ -288,6 +312,9 @@ function examplesForGene(gene, result, eligibility, omissions, checkBudget, task
         });
         for (const capsule of source.capsules) {
             checkBudget();
+            if (eligibility.exampleProjectFingerprint !== undefined &&
+                object(capsule['content'])['project_fingerprint'] !== eligibility.exampleProjectFingerprint)
+                continue;
             const binding = capsule['gene'];
             if (binding !== gene.asset_id && (!id || binding !== id))
                 continue;
@@ -456,6 +483,55 @@ async function queryBeforeDeadline(store, query, assertPromptAdapter) {
         if (!started || terminal)
             release?.();
     }
+}
+function relatedProjectWitnesses(sources, fingerprint, eligibility) {
+    // Denial at any source wins, including when a Union also holds an approved copy.
+    const denied = new Set();
+    const related = [];
+    for (const source of sources) {
+        const own = new Set(source.genes.flatMap(gene => [gene.asset_id, logicalId(gene)]));
+        const local = { ...eligibility, review: source.review, provenance: source.provenance };
+        for (const capsule of source.capsules) {
+            if (assetContextEligibilityReason(capsule, local))
+                denied.add(capsule.asset_id);
+            else if (typeof capsule['gene'] === 'string' && own.has(capsule['gene']))
+                related.push(capsule);
+        }
+    }
+    return projectWitnesses(sources.flatMap(source => source.genes), related.filter(capsule => !denied.has(capsule.asset_id)), fingerprint, eligibility);
+}
+function projectFingerprintBeforeDeadline(projectDir, deadlineAt, signal) {
+    const remaining = Math.ceil(deadlineAt - Date.now());
+    if (remaining <= 0)
+        return undefined;
+    const timeout = AbortSignal.timeout(Math.min(remaining, 2000));
+    return projectFingerprint(projectDir, signal ? AbortSignal.any([timeout, signal]) : timeout);
+}
+/** Scope is a selection constraint, including for summary-only reads with no example budget. */
+export async function witnessedProjectGenes(store, bound, eligibility, options) {
+    const allowed = new Set();
+    if (!bound.length || !isBuiltInPromptProvider(store))
+        return allowed;
+    const deadlineAt = options.deadlineAt ?? Date.now() + 3000;
+    const fingerprint = await projectFingerprintBeforeDeadline(options.projectDir, deadlineAt, options.signal);
+    if (!fingerprint)
+        return allowed;
+    options.onProjectFingerprint?.(fingerprint);
+    // The related read owns cancellation and accepts up to 64 identities per query.
+    for (let i = 0; i < bound.length; i += 64) {
+        if (!isBuiltInPromptProvider(store) || relatedQueryAborted({ deadlineAt, signal: options.signal }))
+            break;
+        const batch = bound.slice(i, i + 64);
+        const result = await queryBeforeDeadline(store, { deadlineAt, signal: options.signal, maxCapsules: 1024,
+            genes: batch.map(gene => ({ assetId: gene.asset_id, logicalId: logicalId(gene) })) });
+        if (typeof result === 'string' || result.sources.some(source => source.status !== 'complete' || !source.identityComplete))
+            break;
+        const witnesses = relatedProjectWitnesses(result.sources, fingerprint, eligibility);
+        for (const gene of batch)
+            if (witnesses.has(gene.asset_id) && computeAssetId(gene) === gene.asset_id)
+                allowed.add(gene.asset_id);
+    }
+    return allowed;
 }
 // An expired optional-case budget still permits a small, selected Gene-only fallback,
 // not an unbounded reference-tree traversal or benchmark content hash. Share this work

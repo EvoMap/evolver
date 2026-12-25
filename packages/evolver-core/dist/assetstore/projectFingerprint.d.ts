@@ -5,4 +5,4 @@
  * its notes are then not worth the risk of reaching the wrong one (docs/local-project-context.md). Undefined for
  * anything but an absolute path, so a caller cannot make two projects collide by sending a relative one.
  */
-export declare function projectFingerprint(dir: unknown): Promise<string | undefined>;
+export declare function projectFingerprint(dir: unknown, signal?: AbortSignal): Promise<string | undefined>;

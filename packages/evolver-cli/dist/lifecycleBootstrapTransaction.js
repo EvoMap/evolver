@@ -513,9 +513,6 @@ export function writeDurableTextExclusive(path, content, mode = 0o600, publicati
 export function writeDurableBytesExclusive(path, content, mode = 0o600, publication) {
     writeDurableExclusive(path, content, mode, publication);
 }
-function writeDurableJson(path, value, mode = 0o600) {
-    writeDurableText(path, `${JSON.stringify(value)}\n`, mode);
-}
 export function writeDurableJsonExclusive(path, value, mode = 0o600) {
     writeDurableTextExclusive(path, `${JSON.stringify(value)}\n`, mode);
 }
@@ -802,7 +799,10 @@ export function updateBootstrapJournal(journal, patch, now = Date.now()) {
                 ? { ...artifact, claimOwnership: { phase: 'armed' } }
                 : artifact))
             : journal.artifacts;
-    return { ...journal, ...patch, artifacts, updatedAt: new Date(now).toISOString() };
+    const schema = patch.staleRemoval === undefined
+        ? journal.schema
+        : coreBootstrap.LIFECYCLE_BOOTSTRAP_STALE_REMOVAL_JOURNAL_SCHEMA;
+    return { ...journal, ...patch, schema, artifacts, updatedAt: new Date(now).toISOString() };
 }
 export function bootstrapJournalPath(stateDir) {
     return join(stateDir, BOOTSTRAP_JOURNAL_FILE);
@@ -980,10 +980,28 @@ function assertBootstrapCanonicalQuarantineLayout(stateDir, journal) {
         }
     }
 }
-export function writeBootstrapJournal(stateDir, journal) {
+function bootstrapJournalText(journal) {
     if (!parseBootstrapJournal(journal)) {
         throw new Error('bootstrap refused to persist an invalid recovery journal');
     }
+    const text = `${JSON.stringify(journal)}\n`;
+    if (Buffer.byteLength(text) > MAX_JOURNAL_BYTES) {
+        throw new Error(`bootstrap recovery journal exceeds the ${MAX_JOURNAL_BYTES}-byte read limit`);
+    }
+    return text;
+}
+export function assertBootstrapRemovalJournalFits(journal, deadlineMs, now = Date.now()) {
+    // Recovery rewrites even a shorter parseable timestamp in full ISO format.
+    const pending = updateBootstrapJournal(journal, { stage: 'rollback_pending', deadlineMs }, now);
+    // Missing flags grow to true. An existing false is longer, and restoration can only drop claims.
+    bootstrapJournalText({
+        ...pending,
+        managerDetached: journal.managerDetached ?? true,
+        artifactsRestored: journal.artifactsRestored ?? true,
+    });
+}
+export function writeBootstrapJournal(stateDir, journal) {
+    const text = bootstrapJournalText(journal);
     assertBootstrapPathsDoNotOwnProtectedState(stateDir, journal.target, [
         ...journal.artifacts.flatMap((artifact) => [
             artifact.path,
@@ -994,7 +1012,7 @@ export function writeBootstrapJournal(stateDir, journal) {
         ...(journal.preservedArtifacts ?? []).map((artifact) => artifact.path),
     ], 'bootstrap recovery journal');
     assertBootstrapCanonicalQuarantineLayout(stateDir, journal);
-    writeDurableJson(bootstrapJournalPath(stateDir), journal, 0o600);
+    writeDurableText(bootstrapJournalPath(stateDir), text, 0o600);
 }
 export function removeBootstrapJournal(stateDir) {
     removeDurableFile(bootstrapJournalPath(stateDir));
@@ -1170,7 +1188,9 @@ export function parseBootstrapJournal(value) {
     const legacyRemoval = record['operation'] === LEGACY_BOOTSTRAP_REMOVAL_OPERATION;
     if (record['operation'] !== undefined && !legacyRemoval)
         return undefined;
-    if (record['schema'] !== BOOTSTRAP_JOURNAL_SCHEMA
+    const staleRemoval = record['schema'] === coreBootstrap.LIFECYCLE_BOOTSTRAP_STALE_REMOVAL_JOURNAL_SCHEMA;
+    if ((!staleRemoval && record['schema'] !== BOOTSTRAP_JOURNAL_SCHEMA)
+        || staleRemoval !== (record['staleRemoval'] !== undefined)
         || typeof record['transactionId'] !== 'string' || !UUID_RE.test(record['transactionId'])
         || !owner || typeof owner !== 'object' || Array.isArray(owner)
         || typeof record['target'] !== 'string' || !TARGETS.has(record['target'])
@@ -1266,6 +1286,9 @@ export function parseBootstrapJournal(value) {
         && !(legacyRemoval && record['stage'] === 'prepared'))
         return undefined;
     if (legacyRemoval && record['terminalAction'] !== 'remove_committed')
+        return undefined;
+    if (staleRemoval && (legacyRemoval || record['terminalAction'] !== 'remove_committed'
+        || !coreBootstrap.validLifecycleBootstrapStaleRemoval(record['staleRemoval'], record['target'], record['transactionId'])))
         return undefined;
     if (legacyRemoval && !['prepared', 'rollback_pending', 'rolled_back'].includes(record['stage'])) {
         return undefined;

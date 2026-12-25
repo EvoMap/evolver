@@ -137,8 +137,10 @@ export type BootstrapAttemptState = {
     status: 'invalid';
 };
 type BootstrapAttemptReadOptions = Pick<BootstrapRunOptions, 'exists' | 'readFile' | 'assertIntentFileTrust'>;
+export declare function durableBootstrapAttemptGeneration(attempt: RecordedBootstrapAttempt): string | undefined;
 export declare function sameBootstrapAttempt(expected: BootstrapAttemptState, actual: BootstrapAttemptState): boolean;
 export declare function readBootstrapAttempt(env: NodeJS.ProcessEnv, options: BootstrapAttemptReadOptions): BootstrapAttemptState;
+export declare function bootstrapRegistrationIntentPresent(env: NodeJS.ProcessEnv): boolean;
 /** True when a recent bootstrap/migration attempt failed within the cooldown window. */
 export declare function recentBootstrapFailure(env: NodeJS.ProcessEnv, optionsOrReadFile: Pick<BootstrapRunOptions, 'exists' | 'readFile' | 'assertIntentFileTrust'> | ((path: string) => string), now: number): boolean;
 /**

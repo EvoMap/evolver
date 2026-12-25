@@ -33,6 +33,8 @@ export interface RunCycleOptions {
     selectionGuard?: SelectionGuardMode;
     /** Optional explicit gene chosen by GEP / an external runtime; forwarded to CycleEngine after assembly. */
     forcedGeneId?: string;
+    /** A task-supplied strategy must survive admission and selection by exact content. */
+    requiredStrategyAssetId?: string;
     /** The agent runtime's work: run the mutation, return the outcome. */
     execute: CycleInput['execute'];
     /** Immutable external execution binding; omitted for legacy local cycles. */

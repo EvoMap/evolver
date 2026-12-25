@@ -10,6 +10,7 @@ import { type AutoDistillAntiGeneMode, type AutoDistillAntiGeneResult } from './
 import { type AutoDistillTranscriptMode, type TranscriptDistillTickResult } from './autoDistillTranscript.js';
 import { type SessionIngestTickResult } from './sessionIngest.js';
 import { AtpAutoBuyer, type AtpAutoBuyerClient, type AtpAutoBuyerRequest } from './atpAutoBuyer.js';
+import { readAutoExecConfig } from './autoexecConfig.js';
 export { feedbackDestinationIdentity } from './feedbackDestinationIdentity.js';
 import { FeedbackOutbox, type FeedbackOutboxRecord, type FeedbackSender } from './feedbackOutbox.js';
 import { TaskOutcomeOutbox, type PrepareTaskOutcomeInput, type TaskOutcomeSender } from './taskOutcomeOutbox.js';
@@ -64,6 +65,7 @@ export declare function autoExecPass(dirs: AutoExecDirs, runOne: (task: exec.Aut
 export declare function taskReceiverRepo(env: NodeJS.ProcessEnv, allowedRoots: readonly string[]): string | undefined;
 /** Runners cleared to take work off the queue, rather than only keeping the daemon alive. */
 export declare function canExecuteQueue(runner: exec.RunnerName): boolean;
+export declare function autoExecSetupHint(home: string, cfg: ReturnType<typeof readAutoExecConfig>): string;
 /** Keep unsupported built-in runners away from the execution queue without stopping the resident daemon. */
 export declare function runnerBoundAutoExecPass(runner: exec.RunnerName, dirs: AutoExecDirs, runOne: (task: exec.AutoExecTask) => Promise<exec.AutoExecVerdict>, options?: Omit<AutoExecPassOptions, 'executePendingTasks'>): () => Promise<exec.AutoExecVerdict[]>;
 /**

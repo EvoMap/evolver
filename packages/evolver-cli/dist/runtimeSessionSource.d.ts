@@ -1,4 +1,4 @@
-import { type NormalizedTurn } from '@evomap/evolver-runtime-adapters';
+import { adapterForPath, type NormalizedTurn } from '@evomap/evolver-runtime-adapters';
 export interface RuntimeSessionSource {
     agent: string;
     label: string;
@@ -20,6 +20,7 @@ export interface RuntimeSessionParseResult {
     sources: RuntimeSessionSource[];
     diagnostics: RuntimeSessionParseDiagnostics;
 }
-export declare function isRuntimeSessionSourcePath(path: string): boolean;
-export declare function parseRuntimeSessionSourcesWithDiagnostics(path: string, readSource?: (path: string) => string, nativeSessionHome?: string): RuntimeSessionParseResult;
-export declare function parseRuntimeSessionSources(path: string, readSource?: (path: string) => string, nativeSessionHome?: string): RuntimeSessionSource[];
+export declare function runtimeSessionAdapter(path: string, env?: NodeJS.ProcessEnv): ReturnType<typeof adapterForPath>;
+export declare function isRuntimeSessionSourcePath(path: string, env?: NodeJS.ProcessEnv): boolean;
+export declare function parseRuntimeSessionSourcesWithDiagnostics(path: string, readSource?: (path: string) => string, nativeSessionHome?: string, env?: NodeJS.ProcessEnv): RuntimeSessionParseResult;
+export declare function parseRuntimeSessionSources(path: string, readSource?: (path: string) => string, nativeSessionHome?: string, env?: NodeJS.ProcessEnv): RuntimeSessionSource[];

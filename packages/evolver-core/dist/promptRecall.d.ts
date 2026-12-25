@@ -14,7 +14,7 @@ export type { ReviewLedger } from './assetstore/reviewLedger.js';
 export type { ProvenanceStore } from './assetstore/provenance.js';
 export { ForeignJsonlSource } from './assetstore/foreignJsonlSource.js';
 export { isBuiltInPromptProvider } from './assetstore/promptAdapterTrust.js';
-export { approvedGenesFromSnapshot, reviewLedgerForStore, provenanceStoreForStore } from './assetstore/reviewFilter.js';
+export { approvedGenesFromSnapshot, approvedGenesForProject, reviewLedgerForStore, provenanceStoreForStore } from './assetstore/reviewFilter.js';
 export { assembleGeneContext, type AssembledGeneContext, type GeneContextContentMode, type GeneContextSection } from './assetstore/geneContext.js';
 export { benchmarkContext, compactQualificationReceipts, type BenchmarkContext, type SourceEligibilityReceipt } from './assetstore/sourceQualification.js';
 export { assetsDir, assetCallLogPath, evomapHome, rootEventsPath } from './events/paths.js';

@@ -40,6 +40,8 @@ export interface ConnectPublicOptions {
     antiAbuse?: AntiAbuseTelemetryOptions;
     /** The host agents and plugins the node served lately, reported on hello and heartbeat. */
     clients?: () => readonly hub.SeenClient[];
+    /** Optional env snapshot for HubFetch / transport scheme checks (e.g., loaded from phub-active.env). */
+    env?: Record<string, string | undefined>;
     /** Optional non-sensitive notification when publish returns malformed 2xx JSON. */
     onMalformedPublishReceipt?: (event: MalformedPublishReceiptEvent) => void;
 }

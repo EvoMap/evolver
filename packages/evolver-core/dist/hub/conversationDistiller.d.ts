@@ -181,6 +181,7 @@ export type ConversationDistillResult = {
     event?: AssetRecord;
     publish_receipt?: PublishBindingReceipt;
 }));
+export declare const ATOMIC_DISTILL_SUBMISSION_CONFLICT = "atomic_distill_submission_conflict";
 export declare function inferSignals(text: string, providedSignals?: unknown): string[];
 /** What the gate checks a Gene against: the text an agent elsewhere would follow, and what this project declared. */
 export interface PortabilityCheck {

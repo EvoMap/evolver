@@ -72,10 +72,20 @@ export async function runProxyMain(options = {}) {
     }
     if (recovery.restartRequired)
         process.exit(78);
+    const hadExplicitHubEnv = hasExplicitHubEnv(process.env);
+    let resolvedHubSource = options.hubSource;
     if (!options.environmentPrepared) {
         const envFile = loadProxyEnvFile(process.env);
         if (envFile.error)
             throw new Error(`failed to load EVOLVER_ENV_FILE: ${safeLoopMessage(envFile.error)}`);
+        resolvedHubSource ??= envFile.source ?? (hadExplicitHubEnv ? 'env' : 'default');
+    }
+    else {
+        resolvedHubSource ??= process.env['EVOLVER_ENV_FILE']?.trim()
+            ? 'env_file'
+            : hadExplicitHubEnv
+                ? 'env'
+                : 'default';
     }
     assertSupervisedLifecycleBootstrapState(process.env, {
         requireLifecycleState: requireLifecycleBootstrapState,
@@ -99,6 +109,9 @@ export async function runProxyMain(options = {}) {
     let selfUpdatePolicy;
     const proxySettingsState = {};
     let publishLocalProxySettings = () => { };
+    const restartController = new AbortController();
+    let restartRequested = false;
+    let restartForceExitTimer;
     try {
         mode = resolveHubMode(process.env);
         hubUrl = resolveHubUrl(process.env);
@@ -167,6 +180,17 @@ export async function runProxyMain(options = {}) {
                 store,
                 recentClients,
                 hubMode: mode,
+                hubUrl,
+                ...(resolvedHubSource ? { hubSource: resolvedHubSource } : {}),
+                onRestartRequested: () => {
+                    restartRequested = true;
+                    restartController.abort();
+                    if (!options.onRestartExit && !restartForceExitTimer) {
+                        // Must exceed ProxyDaemon.stop()'s graceful drain (~2s) + IPC/SQLite close budget.
+                        restartForceExitTimer = setTimeout(() => { process.exit(78); }, 8_000);
+                        restartForceExitTimer.unref();
+                    }
+                },
                 ipcToken,
                 ...(ipcPort !== undefined ? { ipcPort } : {}),
                 evolverVersion,
@@ -223,8 +247,15 @@ export async function runProxyMain(options = {}) {
         store: store,
         notifier: systemdNotifier,
         logger: process.stderr,
+        stopSignal: restartController.signal,
         ...(options.runLoop ? { runLoop: options.runLoop } : {}),
     });
+    if (restartForceExitTimer)
+        clearTimeout(restartForceExitTimer);
+    if (restartRequested) {
+        options.onRestartExit?.(78);
+        return 78;
+    }
 }
 export async function recoverBoundDurableSelfUpdate(options) {
     return recoverDurableSelfUpdate({
@@ -287,9 +318,14 @@ export function loadProxyEnvFile(env) {
     }
     return result;
 }
-function proxyRecoveryEnvironment(env) {
+function proxyRecoveryEnvironment(env, cliOptions) {
     const recoveryEnv = { ...env };
+    if (cliOptions?.home && !cliOptions.store)
+        delete recoveryEnv['EVOLVER_PROXY_STORE'];
     loadProxyEnvFile(recoveryEnv);
+    if (cliOptions?.home && !cliOptions.store && !recoveryEnv['EVOLVER_PROXY_STORE']?.trim()) {
+        recoveryEnv['EVOLVER_PROXY_STORE'] = join(cliOptions.home, 'proxy', 'mailbox.db');
+    }
     return recoveryEnv;
 }
 function unpinnedLegacySupervisorRequiresLifecycleState(env) {
@@ -440,25 +476,37 @@ export function prepareProxyCliEnvironment(argv, env) {
     const options = parseProxyCliPathOptions(argv);
     if (options.envFile)
         env['EVOLVER_ENV_FILE'] = options.envFile;
+    applyProxyCliHomeRoots(options, env);
+    if (options.home && !options.store)
+        delete env['EVOLVER_PROXY_STORE'];
     const envFile = loadProxyEnvFile(env);
-    applyProxyCliPathOptions(options, env);
+    applyProxyCliPathOptions(options, env, { preserveStore: !options.store && envFile.source === 'phub_active' });
     return { options, envFile };
 }
-function applyProxyCliPathOptions(options, env) {
+function hasExplicitHubEnv(env) {
+    return Boolean(env['EVOMAP_HUB_URL']?.trim()
+        || env['A2A_HUB_URL']?.trim()
+        || env['EVOMAP_HUB_MODE']?.trim());
+}
+function applyProxyCliHomeRoots(options, env) {
     if (options.home) {
         env['EVOMAP_DIR'] = options.home;
         env['EVOLVER_HOME'] = options.home;
         env['EVOMAP_HOME'] = options.home;
         env['EVOLVER_SETTINGS_DIR'] = options.home;
-        env['EVOLVER_PROXY_STORE'] = join(options.home, 'proxy', 'mailbox.db');
+    }
+    if (options.evomapHome)
+        env['EVOMAP_HOME'] = options.evomapHome;
+}
+function applyProxyCliPathOptions(options, env, opts = {}) {
+    applyProxyCliHomeRoots(options, env);
+    if (options.home) {
+        if (!opts.skipHomeStore && (!opts.preserveStore || !env['EVOLVER_PROXY_STORE']?.trim())) {
+            env['EVOLVER_PROXY_STORE'] = join(options.home, 'proxy', 'mailbox.db');
+        }
         env['EVOLVER_PROXY_SETTINGS_FILE'] = join(options.home, 'settings.json');
         env['EVOLVER_LLM_TRACE_DIR'] = join(options.home, 'proxy', 'traces');
     }
-    // Identity/state split for embedders whose node identity lives outside the state root (evox agentDir keeps
-    // node_id/node_secret under <agentDir>/evomap while evolver state lives under <agentDir>/evolver, #555 T2).
-    // Applied AFTER --home so it overrides the single-root EVOMAP_HOME derivation; state paths stay on --home.
-    if (options.evomapHome)
-        env['EVOMAP_HOME'] = options.evomapHome;
     if (options.store)
         env['EVOLVER_PROXY_STORE'] = options.store;
     if (options.settings)
@@ -518,11 +566,12 @@ export async function runProxyCli(options = {}) {
             process.stdout.write(proxyUsage(argv[0] === 'proxy' ? 'evolver proxy' : 'evolver-proxy'));
             return 0;
         }
+        const hadExplicitHubEnv = hasExplicitHubEnv(env);
         if (cliOptions.envFile)
             env['EVOLVER_ENV_FILE'] = cliOptions.envFile;
-        applyProxyCliPathOptions(cliOptions, env);
+        applyProxyCliPathOptions(cliOptions, env, { skipHomeStore: true });
         const requireLifecycleBootstrapState = unpinnedLegacySupervisorRequiresLifecycleState(env);
-        const recoveryEnvironment = proxyRecoveryEnvironment(env);
+        const recoveryEnvironment = proxyRecoveryEnvironment(env, cliOptions);
         assertSupervisedLifecycleBootstrapState(recoveryEnvironment, {
             requireLifecycleState: requireLifecycleBootstrapState,
         });
@@ -541,12 +590,15 @@ export async function runProxyCli(options = {}) {
         if (prepared.envFile.error) {
             throw new Error(`failed to load EVOLVER_ENV_FILE: ${safeLoopMessage(prepared.envFile.error)}`);
         }
-        await (options.runMain ?? runProxyMain)({
+        const hubSource = prepared.envFile.source
+            ?? (hadExplicitHubEnv ? 'env' : 'default');
+        const exitCode = await (options.runMain ?? runProxyMain)({
             environmentPrepared: true,
+            hubSource,
             requireLifecycleBootstrapState,
             ...(recovery ? { recoveryPrepared: recovery } : {}),
         });
-        return 0;
+        return typeof exitCode === 'number' ? exitCode : 0;
     }
     catch (error) {
         process.stderr.write(`[evolver-proxy] fatal: ${safeLoopErrorMessage(error)}\n`);
@@ -665,17 +717,20 @@ export async function runProxyLoop(daemon, options = {}) {
 }
 export async function runManagedProxyLoop(options) {
     const scope = proxyStopSignal(options.signals);
+    const combined = combineAbortSignals(scope.signal, options.stopSignal);
     let stopping;
     const stop = () => {
         stopping ??= Promise.resolve().then(() => options.daemon.stop());
         void stopping.catch(() => { });
     };
-    scope.signal.addEventListener('abort', stop, { once: true });
+    combined.signal.addEventListener('abort', stop, { once: true });
+    if (combined.signal.aborted)
+        stop();
     let failure;
     try {
         await options.notifier.readyOrThrow();
-        if (!scope.signal.aborted)
-            await (options.runLoop ?? runProxyLoop)(options.daemon, { ...(options.logger ? { logger: options.logger } : {}), signal: scope.signal });
+        if (!combined.signal.aborted)
+            await (options.runLoop ?? runProxyLoop)(options.daemon, { ...(options.logger ? { logger: options.logger } : {}), signal: combined.signal });
     }
     catch (error) {
         failure = { error };
@@ -702,11 +757,30 @@ export async function runManagedProxyLoop(options) {
         }
     }
     finally {
-        scope.signal.removeEventListener('abort', stop);
+        combined.signal.removeEventListener('abort', stop);
+        combined.close();
         scope.close();
     }
     if (failure)
         throw failure.error;
+}
+function combineAbortSignals(primary, secondary) {
+    if (!secondary)
+        return { signal: primary, close() { } };
+    const controller = new AbortController();
+    const abort = () => { if (!controller.signal.aborted)
+        controller.abort(); };
+    if (primary.aborted || secondary.aborted)
+        abort();
+    primary.addEventListener('abort', abort, { once: true });
+    secondary.addEventListener('abort', abort, { once: true });
+    return {
+        signal: controller.signal,
+        close() {
+            primary.removeEventListener('abort', abort);
+            secondary.removeEventListener('abort', abort);
+        },
+    };
 }
 export function createProxyDaemonDeps(options) {
     const selfUpdate = createSelfUpdateDeps(options.selfUpdatePolicy, options.evolverVersion, options.env ?? process.env, options.selfUpdateOverrides);
@@ -726,6 +800,9 @@ export function createProxyDaemonDeps(options) {
         ...(options.hubMode === 'private' && options.runtime.boundReuseFeedback
             ? { boundReuseFeedback: options.runtime.boundReuseFeedback } : {}),
         ...(options.hubMode ? { hubMode: options.hubMode } : {}),
+        ...(options.hubUrl ? { hubUrl: options.hubUrl } : {}),
+        ...(options.hubSource ? { hubSource: options.hubSource } : {}),
+        ...(options.onRestartRequested ? { onRestartRequested: options.onRestartRequested } : {}),
         store: options.store,
         // The node's one local asset pool, shared with the CLI: distillations persist into it and every recall reads it.
         assetStoreDir: events.assetsDir(env),

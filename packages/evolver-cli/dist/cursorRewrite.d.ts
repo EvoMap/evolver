@@ -44,5 +44,5 @@ export declare function resolveCursorRewriteObserver(env?: NodeJS.ProcessEnv, op
 /** Re-export for the installer composition: `setup-hooks --runtime=cursor` seeds evolver.mdc with the current
  *  top REVIEW-APPROVED genes (so the file is useful immediately, before the first daemon rewrite — without
  *  seeding an unapproved draft into the always-on rules, same gate as the live rewrite). */
-export declare function currentTopCursorGenes(store: assetstore.AssetStoreProvider, review: assetstore.ReviewLedger, maxGenes?: number, provenance?: assetstore.ProvenanceStore): Promise<CursorGene[]>;
+export declare function currentTopCursorGenes(store: assetstore.AssetStoreProvider, review: assetstore.ReviewLedger, maxGenes?: number, provenance?: assetstore.ProvenanceStore, projectDir?: string): Promise<CursorGene[]>;
 export { formatCursorGeneLine };

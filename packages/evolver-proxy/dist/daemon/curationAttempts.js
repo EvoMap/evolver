@@ -1,6 +1,7 @@
 import { algo } from '@evomap/evolver-core';
 import { isVerificationFailure } from './verificationFailure.js';
-const TERMINAL_RESULTS = new Set(['not_reproducible', 'new_failures', 'verification_plan_unavailable', 'already_queued']);
+export const HUB_REJECTED = 'hub_rejected';
+const TERMINAL_RESULTS = new Set(['not_reproducible', 'new_failures', 'verification_plan_unavailable', 'already_queued', HUB_REJECTED]);
 // Outcomes that say something outside the plan is holding it (a shutdown, the node's policy, a reuse hold, a review),
 // so they wait for that hold to lift instead of counting against the plan. Every other pass that did not publish
 // counts, whatever its reason: no plan is rerun forever.
@@ -30,7 +31,7 @@ function lastAttemptStatus(geneAssetId, attempt) {
     return { gene_asset_id: geneAssetId, result, at, ...(failure ? { failure } : {}), ...(failedAttempts ? { failed_attempts: failedAttempts } : {}) };
 }
 /** Why admitted genes are or are not leaving this machine, for /proxy/status and the plugin's status command. */
-export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto', required) {
+export function curationStatus(contexts, review, verifierAvailable, publishMode = 'auto', required, passErrors = {}) {
     const all = contexts.list();
     const latest = all.filter((context) => context.lastAttempt)
         .sort((a, b) => (b.lastAttempt.at).localeCompare(a.lastAttempt.at))[0];
@@ -43,7 +44,10 @@ export function curationStatus(contexts, review, verifierAvailable, publishMode 
         failed_queue: all.filter((context) => awaitsQueue(context, 'failed') && review.get(context.geneAssetId)?.state === 'approved').length,
         published: all.filter((context) => context.published).length,
         gave_up_after_failures: all.filter((context) => !context.published && exhausted(context)).length,
+        rejected_by_hub: all.filter((context) => !context.published && context.lastAttempt?.result === HUB_REJECTED).length,
         ...(latest ? { last_attempt: lastAttemptStatus(latest.geneAssetId, latest.lastAttempt) } : {}),
+        ...(passErrors.publish ? { publish_pass_error: { ...passErrors.publish } } : {}),
+        ...(passErrors.failed ? { failed_queue_pass_error: { ...passErrors.failed } } : {}),
     };
 }
 /** The Genes the publish pass would quarantine from this summary: the same margin, so the failed queue never waits on one it will not. */

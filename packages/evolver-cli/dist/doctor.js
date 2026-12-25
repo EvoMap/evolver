@@ -5,7 +5,7 @@
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { bootstrap, events, issueReporter } from '@evomap/evolver-core';
-import { expandHomePath, parseEnvFile } from '@evomap/evolver-mcp';
+import { expandHomePath, parseEnvFile, resolvePhubActiveEnvPath } from '@evomap/evolver-mcp';
 import { formatMemoryGraphOperatorStatus, loadMemoryGraphOperatorStatus } from './localMemoryGraph.js';
 import { LEGACY_TASK_SKIP_ENV, probeLegacyWindowsDaemonTasks } from './windowsLegacyTaskCleanup.js';
 import { PROTECTED_AUDIT_INSTALL_GUIDE } from './protectedAuditStatus.js';
@@ -199,9 +199,30 @@ const ENV_CATALOG_DEFINITIONS = [
         requiredFor: 'reuse quality tuning',
     },
     {
+        name: 'EVOLVER_SESSION_DIRS',
+        group: 'distill',
+        purpose: 'Overrides all autoexec session scan roots, including CODEX_HOME and CLAUDE_CONFIG_DIR.',
+        requiredFor: 'custom session scan roots',
+        defaultValue: 'runtime homes',
+    },
+    {
+        name: 'CODEX_HOME',
+        group: 'distill',
+        purpose: 'Selects the Codex sessions and archived_sessions directories for autoexec when EVOLVER_SESSION_DIRS is unset.',
+        requiredFor: 'relocated Codex profiles',
+        defaultValue: '~/.codex',
+    },
+    {
+        name: 'CLAUDE_CONFIG_DIR',
+        group: 'distill',
+        purpose: 'Selects the Claude Code projects directory for autoexec when EVOLVER_SESSION_DIRS is unset. Recall hooks alone do not save sessions as drafts.',
+        requiredFor: 'relocated Claude Code profiles',
+        defaultValue: '~/.claude',
+    },
+    {
         name: 'EVOLVER_AUTO_DISTILL',
         group: 'distill',
-        purpose: 'Controls structural distillation from completed evolution cycles.',
+        purpose: 'Controls structural distillation from runtime sessions scanned by autoexec.',
         requiredFor: 'structural gene distill',
         defaultValue: 'enabled unless set to 0',
     },
@@ -566,6 +587,13 @@ export function runDoctorChecks(deps = {}) {
             }
         }
     }
+    if (!envPath && (deps.profile ?? 'general') === 'private-runtime') {
+        const activePhub = resolvePhubActiveEnvPath(env);
+        if (exists(activePhub)) {
+            envPath = activePhub;
+            envSource = 'phub-active.env';
+        }
+    }
     let envFileValues = {};
     let envFileReadiness = { status: 'missing_pointer' };
     if (!envPath) {
@@ -779,35 +807,42 @@ export function buildEnvCatalog(deps = {}) {
             return undefined;
         }
     });
-    const envFile = readEnvFileForCatalog({ env, root, read, exists, statMode });
+    const envFile = readEnvFileForCatalog({ env, root, read, exists, statMode, profile: deps.profile ?? 'general' });
     const entries = ENV_CATALOG_DEFINITIONS.map((def) => materializeCatalogEntry(def, env, envFile.values, envFile.pointerSource));
     return { profile: deps.profile ?? 'general', envFile: envFile.readiness, entries };
 }
-function readEnvFileForCatalog(args) {
-    const { env, root, read, exists, statMode } = args;
-    const envFromProc = env['EVOLVER_ENV_FILE']?.trim();
-    let pointerSource = envFromProc ? 'env' : undefined;
-    let envPath = envFromProc;
-    if (!envPath) {
-        for (const rel of CONFIG_FILES) {
-            const p = join(root, rel);
-            if (!exists(p))
-                continue;
-            let text;
-            try {
-                text = read(p);
-            }
-            catch {
-                continue;
-            }
-            const m = POINTER_RE.exec(text);
-            if (m?.[1]) {
-                envPath = m[1];
-                pointerSource = rel;
-                break;
-            }
+function findEnvPointerInConfigs(root, exists, read) {
+    for (const rel of CONFIG_FILES) {
+        const p = join(root, rel);
+        if (!exists(p))
+            continue;
+        let text;
+        try {
+            text = read(p);
         }
+        catch {
+            continue;
+        }
+        const m = POINTER_RE.exec(text);
+        if (m?.[1])
+            return { envPath: m[1], source: rel };
     }
+    return undefined;
+}
+function resolvePhubFallbackEnvPath(env, profile, exists) {
+    if (profile !== 'private-runtime')
+        return undefined;
+    const activePhub = resolvePhubActiveEnvPath(env);
+    return exists(activePhub) ? { envPath: activePhub, source: 'phub-active.env' } : undefined;
+}
+function readEnvFileForCatalog(args) {
+    const { env, root, read, exists, statMode, profile } = args;
+    const envFromProc = env['EVOLVER_ENV_FILE']?.trim();
+    const discovered = envFromProc
+        ? { envPath: envFromProc, source: 'env' }
+        : findEnvPointerInConfigs(root, exists, read) ?? resolvePhubFallbackEnvPath(env, profile ?? 'general', exists);
+    const envPath = discovered?.envPath;
+    const pointerSource = discovered?.source;
     if (!envPath)
         return { values: {}, readiness: { status: 'missing_pointer' } };
     const resolved = isAbsolute(envPath) ? envPath : expandHomePath(envPath);
@@ -882,18 +917,24 @@ function materializeCatalogEntry(def, env, envFile, envFilePointerSource) {
 function privateRuntimeChecks(env, envFile, envFileReadiness) {
     const checks = [];
     const mode = privateValue(env, envFile, 'EVOMAP_HUB_MODE')?.toLowerCase();
+    const hubUrl = privateHubUrlValue(env, envFile);
+    const directSecretKeys = ['EVOMAP_NODE_SECRET', 'A2A_NODE_SECRET']
+        .filter((key) => hasValue(privateValue(env, envFile, key)));
+    const isPublicDirectConnect = mode === 'public' && Boolean(hubUrl) && directSecretKeys.length > 0;
     if (mode === 'private') {
         checks.push({ name: 'phub-mode', status: 'pass', detail: 'EVOMAP_HUB_MODE=private' });
     }
+    else if (isPublicDirectConnect) {
+        checks.push({ name: 'phub-mode', status: 'pass', detail: 'EVOMAP_HUB_MODE=public (direct-connect PrivateHub)' });
+    }
     else if (!mode) {
-        checks.push({ name: 'phub-mode', status: 'fail', detail: 'EVOMAP_HUB_MODE is missing; set EVOMAP_HUB_MODE=private in EVOLVER_ENV_FILE for PHub runtime' });
+        checks.push({ name: 'phub-mode', status: 'fail', detail: 'EVOMAP_HUB_MODE is missing; run `evolver phub init <hub_url>` or set EVOMAP_HUB_MODE=private in EVOLVER_ENV_FILE for PHub runtime' });
     }
     else {
-        checks.push({ name: 'phub-mode', status: 'fail', detail: `EVOMAP_HUB_MODE=${redact(mode)}; expected private for PHub runtime` });
+        checks.push({ name: 'phub-mode', status: 'fail', detail: `EVOMAP_HUB_MODE=${redact(mode)}; expected private or public direct-connect with node_secret` });
     }
-    const hubUrl = privateHubUrlValue(env, envFile);
     if (!hubUrl) {
-        checks.push({ name: 'phub-url', status: 'fail', detail: 'Hub URL is missing; set EVOMAP_HUB_URL in EVOLVER_ENV_FILE, or use A2A_HUB_URL / EVOLVER_DEFAULT_HUB_URL for explicit compatibility' });
+        checks.push({ name: 'phub-url', status: 'fail', detail: 'Hub URL is missing; run `evolver phub init <hub_url>` or set EVOMAP_HUB_URL in EVOLVER_ENV_FILE' });
     }
     else if (isProductionLikeHubUrl(hubUrl)) {
         checks.push({ name: 'phub-url', status: 'warn', detail: `${redact(hubUrl)} does not look like a test-env URL; do not run live smoke against production PHub` });
@@ -902,7 +943,10 @@ function privateRuntimeChecks(env, envFile, envFileReadiness) {
         checks.push({ name: 'phub-url', status: 'pass', detail: `${redact(hubUrl)} configured` });
     }
     const tokenKeys = PRIVATE_TOKEN_KEYS.filter((key) => hasValue(privateValue(env, envFile, key)));
-    if (tokenKeys.length === 0) {
+    if (isPublicDirectConnect) {
+        checks.push({ name: 'phub-token', status: 'pass', detail: `direct-connect node_secret present: ${directSecretKeys.join(', ')}` });
+    }
+    else if (tokenKeys.length === 0) {
         checks.push({ name: 'phub-token', status: 'fail', detail: `missing enterprise token key in EVOLVER_ENV_FILE; expected one of ${PRIVATE_TOKEN_KEYS.join(', ')}` });
     }
     else if (tokenKeys.length > 1) {
@@ -917,9 +961,14 @@ function privateRuntimeChecks(env, envFile, envFileReadiness) {
         ? { name: 'phub-subject', status: 'pass', detail: `enterprise subject key present: ${subjectKey}` }
         : { name: 'phub-subject', status: 'warn', detail: 'enterprise subject not set; private adapter will fall back to evolver-proxy' });
     const adapter = privateValue(env, envFile, 'EVOMAP_PRIVATE_ADAPTER_MODULE');
-    checks.push(adapter
-        ? { name: 'phub-adapter', status: 'pass', detail: `private adapter module configured: ${redact(adapter)}` }
-        : { name: 'phub-adapter', status: 'pass', detail: 'EVOMAP_PRIVATE_ADAPTER_MODULE not set; default @evomap/evolver-adapter-private will be used' });
+    if (isPublicDirectConnect) {
+        checks.push({ name: 'phub-adapter', status: 'pass', detail: 'built-in @evomap/evolver-adapter-public (direct-connect PrivateHub)' });
+    }
+    else {
+        checks.push(adapter
+            ? { name: 'phub-adapter', status: 'pass', detail: `private adapter module configured: ${redact(adapter)}` }
+            : { name: 'phub-adapter', status: 'pass', detail: 'EVOMAP_PRIVATE_ADAPTER_MODULE not set; default @evomap/evolver-adapter-private will be used' });
+    }
     const proxyUrl = privateValue(env, envFile, 'EVOLVER_PROXY_URL');
     const ipcToken = privateValue(env, envFile, 'EVOLVER_IPC_TOKEN');
     if (proxyUrl && !isLoopbackProxyUrl(proxyUrl)) {
@@ -942,7 +991,8 @@ function privateRuntimeChecks(env, envFile, envFileReadiness) {
         mode,
         hubUrl,
         envFileReadiness,
-        tokenCount: tokenKeys.length,
+        tokenCount: isPublicDirectConnect ? directSecretKeys.length : tokenKeys.length,
+        isPublicDirectConnect,
     }));
     return checks;
 }
@@ -971,7 +1021,7 @@ function privateLiveSmokeCheck(env, envFile, essentials) {
         };
     }
     const missing = [];
-    if (essentials.mode !== 'private')
+    if (essentials.mode !== 'private' && !essentials.isPublicDirectConnect)
         missing.push('EVOMAP_HUB_MODE=private');
     if (!essentials.hubUrl)
         missing.push('EVOMAP_HUB_URL|A2A_HUB_URL|EVOLVER_DEFAULT_HUB_URL');
@@ -1031,8 +1081,8 @@ function privateValue(env, envFile, key) {
     return fromEnv || undefined;
 }
 function privateHubUrlValue(env, envFile) {
-    return privateValue(env, envFile, 'EVOMAP_HUB_URL')
-        ?? privateValue(env, envFile, 'A2A_HUB_URL')
+    return privateValue(env, envFile, 'A2A_HUB_URL')
+        ?? privateValue(env, envFile, 'EVOMAP_HUB_URL')
         ?? privateValue(env, envFile, 'EVOLVER_DEFAULT_HUB_URL');
 }
 function isLoopbackProxyUrl(raw) {

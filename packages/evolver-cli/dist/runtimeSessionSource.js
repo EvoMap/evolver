@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
-import { adapterForPath, isCursorStateVscdbPath, parseJsonlLinesWithStats, parseCursorStateVscdb, readSessionLog, stripUtf8Bom, } from '@evomap/evolver-runtime-adapters';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { adapterForPath, claudeCodeAdapter, isCursorStateVscdbPath, parseJsonlLinesWithStats, parseCursorStateVscdb, readSessionLog, stripUtf8Bom, } from '@evomap/evolver-runtime-adapters';
 const EMPTY_DIAGNOSTICS = { rowsScanned: 0, rowsRead: 0, invalidJson: 0 };
 function canonicalNativeSessionSource(path, agent, nativeSessionHome) {
     const runtimeRoot = agent === 'claude-code'
@@ -20,8 +20,29 @@ function canonicalNativeSessionSource(path, agent, nativeSessionHome) {
         return undefined;
     }
 }
-export function isRuntimeSessionSourcePath(path) {
-    return isCursorStateVscdbPath(path) || adapterForPath(path) !== undefined;
+// A relocated profile loses the .claude path marker. Only grant the parser, never native resume authority.
+export function runtimeSessionAdapter(path, env = process.env) {
+    const profile = env['CLAUDE_CONFIG_DIR']?.trim();
+    if (profile && isAbsolute(profile) && /\.jsonl$/i.test(path)) {
+        const child = relative(join(profile, 'projects'), path);
+        if (!isAbsolute(child) && !child.startsWith('..' + sep)) {
+            if (!child.includes(sep))
+                return undefined;
+            try {
+                const expected = join(realpathSync(profile), 'projects', child);
+                if (relative(expected, realpathSync(path)) !== '')
+                    return undefined;
+                return claudeCodeAdapter;
+            }
+            catch {
+                return undefined;
+            }
+        }
+    }
+    return adapterForPath(path);
+}
+export function isRuntimeSessionSourcePath(path, env) {
+    return isCursorStateVscdbPath(path) || runtimeSessionAdapter(path, env) !== undefined;
 }
 function cursorSourceFromSession(session, index) {
     if (session.turns.length === 0)
@@ -46,7 +67,7 @@ function diagnosticsForRuntimeSource(raw) {
         return parseJsonlLinesWithStats(raw).stats;
     }
 }
-export function parseRuntimeSessionSourcesWithDiagnostics(path, readSource = readSessionLog, nativeSessionHome = homedir()) {
+export function parseRuntimeSessionSourcesWithDiagnostics(path, readSource = readSessionLog, nativeSessionHome = homedir(), env) {
     const absPath = resolve(path);
     if (isCursorStateVscdbPath(absPath)) {
         const sources = parseCursorStateVscdb(absPath)
@@ -54,7 +75,7 @@ export function parseRuntimeSessionSourcesWithDiagnostics(path, readSource = rea
             .filter((source) => source !== null);
         return { sources, diagnostics: { ...EMPTY_DIAGNOSTICS } };
     }
-    const adapter = adapterForPath(absPath);
+    const adapter = runtimeSessionAdapter(absPath, env);
     if (!adapter)
         return { sources: [], diagnostics: { ...EMPTY_DIAGNOSTICS } };
     const canonicalResumeSource = adapter.resumeIdentityFromSource
@@ -103,6 +124,6 @@ export function parseRuntimeSessionSourcesWithDiagnostics(path, readSource = rea
         diagnostics: diagnosticsForRuntimeSource(raw),
     };
 }
-export function parseRuntimeSessionSources(path, readSource = readSessionLog, nativeSessionHome = homedir()) {
-    return parseRuntimeSessionSourcesWithDiagnostics(path, readSource, nativeSessionHome).sources;
+export function parseRuntimeSessionSources(path, readSource = readSessionLog, nativeSessionHome = homedir(), env) {
+    return parseRuntimeSessionSourcesWithDiagnostics(path, readSource, nativeSessionHome, env).sources;
 }

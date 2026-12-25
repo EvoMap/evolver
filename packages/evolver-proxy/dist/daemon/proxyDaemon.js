@@ -17,7 +17,7 @@ import { hubAuthFailureHint } from './selectHub.js';
 import { CollaborationFacade } from './collaborationFacade.js';
 import { classifyDiscoveryUpstreamError } from './discoveryErrors.js';
 import { LOCAL_RECALL_STALE_MS, LOCAL_RECALL_TIMEOUT_MS, MAX_OUTSTANDING_LOCAL_READS, recallFromLocalStore, rootEventReuseTallies } from './localRecall.js';
-import { PublishBindingLedger } from './publishBindingLedger.js';
+import { capsuleParentReference, PublishBindingLedger } from './publishBindingLedger.js';
 import { recallContextOf } from './recallContext.js';
 import { CURATION_IDLE_MS, CURATION_INTERVAL_MS, CURATION_POLL_MS, FAILED_QUEUE_INTERVAL_MS, runCurationTick, runFailedQueueTick } from './backgroundCuration.js';
 import { curationStatus } from './curationAttempts.js';
@@ -36,12 +36,17 @@ const PROXY_PROTOCOL_VERSION = '0.1.0';
 const PROXY_STATUS_SCHEMA_VERSION = 1;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const MAX_PROXY_TICK_ERROR_LENGTH = 2_000;
+// A curation pass that cannot read or write the reuse retry checkpoint stops before it curates anything.
+const REUSE_RETRY_CHECKPOINT_UNAVAILABLE = 'reuse_quarantine_retry_checkpoint_unavailable';
 const MAX_HEARTBEAT_TICK_ERROR_LENGTH = 1_000;
 const MAX_EPHEMERAL_IPC_LISTEN_ATTEMPTS = 5;
 const DEFAULT_ASSET_SEARCH_CACHE_TTL_MS = 30_000;
 const DEFAULT_ASSET_SEARCH_CACHE_MAX = 256;
 const DEFAULT_ASSET_SEARCH_STALE_GRACE_MS = 5 * 60_000;
 const MAX_ASSET_SUBMIT_ITEMS = 50;
+const MAX_PUBLISH_PARENT_VERSIONS = 32;
+const MAX_PUBLISH_SCOPE_SOURCES = 32;
+const MAX_LEGACY_SCOPE_SCAN = 1000;
 const DECISION_LOCAL_RECALL_LIMIT = 3;
 const ASYNC_ASSET_SUBMIT_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 const ASYNC_ASSET_SUBMIT_PREFIX = 'async_asset_submit:';
@@ -177,6 +182,8 @@ export class ProxyDaemon {
     curationInFlight;
     lastFailedQueueAt = 0;
     failedQueueInFlight;
+    /** Why each curation queue's last due pass did not finish, for /proxy/status; see CurationStatus.publish_pass_error. */
+    curationPassErrors = {};
     tickInFlight;
     feedbackRecovery;
     lifecycleArmed = false;
@@ -255,6 +262,13 @@ export class ProxyDaemon {
             referenceScope: this.referenceStore?.scope,
             ...(deps.publishSanitizeEnv ? { sanitize: { env: deps.publishSanitizeEnv } } : {}),
             verifyPublishBinding: (bundle, receipt) => { this.publishBindingLedger.verify(bundle, receipt); },
+            verifyPublishScope: async (bundle) => {
+                const reason = await this.publicationScopeError(bundle);
+                if (!reason)
+                    return;
+                const terminal = reason === 'project_bound_asset';
+                throw new hubNs.PublishRejectedError(reason, terminal, undefined, undefined, !terminal);
+            },
         });
         const hubProxyHandler = hubBindings.asProxyHandler();
         // Hub 接受是"本节点已发布这份 Gene"的唯一事实来源，出站与同步提交都走这一个出口。
@@ -484,8 +498,10 @@ export class ProxyDaemon {
         }
         if (!this.assetStore || !this.sourceReview || !this.verificationContexts)
             return Promise.resolve();
-        if (!this.reuseRetryCheckpointReadable())
+        if (!this.reuseRetryCheckpointReadable()) {
+            this.holdCurationPass('publish', REUSE_RETRY_CHECKPOINT_UNAVAILABLE);
             return Promise.resolve();
+        }
         this.curationRunning = true;
         this.lastCurationAt = now;
         const run = this.executeCurationPass().finally(() => {
@@ -502,8 +518,12 @@ export class ProxyDaemon {
         if (!this.started || this.failedQueueInFlight || now - this.lastRouteAt < CURATION_IDLE_MS || now - this.lastFailedQueueAt < FAILED_QUEUE_INTERVAL_MS) {
             return this.failedQueueInFlight ?? Promise.resolve();
         }
-        if (!this.assetStore || !this.sourceReview || !this.verificationContexts || !this.reuseRetryCheckpointReadable())
+        if (!this.assetStore || !this.sourceReview || !this.verificationContexts)
             return Promise.resolve();
+        if (!this.reuseRetryCheckpointReadable()) {
+            this.holdCurationPass('failed', REUSE_RETRY_CHECKPOINT_UNAVAILABLE);
+            return Promise.resolve();
+        }
         this.lastFailedQueueAt = now;
         const run = this.executeFailedQueuePass().finally(() => {
             if (this.failedQueueInFlight === run)
@@ -516,10 +536,29 @@ export class ProxyDaemon {
         try {
             const { hasSuccessfulReuse, hasPendingReuseHold } = this.curationReuseOptions(new Map());
             await runFailedQueueTick({ ...this.curationDeps(), hasSuccessfulReuse, hasPendingReuseHold });
+            delete this.curationPassErrors.failed;
         }
         catch (err) {
-            this.recordTickError('core', err instanceof Error ? err : new Error(String(err)));
+            this.failCurationPass('failed', err);
         }
+    }
+    /**
+     * Keep why a due pass of this queue held its Genes or stopped short until that queue's next pass finishes. The tick
+     * error alone is not enough: the next successful Hub sync or lifecycle hello/heartbeat clears sync:last_error, so a
+     * reason written once per curation interval was gone from /proxy/status within about a minute.
+     */
+    holdCurationPass(queue, reason) {
+        try {
+            this.curationPassErrors[queue] = { reason: safeDaemonMessage(reason, MAX_PROXY_TICK_ERROR_LENGTH), at: new Date(this.now()).toISOString() };
+        }
+        catch {
+            // Diagnostics must not break the pass, like the tick error write.
+        }
+    }
+    failCurationPass(queue, err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.recordTickError('core', error);
+        this.holdCurationPass(queue, errorMessage(error));
     }
     curationDeps() {
         return {
@@ -531,6 +570,7 @@ export class ProxyDaemon {
             enqueue: (body, verified, planDigest, commit, expectedGeneAssetId) => this.enqueueVerifiedDistillation(body, verified, planDigest, commit, expectedGeneAssetId),
             submitCandidate: (geneAssetId, draftCapsuleAssetId, commit) => this.enqueueDraftCandidate(geneAssetId, draftCapsuleAssetId, commit),
             now: () => new Date(this.now()),
+            deliveryStateOf: (envelopeId) => this.store.getStatus(envelopeId),
             publishMode: () => this.publishMode(),
             readReuseSummary: () => ops.summarizeReuseOutcomesAsync(new events.Ingestor({ path: events.rootEventsPath() }).readAllStrict()),
         };
@@ -538,17 +578,26 @@ export class ProxyDaemon {
     async executeCurationPass() {
         try {
             const review = this.sourceReview;
-            if (!this.updateReuseRetryCheckpoint(() => { }))
+            if (!this.updateReuseRetryCheckpoint(() => { })) {
+                this.holdCurationPass('publish', REUSE_RETRY_CHECKPOINT_UNAVAILABLE);
                 return;
+            }
             const superseded = this.retryPendingReuseQuarantines(review, this.retryDeferredReuseEvidence());
-            if (!this.reuseRetryCheckpointReadable())
+            if (!this.reuseRetryCheckpointReadable()) {
+                this.holdCurationPass('publish', REUSE_RETRY_CHECKPOINT_UNAVAILABLE);
                 return;
+            }
             const report = await runCurationTick({ ...this.curationDeps(), ...this.curationReuseOptions(superseded) });
-            if (report.quarantineIncomplete)
-                this.recordTickError('core', new Error('reuse_quarantine_curation_incomplete'));
+            if (report.quarantineIncomplete) {
+                const cause = report.quarantineIncompleteCause ? `: ${report.quarantineIncompleteCause}` : '';
+                this.failCurationPass('publish', new Error(`reuse_quarantine_curation_incomplete${cause}`));
+            }
+            else {
+                delete this.curationPassErrors.publish;
+            }
         }
         catch (err) {
-            this.recordTickError('core', err instanceof Error ? err : new Error(String(err)));
+            this.failCurationPass('publish', err);
         }
     }
     curationReuseOptions(superseded) {
@@ -613,18 +662,22 @@ export class ProxyDaemon {
         if (hubNs.containsProjectBoundGene(bundle))
             return 'project_bound_asset';
         const store = this.assetStore;
-        if (!(store instanceof assetstore.LocalJsonlProvider))
+        // A mailbox-only daemon has no local parent index. Explicit marks above always apply.
+        if (!store)
             return undefined;
-        const parentIds = new Set();
-        for (const asset of bundle) {
-            if (asset['type'] === 'Capsule' && typeof asset['gene'] === 'string')
-                parentIds.add(asset['gene']);
-        }
         try {
-            for (const id of parentIds) {
-                const parents = /^sha256:[0-9a-f]{64}$/.test(id) ? [await store.get(id)] : await store.findByLogicalId(id, 2, 'Gene');
-                if (parents.some((parent) => parent?.type === 'Gene' && hubNs.isProjectBoundGene(parent)))
-                    return 'project_bound_asset';
+            for (const id of publicationParentIds(bundle)) {
+                if (/^sha256:[a-f0-9]{64}$/.test(id)) {
+                    if (bundle.some((asset) => asset['type'] === 'Gene' && asset['asset_id'] === id))
+                        continue;
+                    const parent = await store.get(id);
+                    if (parent?.type === 'Gene' && hubNs.isProjectBoundGene(parent))
+                        return 'project_bound_asset';
+                    continue;
+                }
+                const error = await logicalParentScopeError(store, id);
+                if (error)
+                    return error;
             }
         }
         catch {
@@ -727,12 +780,11 @@ export class ProxyDaemon {
     }
     /** An allocation the Hub took a report for is never named again, so a later turn's report cannot claim it. */
     async relayReuseResult(report, platform) {
-        const sent = withTrialAllocation(report, this.hubTrials?.allocationOf(report.assetId, new Date(this.now())), platform);
+        const claim = this.hubTrials?.claim(report, new Date(this.now()));
+        const sent = withTrialAllocation(report, claim?.allocation_id, platform);
         const receipt = proxyReuseReceipt(await this.reuseResultReporter.recordReuseResult(sent));
-        // A terminal rejection can itself be named duplicate_report.
-        if (sent.allocationId && !receipt.terminal && (receipt.recorded || receipt.reason === 'duplicate_report')) {
-            this.hubTrials?.reported(sent.assetId, sent.allocationId, new Date(this.now()));
-        }
+        if (claim)
+            this.hubTrials?.settle(claim, receipt, new Date(this.now()));
         return receipt;
     }
     /** A failure to reach the Hub stays retryable. */
@@ -755,13 +807,15 @@ export class ProxyDaemon {
         if (r.stored)
             this.notifyNewOutbound();
         const status = atomic && !r.stored ? this.atomicDistillReplayStatus(env, distill.publish_receipt) : env.status;
+        if (status === undefined)
+            return undefined;
         return { id: env.id, message_id: env.id, receiptId: r.receiptId, status, stored: r.stored };
     }
     atomicDistillReplayStatus(env, receipt) {
         const previous = this.store.getById(env.id);
         if (!previous || previous.type !== env.type || previous.runtimeNamespace !== env.runtimeNamespace
             || previous.idempotencyKey !== env.idempotencyKey || wire.canonicalize(previous.payload) !== wire.canonicalize(env.payload)) {
-            throw new Error('atomic_distill_submission_conflict');
+            return undefined;
         }
         this.publishBindingLedger.verify(this.submitEnvelopeAssets(previous), receipt);
         return previous.status;
@@ -1961,6 +2015,8 @@ export class ProxyDaemon {
                 ...(this.benchmark ? { benchmark_id: this.benchmark.benchmarkId, source_qualification_mode: 'enforce' } : {}),
                 schema_version: PROXY_STATUS_SCHEMA_VERSION,
                 hub_mode: this.deps.hubMode ?? 'public',
+                ...(this.deps.hubUrl ? { hub_url: this.deps.hubUrl } : {}),
+                ...(this.deps.hubSource ? { hub_source: this.deps.hubSource } : {}),
                 runtime_namespace: this.deps.runtimeNamespace ?? 'default',
                 node_id: nodeId ?? null,
                 ...(feedbackDestinationId ? {
@@ -1969,13 +2025,14 @@ export class ProxyDaemon {
                 } : {}),
                 recipe_execution_scope: recipeIpcScope(this.hub.recipes?.execution),
                 ...(this.verificationContexts && this.sourceReview ? {
-                    background_curation: curationStatus(this.verificationContexts, this.sourceReview, this.deps.publishVerifierForRoot !== undefined, this.publishMode(), this.deps.requirePublishPolicy),
+                    background_curation: curationStatus(this.verificationContexts, this.sourceReview, this.deps.publishVerifierForRoot !== undefined, this.publishMode(), this.deps.requirePublishPolicy, this.curationPassErrors),
                 } : {}),
                 ...(this.distillOutcomes ? { distillation: this.distillOutcomes.summary(new Date(this.now())) } : {}),
                 outbound_pending: this.store.countPending('proxy', this.deps.runtimeNamespace),
                 inbound_pending: this.store.countPending('agent', this.deps.runtimeNamespace) + this.store.countPending('core', this.deps.runtimeNamespace),
                 last_sync_at: this.store.getState('sync:last_sync_at') ?? null,
                 last_sync_error: this.store.getState('sync:last_error') || null,
+                hub_trial_error: this.hubTrials?.diagnostic,
                 hub_auth_status: this.store.getState('hub:auth_status') || null,
                 hub_auth_failure_policy: this.hubAuthFailurePolicy,
                 reauth_backoff_until: this.stateNumber('lifecycle:reauth_until'),
@@ -1983,6 +2040,15 @@ export class ProxyDaemon {
                 publish_recall_verify: this.publishRecallVerifier.status(),
                 ...(publishReceiptDiagnostics ? { publish_receipt_diagnostics: publishReceiptDiagnostics } : {}),
             });
+            return true;
+        }
+        if (ctx.route === 'POST /proxy/restart') {
+            if (!this.deps.onRestartRequested) {
+                ctx.json(501, { ok: false, error: 'restart_unsupported' });
+                return true;
+            }
+            ctx.json(202, { ok: true, restarting: true, pid: process.pid });
+            setImmediate(() => this.deps.onRestartRequested?.());
             return true;
         }
         if (ctx.route === 'POST /mailbox/poll') {
@@ -2321,12 +2387,13 @@ export class ProxyDaemon {
                     ? delivery.injected : undefined;
                 const merged = [...withinRecallLimit([...localAssets, ...remoteEligible], body.limit, withheld), ...(trialGene ? [trialGene.asset] : [])];
                 const qualified = this.qualifyFetch([], merged, [], admission, local?.rawAssets, verification);
+                if (trialGene && qualified.assets.includes(trialGene.asset)
+                    && this.hubTrials?.injected(trialGene.asset.asset_id, trialGene.allocationId, new Date(this.now())) === false) {
+                    qualified.assets = qualified.assets.filter(asset => asset !== trialGene.asset);
+                }
                 for (const asset of qualified.assets) {
                     if (!localIds.has(asset.asset_id))
                         this.rememberDeliveredReviewAsset(asset.asset_id, reviewSender);
-                }
-                if (trialGene && qualified.assets.includes(trialGene.asset)) {
-                    this.hubTrials?.injected(trialGene.asset.asset_id, trialGene.allocationId, new Date(this.now()));
                 }
                 const localComplete = !local || (!local.diagnostics.error && !local.diagnostics.truncated);
                 const unfiltered = body.context === undefined && (body.limit === undefined || (Number.isSafeInteger(body.limit) && Number(body.limit) > 0));
@@ -2590,6 +2657,11 @@ export class ProxyDaemon {
                 ctx.json(400, { recorded: false, error: parsed.error });
                 return true;
             }
+            // A validation_error would tell older clients to drop the opt-out and retry the original success.
+            if (hubNs.reuseEvidenceDisposition(parsed.report.outcome, parsed.report.evidence) === 'conflict') {
+                ctx.json(200, { recorded: false, terminal: true, reason: 'unused_reuse_conflict' });
+                return true;
+            }
             const local = isObservedCheckEvidence(parsed.report.evidence) && this.assetStore
                 ? await recordObservedReuse(this.assetStore, parsed.report.assetId, parsed.report.taskId, parsed.report.outcome === 'success').catch(() => 'failed')
                 : undefined;
@@ -2817,7 +2889,13 @@ export class ProxyDaemon {
                     ctx.json(422, { error: 'publish_binding_missing', stored: false, queued: false });
                     return true;
                 }
-                submission = this.enqueueDistillPublication(body, { ...distill, event: distill.event, publish_receipt: distill.publish_receipt }, ctx.now);
+                const queued = this.enqueueDistillPublication(body, { ...distill, event: distill.event, publish_receipt: distill.publish_receipt }, ctx.now);
+                if (!queued) {
+                    const code = hubNs.ATOMIC_DISTILL_SUBMISSION_CONFLICT;
+                    ctx.json(409, { error: code, code, publish_status: 'blocked', queued: false, retryable: false });
+                    return true;
+                }
+                submission = queued;
             }
             ctx.json(200, {
                 ...distill,
@@ -3327,6 +3405,9 @@ export class ProxyDaemon {
                 }
                 this.notifyNewOutbound();
             }
+            if (error instanceof hubNs.PublishRejectedError && error.status === 'project_scope_unavailable') {
+                return { kind: 'pending', messageId: envelope.id };
+            }
             return outcome;
         }
     }
@@ -3398,6 +3479,10 @@ export class ProxyDaemon {
         if (value['kind'] === 'failed') {
             const statusCode = positiveFiniteNumber(value['statusCode']);
             if (statusCode !== undefined && isRecordValue(value['body'])) {
+                // Scope failures can be retried after an operator repairs the local index and replays
+                // the DLQ entry. A Hub rejection or a confirmed acceptance remains authoritative.
+                if (value['body']['error'] === 'project_scope_unavailable' && !this.store.getStatus(envelope.id)?.dlq)
+                    return undefined;
                 return { kind: 'failed', statusCode, body: value['body'] };
             }
         }
@@ -4445,23 +4530,74 @@ function submittedAssetIds(result, fallback) {
     }
     return fallback.map((asset) => asset.asset_id);
 }
+async function logicalParentScopeError(store, id) {
+    const sources = new Set([store]);
+    const versions = new Set();
+    for (const source of sources) {
+        // A Union hides logical lookup if even one source lacks it. Check the capable
+        // children independently, before merging or deduplication can hide a mark.
+        if (source instanceof assetstore.UnionReadStore) {
+            for (const child of source.promptSourceTree()) {
+                sources.add(child);
+                if (sources.size > MAX_PUBLISH_SCOPE_SOURCES)
+                    return 'project_scope_unavailable';
+            }
+            continue;
+        }
+        // Legacy stores only expose list(). Check positive marks without claiming
+        // that a truncated list proves the absence of a project-bound version.
+        let parents;
+        let truncated = false;
+        if (source.findByLogicalId) {
+            parents = await source.findByLogicalId(id, MAX_PUBLISH_PARENT_VERSIONS + 1, 'Gene');
+        }
+        else {
+            const legacy = await source.list('Gene', MAX_LEGACY_SCOPE_SCAN);
+            parents = legacy.filter(parent => parent['id'] === id);
+            truncated = legacy.length >= MAX_LEGACY_SCOPE_SCAN;
+        }
+        if (hubNs.containsProjectBoundGene(parents))
+            return 'project_bound_asset';
+        // Multiple content versions of a portable Gene are normal. Never trust a truncated prefix.
+        if (truncated || parents.length > MAX_PUBLISH_PARENT_VERSIONS)
+            return 'project_scope_unavailable';
+        for (const parent of parents) {
+            if (parent.type !== 'Gene' || parent['id'] !== id || !parent.asset_id)
+                return 'project_scope_unavailable';
+            versions.add(parent.asset_id);
+            if (versions.size > MAX_PUBLISH_PARENT_VERSIONS)
+                return 'project_scope_unavailable';
+        }
+    }
+    return undefined;
+}
+function publicationParentIds(bundle) {
+    const ids = new Set();
+    for (const asset of bundle) {
+        if (asset['type'] !== 'Capsule')
+            continue;
+        const reference = capsuleParentReference(asset);
+        if (reference && reference !== 'ad-hoc')
+            ids.add(reference);
+    }
+    return ids;
+}
 function publishRejectionFailure(error) {
+    if (error.status === 'project_bound_asset' || error.status === 'project_scope_unavailable') {
+        return { statusCode: error.terminal ? 422 : 503, body: { error: error.status, queued: false } };
+    }
     const status = publishRejectionStatus(error.status);
+    const retryAfter = error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {};
     if (status === 'cooldown') {
-        return {
-            statusCode: 429,
-            body: {
-                error: 'hub_rate_limited',
-                ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}),
-            },
-        };
+        return { statusCode: 429, body: { error: 'hub_rate_limited', ...retryAfter } };
     }
     if (status === 'credit_shortage') {
         return { statusCode: 402, body: { error: 'hub_payment_required' } };
     }
     if (status === 'upgrade_required') {
-        return { statusCode: 426, body: { error: 'hub_upgrade_required', ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}) } };
+        return { statusCode: 426, body: { error: 'hub_upgrade_required', ...retryAfter } };
     }
+    const stored = status === 'quarantine' && error.terminal ? error.quarantineReceipt : undefined;
     return {
         statusCode: error.terminal ? 422 : 503,
         body: {
@@ -4470,15 +4606,15 @@ function publishRejectionFailure(error) {
             terminal: error.terminal,
             reason: status === 'leak_blocked'
                 ? 'sensitive data detected before publish'
-                : error.quarantineReceipt && status === 'quarantine' && error.terminal
+                : stored
                     ? 'Hub reported stored assets with a quarantine decision; check each asset’s current status'
                     : 'Hub did not accept the publish',
-            ...(error.quarantineReceipt && status === 'quarantine' && error.terminal ? {
+            ...(stored ? {
                 hub_storage: 'reported_stored',
-                hub_bundle_id: error.quarantineReceipt.bundleId,
-                hub_asset_ids: error.quarantineReceipt.assetIds,
+                hub_bundle_id: stored.bundleId,
+                hub_asset_ids: stored.assetIds,
             } : {}),
-            ...(error.retryAfterMs !== undefined ? { retry_after_ms: error.retryAfterMs } : {}),
+            ...retryAfter,
         },
     };
 }

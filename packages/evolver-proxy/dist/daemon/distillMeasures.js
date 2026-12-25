@@ -6,32 +6,39 @@ const WINDOW_HOURS = 24;
 export class BoundedJsonl {
     path;
     max;
-    constructor(path, max) {
+    options;
+    constructor(path, max, options) {
         this.path = path;
         this.max = max;
+        this.options = options;
     }
     read() {
         if (!existsSync(this.path))
             return [];
-        return readFileSync(this.path, 'utf8').split('\n').flatMap((line) => {
+        const text = readFileSync(this.path, 'utf8');
+        if (this.options?.durable && text && !text.endsWith('\n'))
+            throw new SyntaxError('incomplete trial log');
+        return text.split('\n').flatMap((line) => {
             if (!line.trim())
                 return [];
             try {
                 return [JSON.parse(line)];
             }
-            catch {
+            catch (error) {
+                if (this.options?.durable)
+                    throw error;
                 return [];
             }
         });
     }
     append(entry) {
         mkdirSync(dirname(this.path), { recursive: true });
-        appendFileSync(this.path, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+        appendFileSync(this.path, `${JSON.stringify(entry)}\n`, { mode: 0o600, flush: this.options?.durable });
         const entries = this.read();
         if (entries.length <= this.max)
             return;
         const temporary = `${this.path}.${process.pid}.tmp`;
-        writeFileSync(temporary, entries.slice(-this.max).map((item) => JSON.stringify(item)).join('\n') + '\n', { mode: 0o600 });
+        writeFileSync(temporary, entries.slice(-this.max).map((item) => JSON.stringify(item)).join('\n') + '\n', { mode: 0o600, flush: this.options?.durable });
         renameSync(temporary, this.path);
     }
 }

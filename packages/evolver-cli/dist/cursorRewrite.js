@@ -56,7 +56,7 @@ export function resolveCursorRewriteObserver(env = process.env, opts = {}) {
                 if (benchmark && (!Number.isSafeInteger(maxGenes) || maxGenes < 1))
                     throw new Error('invalid_benchmark_gene_limit');
                 // 此wiring已从env选定上下文；刷新只重读账本，不再从process.env选择另一个benchmark。
-                const genes = (await assetstore.listApprovedGenes(store, review, maxGenes, provenance, { ...(benchmark ? { benchmark } : {}) })).map(geneToCursorGene);
+                const genes = (await assetstore.listApprovedGenes(store, review, maxGenes, provenance, { projectDir: projectRoot, ...(benchmark ? { benchmark } : {}) })).map(geneToCursorGene);
                 return rewriteCursorRules(projectRoot, genes, maxGenes);
             }
             catch (error) {
@@ -117,7 +117,7 @@ export function resolveCursorRewriteObserver(env = process.env, opts = {}) {
 /** Re-export for the installer composition: `setup-hooks --runtime=cursor` seeds evolver.mdc with the current
  *  top REVIEW-APPROVED genes (so the file is useful immediately, before the first daemon rewrite — without
  *  seeding an unapproved draft into the always-on rules, same gate as the live rewrite). */
-export async function currentTopCursorGenes(store, review, maxGenes = 8, provenance = provenanceStoreForStore(store)) {
-    return (await listApprovedGenes(store, review, maxGenes, provenance)).map(geneToCursorGene);
+export async function currentTopCursorGenes(store, review, maxGenes = 8, provenance = provenanceStoreForStore(store), projectDir = process.cwd()) {
+    return (await listApprovedGenes(store, review, maxGenes, provenance, { projectDir })).map(geneToCursorGene);
 }
 export { formatCursorGeneLine };

@@ -62,6 +62,6 @@ export interface RuntimeSessionMaterialSources {
     liveSources?: RuntimeSessionSource[];
     sourceError?: unknown;
 }
-export declare function runtimeSessionSourcesForMaterialDetails(material: schema.Material, readSource?: (path: string) => string, nativeSessionHome?: string): RuntimeSessionMaterialSources;
-export declare function runtimeSessionSourcesForMaterial(material: schema.Material, readSource?: (path: string) => string, nativeSessionHome?: string): RuntimeSessionSource[];
+export declare function runtimeSessionSourcesForMaterialDetails(material: schema.Material, readSource?: (path: string) => string, nativeSessionHome?: string, env?: NodeJS.ProcessEnv): RuntimeSessionMaterialSources;
+export declare function runtimeSessionSourcesForMaterial(material: schema.Material, readSource?: (path: string) => string, nativeSessionHome?: string, env?: NodeJS.ProcessEnv): RuntimeSessionSource[];
 export {};

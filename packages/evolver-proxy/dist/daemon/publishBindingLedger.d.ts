@@ -55,4 +55,10 @@ export declare class PublishBindingLedger {
     private memberKey;
     private parentKey;
 }
+/**
+ * Capsule 指向 parent Gene 的引用字段。
+ * wire schema 用 `gene`；`gene_id` 只作为等价别名接受。
+ * `gene` 存在但为空时不回退到别名——缺 parent 就该被拒。
+ */
+export declare function capsuleParentReference(capsule: Readonly<Record<string, unknown>>): string;
 export {};

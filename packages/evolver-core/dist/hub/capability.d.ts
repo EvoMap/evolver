@@ -209,11 +209,13 @@ export interface ReuseResultReceipt {
     counted?: boolean;
     /** Evidence weight the Hub assigned to this report. */
     weight?: number;
-    /** The Hub rejected the request itself; resending the same report can never succeed. Absent means retryable. */
+    /** The report was rejected locally or by the Hub. Resending the same report cannot succeed. */
     terminal?: true;
     /** Hub HTTP status behind a terminal rejection. */
     status?: number;
 }
+/** An explicit opt-out rules out attribution. Missing assessments and boolean lineage declarations are independent. */
+export declare function reuseEvidenceDisposition(outcome: ReuseResultOutcome, evidence: Record<string, unknown> | undefined): 'reuse' | 'unused' | 'conflict';
 /** Decode direct or wrapped feedback before acknowledging a report or applying local evidence. */
 export declare function normalizeReuseResultReceipt(value: unknown, isTerminalStatus: (status: unknown) => boolean): ReuseResultReceipt;
 export type LearningAssetType = 'memory' | 'skill' | 'playbook' | 'eval';

@@ -1,5 +1,5 @@
 // ingest、observer 和 material package 共用的确定性起草器；只提取原文，不执行命令或调用模型。
-import { algo, hub } from '@evomap/evolver-core';
+import { algo, hub, signals } from '@evomap/evolver-core';
 // Map a strong signal's free-text to a SHORT, matchable token (so a gene's signals_match stays a few
 // keywords, not a dumped error blob). Deterministic + testable; unknown errors fall back to the tool name only.
 const SIGNAL_ERROR_CLASSES = [
@@ -358,6 +358,9 @@ export function assessGeneDraft(turns, sigs, agent) {
     // 一次成功的问题解决过程不应被分类为 repair —— 它是一个可复用的成功能力。
     const hasStrongError = sigs.some((s) => s.strength === 'strong');
     if (signals_match.length === 0 || strategy.length === 0 || !hasStrongError) {
+        // Failed checks veto a success claim. Independent structured errors may still explain a repair.
+        if (signals.hasUnresolvedTestFailures(turns))
+            return finish(null, 'no_eligible_signal');
         // Do not let the capability sniffer resurrect a success that a later unresolved outcome already superseded.
         if (hadVerifiedSuccess && !hasTerminalVerifiedSuccess && !hasStrongError)
             return finish(null, 'no_eligible_signal');

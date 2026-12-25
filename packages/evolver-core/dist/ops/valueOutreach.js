@@ -127,6 +127,7 @@ export const VALUE_EMPTY_GUIDANCE = [
     '',
     'evolver records value when it actually saves you tokens or money:',
     '  • route savings  — run the LLM proxy so cheaper-tier routing is captured (EVOLVER_LLM_TRACE=1).',
+    '                     The requested and routed models both need prices for the tokens used.',
     '  • reuse savings  — enable reuse-before-solve so a solved problem is fetched, not re-solved',
     '                     (EVOLVER_REUSE_BEFORE_SOLVE=1 with a hub credential).',
     '',

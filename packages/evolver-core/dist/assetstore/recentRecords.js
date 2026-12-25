@@ -9,10 +9,16 @@ export function assertRecentLimit(limit) {
 /** 输入必须已经按 asset_id 去重，且保留首次出现顺序；不根据可伪造的时间戳排序。 */
 export function recentRecords(records, kind, limit = MAX_RECENT_ASSETS) {
     assertRecentLimit(limit);
+    return latestMatchingRecords(records, limit, record => record.type === kind);
+}
+/** Newest first, retaining only the requested number of matching records. */
+export function latestMatchingRecords(records, limit, matches) {
+    if (!Number.isSafeInteger(limit) || limit < 1)
+        throw new Error('expected a positive record limit');
     const ring = [];
     let count = 0;
     for (const record of records) {
-        if (record.type !== kind)
+        if (!matches(record))
             continue;
         ring[count % limit] = record;
         count += 1;

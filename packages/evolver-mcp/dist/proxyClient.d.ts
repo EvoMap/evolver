@@ -69,6 +69,10 @@ export interface ProxyReverificationRecovery {
     asset_ids: string[];
 }
 export declare function safeReverificationRecovery(value: unknown): ProxyReverificationRecovery;
+export declare class ProxyDistillSubmissionConflictError extends ProxyHttpError {
+    readonly code = "atomic_distill_submission_conflict";
+    constructor();
+}
 export declare class ProxyReverificationError extends Error {
     readonly recovery: ProxyReverificationRecovery;
     constructor(reason: string, recovery: unknown);

@@ -23,6 +23,7 @@ export interface PromptRecallHookDeps {
     /** Test seam for the protected audit probe and its per-session notice state. */
     protectedAuditNotice?: ProtectedAuditSessionNoticeOptions;
 }
+export declare function phraseVariant(pattern: string, segments: readonly (readonly string[])[]): boolean;
 /**
  * Shared Claude Code/Codex UserPromptSubmit entrypoint. It is intentionally local-only and fail-open: no Hub
  * query, no transcript read, no prompt persistence, and exactly one JSON object on stdout for every outcome.

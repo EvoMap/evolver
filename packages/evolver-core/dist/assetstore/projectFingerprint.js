@@ -11,10 +11,10 @@ function gitEnvironment() {
 }
 // Git itself reads the checkout: includes, comments, quoting, worktrees and subdirectories follow its own rules. It runs
 // asynchronously so a slow repository holds up only the recall that asked, never the daemon's other requests.
-function git(dir, args) {
+function git(dir, args, signal) {
     return new Promise((resolve) => {
         execFile('git', ['-C', dir, ...args], {
-            encoding: 'utf8', timeout: GIT_TIMEOUT_MS, env: gitEnvironment(), windowsHide: true,
+            encoding: 'utf8', timeout: GIT_TIMEOUT_MS, signal, env: gitEnvironment(), windowsHide: true,
         }, (error, stdout) => resolve(error ? '' : String(stdout).trim()));
     });
 }
@@ -33,16 +33,16 @@ function existingDir(dir) {
  * its notes are then not worth the risk of reaching the wrong one (docs/local-project-context.md). Undefined for
  * anything but an absolute path, so a caller cannot make two projects collide by sending a relative one.
  */
-export async function projectFingerprint(dir) {
+export async function projectFingerprint(dir, signal) {
     if (typeof dir !== 'string' || !dir.trim() || !isAbsolute(dir.trim()))
         return undefined;
     const canonical = existingDir(dir.trim());
     if (!canonical)
         return undefined;
     const [root, origin] = await Promise.all([
-        git(canonical, ['rev-parse', '--show-toplevel']),
+        git(canonical, ['rev-parse', '--show-toplevel'], signal),
         // Ask Git for the current local origin because common config and includes can change outside this checkout.
-        git(canonical, ['config', '--local', '--includes', '--get', 'remote.origin.url']),
+        git(canonical, ['config', '--local', '--includes', '--get', 'remote.origin.url'], signal),
     ]);
     if (!root || !origin)
         return undefined;

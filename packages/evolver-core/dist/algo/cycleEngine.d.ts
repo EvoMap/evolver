@@ -145,6 +145,8 @@ export interface CycleInput {
      * bypass trust/review/ban; selection still rejects an env-suppressed candidate.
      */
     forcedGeneId?: string;
+    /** Reject a task-supplied strategy if any hard gate prevents selecting its exact asset. */
+    requiredStrategyAssetId?: string;
     target: string;
     expectedEffect: string;
     summary: string;

@@ -1,3 +1,4 @@
+import { hub } from '@evomap/evolver-core';
 import { AtpHubClient } from '@evomap/evolver-adapter-public';
 import type { AtpListProofsOptions, AtpOrderOptions, AtpResult, AtpRole, AtpRoutingMode, AtpVerifyAction, AtpVerifyMode } from '@evomap/evolver-adapter-public';
 type ParseResult<T> = {
@@ -51,11 +52,8 @@ export interface AtpCliClient {
     listProofs(opts: AtpListProofsOptions): Promise<AtpResult>;
     verifyDelivery(orderId: string, action: AtpVerifyAction | string): Promise<AtpResult>;
 }
-export interface AtpConsent {
-    enabled: boolean;
-    source: 'env' | 'ack' | 'default';
-    ackPath: string;
-}
+export type AtpConsent = hub.AtpConsent;
+export declare const resolveAtpHome: typeof hub.resolveAtpHome, atpConsentPath: typeof hub.atpConsentPath, getAtpConsent: typeof hub.getAtpConsent;
 export declare function parseBuyArgs(args: readonly string[]): ParseResult<BuyOptions>;
 export declare function parseOrdersArgs(args: readonly string[]): ParseResult<OrdersOptions>;
 export declare function parseVerifyArgs(args: readonly string[]): ParseResult<VerifyOptions>;
@@ -87,9 +85,6 @@ export declare function runVerifyCommand(argv: readonly string[]): Promise<numbe
 export declare function runAtpCommand(argv: readonly string[]): Promise<number>;
 export declare function createAtpClientFromEnv(env?: NodeJS.ProcessEnv): AtpHubClient;
 export { resolveIdentityHome as resolveAtpIdentityHome } from './identityHome.js';
-export declare function resolveAtpHome(env?: NodeJS.ProcessEnv): string;
-export declare function atpConsentPath(env?: NodeJS.ProcessEnv): string;
-export declare function getAtpConsent(env?: NodeJS.ProcessEnv, ackPath?: string): AtpConsent;
 /** Thrown when an autonomous (non-explicit) spend is attempted without recorded/enabled auto-spend consent (#177). */
 export declare class AtpSpendConsentError extends Error {
     readonly source: AtpConsent['source'];
@@ -118,7 +113,7 @@ export declare function placeAtpOrderWithConsent(client: Pick<AtpCliClient, 'pla
     env?: NodeJS.ProcessEnv;
     consentPath?: string;
 }): Promise<AtpResult>;
-export declare function setAtpConsent(enabled: boolean, ackPath?: string, now?: () => Date): {
+export declare function setAtpConsent(enabled: boolean, ackPath?: string, now?: () => Date, env?: NodeJS.ProcessEnv): {
     enabled: boolean;
     acknowledged_at: string;
     version: 1;

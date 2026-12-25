@@ -50,7 +50,7 @@ export function makeDistillDrain(c) {
             return { ack: true, drafted: 0 };
         let sources;
         try {
-            sources = runtimeSessionSourcesForMaterial(m, readSource);
+            sources = runtimeSessionSourcesForMaterial(m, readSource, undefined, c.env);
         }
         catch {
             return { ack: true, drafted: 0 }; // bad / missing / unparseable source — nothing to retry

@@ -252,7 +252,7 @@ export class HubFetch {
             const senderlessGet = method === 'GET' && sender === undefined;
             const creds = signed.bodyFields ?? {};
             let url = `${this.deps.baseUrl}${path}`;
-            assertHubUrlSecure(url); // request-level scheme guard (defense in depth): even a misconfigured injected fetchFn cannot egress in plaintext
+            assertHubUrlSecure(url, this.deps.env); // request-level scheme guard (defense in depth): even a misconfigured injected fetchFn cannot egress in plaintext
             let body;
             const headers = mergeRequestHeaders(requestHeaders, signed.headers);
             let presentedSecret;
@@ -902,14 +902,18 @@ function warnInsecureOnce() {
 }
 /** Test seam: reset the one-time insecure-warning latch. */
 export function _resetInsecureWarningForTest() { _insecureWarned = false; }
+/** Build a production Hub fetch transport bound to a specific env snapshot (e.g., after loading EVOLVER_ENV_FILE or phub-active.env). */
+export function createHubFetchLike(env) {
+    return async (url, init) => {
+        const raw = { ...init, redirect: 'manual' };
+        if (insecureAllowed(env)) {
+            warnInsecureOnce();
+            return (await _fetchImpl(url, raw));
+        }
+        assertHubUrlSecure(url, env);
+        // last-wins dispatcher: forces TLS, a caller cannot override it (leak/mitm-safety).
+        return (await _fetchImpl(url, { ...raw, dispatcher: STRICT_TLS_AGENT }));
+    };
+}
 /** Default production transport: secure mode = https guard + forced TLS dispatcher; escape-hatch mode = skip both (local dev). */
-export const globalFetchLike = async (url, init) => {
-    const raw = { ...init, redirect: 'manual' };
-    if (insecureAllowed(process.env)) {
-        warnInsecureOnce();
-        return (await _fetchImpl(url, raw));
-    }
-    assertHubUrlSecure(url);
-    // last-wins dispatcher: forces TLS, a caller cannot override it (leak/mitm-safety).
-    return (await _fetchImpl(url, { ...raw, dispatcher: STRICT_TLS_AGENT }));
-};
+export const globalFetchLike = (url, init) => createHubFetchLike(process.env)(url, init);

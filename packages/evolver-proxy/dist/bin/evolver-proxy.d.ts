@@ -17,18 +17,21 @@ import type { InboundResult } from '../sync/engine.js';
 /** evolver-proxy 系统级 daemon 入口(M6-7). EVOMAP_HUB_MODE/URL/NODE_SECRET 选址. */
 export interface RunProxyMainOptions {
     environmentPrepared?: boolean;
+    hubSource?: ProxyDaemonDeps['hubSource'];
     recoveryPrepared?: SelfUpdateRecoveryResult;
     requireLifecycleBootstrapState?: boolean;
     /** Test-only transport seam. Production always resolves the configured hub runtime. */
     connectRuntime?: typeof connectHubRuntime;
     /** Test-only bounded loop seam. Production always runs the managed proxy loop. */
     runLoop?: Parameters<typeof runManagedProxyLoop>[0]['runLoop'];
+    /** Test-only hook invoked when POST /proxy/restart triggers a restart exit code (78). */
+    onRestartExit?: (code: number) => void;
 }
 export declare function writeBootstrapStartupResult(result: DegradedStartupBootstrapResult, writers?: {
     stdout?: (text: string) => void;
     stderr?: (text: string) => void;
 }): 0 | 1 | undefined;
-export declare function runProxyMain(options?: RunProxyMainOptions): Promise<void>;
+export declare function runProxyMain(options?: RunProxyMainOptions): Promise<number | void>;
 export declare function recoverBoundDurableSelfUpdate(options: Omit<SelfUpdateRecoveryOptions, 'beforeJournalMutation'>): Promise<SelfUpdateRecoveryResult>;
 export declare function loadProxyEnvFile(env: NodeJS.ProcessEnv): ReturnType<typeof loadEnvFileFromEnv>;
 interface StartupClosableStore {
@@ -59,7 +62,7 @@ export interface RunProxyCliOptions {
     env?: NodeJS.ProcessEnv;
     platform?: NodeJS.Platform;
     processExecPath?: string;
-    runMain?: (options?: RunProxyMainOptions) => Promise<void>;
+    runMain?: (options?: RunProxyMainOptions) => Promise<number | void>;
     recoverStartup?: typeof recoverBoundDurableSelfUpdate;
     runUnixRecoveryController?: typeof maybeRunUnixRecoveryController;
     runWindowsRecoveryController?: typeof maybeRunWindowsRecoveryController;
@@ -152,12 +155,16 @@ export declare function runManagedProxyLoop(options: {
     runLoop?: (daemon: ProxyLoopDaemon, options?: ProxyLoopOptions) => Promise<void>;
     logger?: ProxyLoopLogger;
     signals?: ProxyStopSignalSource;
+    stopSignal?: AbortSignal;
 }): Promise<void>;
 interface CreateProxyDaemonDepsOptions {
     runtime: HubRuntime;
     store: mailbox.MailboxStore;
     recentClients?: hubNs.RecentClients;
     hubMode?: 'public' | 'private';
+    hubUrl?: string;
+    hubSource?: ProxyDaemonDeps['hubSource'];
+    onRestartRequested?: () => void;
     ipcToken: string;
     ipcPort?: number;
     evolverVersion: string;

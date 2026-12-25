@@ -3,6 +3,8 @@ import { ReviewLedger } from './reviewLedger.js';
 import { ProvenanceStore } from './provenance.js';
 import { assetsDir } from '../events/paths.js';
 import { withContextRead } from './contextRead.js';
+import { isProjectBoundGene } from './projectScope.js';
+import { assetContextEligibilityReason, witnessedProjectGenes } from './geneContext.js';
 import { assessSourceEligibility } from './sourceQualification.js';
 // Scan window before review filtering — the local gene pool is bounded; mirrors makeTrustedGeneResolver's
 // `list('Gene', 1000)`. Scanning wider than maxGenes then filtering means a quarantined draft sitting in the
@@ -80,7 +82,8 @@ export async function listApprovedGenes(store, review, maxGenes, provenance = pr
     checkSelectionActive(options);
     const reviewed = review.snapshot();
     checkSelectionActive(options);
-    return approvedGeneRecords({ genes: all, provenance: trust, review: reviewed }, maxGenes, options);
+    // This legacy API returns the first eligible record even when the caller supplies zero.
+    return approvedGenesForProject(store, { genes: all, provenance: trust, review: reviewed, referenceScope: store.referenceScope }, maxGenes || 1, options);
 }
 /** Stop waiting without relinquishing an unfinished legacy provider operation.
  * A legacy list cannot be forcibly cancelled; withContextRead keeps its slot
@@ -134,13 +137,32 @@ function validateGeneLimit(maxGenes) {
     if (!Number.isFinite(maxGenes) || maxGenes < 0)
         throw new Error('invalid_gene_limit');
 }
+/** Apply project scope before the result limit, ranking, and qualification receipts. */
+export async function approvedGenesForProject(store, snapshot, maxGenes, options = {}) {
+    checkSelectionActive(options);
+    validateGeneLimit(maxGenes);
+    if (maxGenes === 0) {
+        if (options.benchmark)
+            options.onQualification?.([]);
+        return [];
+    }
+    const window = options.recent ? snapshot.recentGenes ?? snapshot.genes : snapshot.genes;
+    const candidates = window.slice(0, GENE_SCAN_LIMIT);
+    const eligibility = { provenance: snapshot.provenance, review: snapshot.review,
+        referenceScope: snapshot.referenceScope, benchmark: options.benchmark };
+    const bound = candidates.filter(gene => isProjectBoundGene(gene) && !assetContextEligibilityReason(gene, eligibility));
+    const witnessed = await witnessedProjectGenes(store, bound, eligibility, options);
+    const genes = candidates.filter(gene => isProjectBoundGene(gene) ? witnessed.has(gene.asset_id) : !options.projectBoundOnly);
+    return approvedGeneRecords({ ...snapshot, genes }, maxGenes, options);
+}
 /** Same trust/review/source gate for the asynchronous read-only snapshot path. */
 export function approvedGenesFromSnapshot(snapshot, maxGenes, options = {}, scanLimit = GENE_SCAN_LIMIT) {
     checkSelectionActive(options);
     validateGeneLimit(maxGenes);
     if (!Number.isSafeInteger(scanLimit) || scanLimit < 0 || scanLimit > 100_000)
         throw new Error('invalid_gene_scan_limit');
-    if (maxGenes === 0) {
+    // Snapshot-only reads have no Capsule evidence to establish checkout scope.
+    if (maxGenes === 0 || options.projectBoundOnly) {
         if (options.benchmark)
             options.onQualification?.([]);
         return [];

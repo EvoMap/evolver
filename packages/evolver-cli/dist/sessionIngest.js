@@ -147,7 +147,7 @@ export async function recordSessionMaterial(sourceAgent, absPath, signalCount, d
     return { recorded: isNew, emitted: true, materialId: material.materialId };
 }
 /** Recursively enumerate recognized runtime-session sources, skipping inaccessible directories. */
-export function scanSessionDirs(dirs) {
+export function scanSessionDirs(dirs, env) {
     const out = [];
     for (const dir of dirs) {
         let entries;
@@ -159,7 +159,7 @@ export function scanSessionDirs(dirs) {
         }
         for (const entry of entries) {
             const file = join(resolve(dir), entry);
-            if (isRuntimeSessionSourcePath(file))
+            if (isRuntimeSessionSourcePath(file, env))
                 out.push(file);
         }
     }
@@ -267,10 +267,10 @@ export async function runSessionIngestTick(dirs, deps = {}) {
             }
     }
     try {
-        for (const file of scanSessionDirs(dirs)) {
+        for (const file of scanSessionDirs(dirs, deps.env)) {
             let parsed;
             try {
-                parsed = parseRuntimeSessionSourcesWithDiagnostics(file, undefined, deps.nativeSessionHome);
+                parsed = parseRuntimeSessionSourcesWithDiagnostics(file, undefined, deps.nativeSessionHome, deps.env);
             }
             catch {
                 if (isCursorStateVscdbPath(file))

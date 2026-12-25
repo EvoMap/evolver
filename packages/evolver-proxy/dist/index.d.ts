@@ -8,4 +8,5 @@ export * from './lifecycle/deployGuard.js';
 export * from './router/index.js';
 export * from './llm/index.js';
 export * from './selfUpdate/index.js';
+export { captureServiceMigrationCleanup, finalizeDetachedStandaloneMigration, prepareDetachedStandaloneMigration } from './selfUpdate/migration.js';
 export * from './private/adapterLoader.js';

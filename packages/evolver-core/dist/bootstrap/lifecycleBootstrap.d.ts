@@ -6,6 +6,7 @@ export declare const LIFECYCLE_BOOTSTRAP_DEADLINE_ENV = "EVOLVER_INTERNAL_BOOTST
 export declare const LIFECYCLE_BOOTSTRAP_TRANSACTION_ENV = "EVOLVER_INTERNAL_BOOTSTRAP_TRANSACTION_ID";
 export declare const LIFECYCLE_BOOTSTRAP_SUCCESS_FILE = "bootstrap.json";
 export declare const LIFECYCLE_BOOTSTRAP_JOURNAL_FILE = "bootstrap-transaction.json";
+export declare const LIFECYCLE_BOOTSTRAP_STALE_REMOVAL_JOURNAL_SCHEMA = "evolver.lifecycle-bootstrap-transaction.v2";
 export declare const LIFECYCLE_BOOTSTRAP_OWNER_LOCK_FILE = "bootstrap-owner.lock";
 export declare const LIFECYCLE_BOOTSTRAP_READINESS_FILE = "bootstrap-readiness.json";
 export declare const LIFECYCLE_BOOTSTRAP_READINESS_LOCK_FILE = "bootstrap-readiness.lock";
@@ -106,6 +107,16 @@ export declare function parseLifecycleBootstrapMarker(value: unknown): Lifecycle
 export declare function parseLegacyLifecycleBootstrapMarker(value: unknown): LegacyLifecycleBootstrapMarker | undefined;
 export declare function parseLegacyLifecycleBootstrapMarkerJson(raw: string): LegacyLifecycleBootstrapMarker | undefined;
 export declare function parseLifecycleBootstrapMarkerJson(raw: string): LifecycleBootstrapMarker | undefined;
+export declare function parseLifecycleBootstrapIpcUrl(value: unknown): URL | undefined;
+export interface DetachedMigrationReceipt {
+    snapshot: string;
+    retired?: string;
+}
+export interface ServiceMigrationCleanupReceipt {
+    snapshot: string;
+    afterAttempt: string;
+}
+export declare function validLifecycleBootstrapStaleRemoval(value: unknown, target: LifecycleBootstrapTarget, transactionId: string): boolean;
 export declare function parseLifecycleBootstrapReadiness(value: unknown): LifecycleBootstrapReadiness | undefined;
 export declare function parseLifecycleBootstrapReadinessJson(raw: string): LifecycleBootstrapReadiness | undefined;
 export {};

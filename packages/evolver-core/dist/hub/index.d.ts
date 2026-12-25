@@ -3,6 +3,7 @@ export * from './recipeExecutionGovernance.js';
 export * from './capability.js';
 export * from './triggerFeedback.js';
 export * from './agentDirectory.js';
+export * from './atpConsent.js';
 export * from './bountyFallback.js';
 export * from './bountyConsent.js';
 export * from './bountySanitize.js';
@@ -21,7 +22,7 @@ export { SESSION_GENE_IR_VERSION, isProjectBoundGene, type RecordLine, type Sess
 export { ATOMIC_POINT_VERSION, type AtomicPoint, type PointRejection } from './atomicPoint.js';
 export { KEY_METHOD_VERSION, type KeyMethod } from './keyMethod.js';
 export { isPointVersion } from './sessionGeneRequest.js';
-export { containsProjectBoundGene } from './projectScope.js';
+export { containsProjectBoundGene } from '../assetstore/projectScope.js';
 export * from './publishBinding.js';
 export * from './publishReverification.js';
 export * from './draftCandidate.js';

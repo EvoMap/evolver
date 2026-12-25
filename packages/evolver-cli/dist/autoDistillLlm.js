@@ -169,8 +169,9 @@ function hashCapsules(capsules) {
     return createHash('sha256').update(JSON.stringify(stable)).digest('hex');
 }
 async function collectDistillInput(store, maxCapsules, minSuccessScore) {
-    const [capsules, existingGenes] = await Promise.all([store.list('Capsule', 10_000), store.list('Gene', 10_000)]);
-    const successCapsules = capsules.filter((record) => isSuccessCapsule(record, minSuccessScore)).slice(-maxCapsules);
+    // Bound the prompt, not the history searched for qualifying successes.
+    const successCapsules = store.listLatestMatching('Capsule', Math.min(maxCapsules, 10_000), record => isSuccessCapsule(record, minSuccessScore));
+    const existingGenes = await store.list('Gene', 10_000);
     return { dataHash: hashCapsules(successCapsules), successCapsules, existingGenes };
 }
 function buildDistillPrompt(input, redact = true) {
@@ -419,10 +420,15 @@ export function normalizeValidation(candidate, cwd = process.cwd()) {
     return { candidate: { ...candidate, validation }, dropped, injected: kept.length === 0 };
 }
 export async function runClaudeDistill(prompt, ctx) {
+    // For Desktop, respect the same user-selected model as the conversation.
+    // Without an explicit override leave model selection to Claude Code.
+    const model = ctx.env['EVOLVE_DISTILL_MODEL'] ||
+        (ctx.env['EVOLVER_DESKTOP_REVIEW'] === '1' ? ctx.env['ANTHROPIC_MODEL'] : 'sonnet');
     const args = [
         '-p', '--output-format', 'json',
         '--permission-mode', 'plan',
-        '--model', ctx.env['EVOLVE_DISTILL_MODEL'] ?? 'sonnet',
+        ...(ctx.env['EVOLVER_DESKTOP_REVIEW'] === '1' ? ['--tools', '', '--strict-mcp-config', '--no-session-persistence'] : []),
+        ...(model ? ['--model', model] : []),
         '--session-id', randomUUID(),
         '--max-turns', String(envInt(ctx.env, 'EVOLVE_DISTILL_MAX_TURNS', 3)),
     ];
@@ -432,7 +438,7 @@ export async function runClaudeDistill(prompt, ctx) {
     const env = exec.scrubAgentEnv(ctx.env, { allowPrefixes: exec.getRunnerSpec('claude').envAllow.prefixes });
     try {
         const r = await exec.spawnCapture('claude', args, { cwd: ctx.cwd, timeoutMs: ctx.timeoutMs, input: prompt, env });
-        return { exitCode: r.code, stdout: r.stdout, stderr: r.stderr, stdoutTruncated: r.stdoutTruncated };
+        return { exitCode: r.code, termination: r.termination, stdout: r.stdout, stderr: r.stderr, stdoutTruncated: r.stdoutTruncated };
     }
     catch (e) {
         return { exitCode: null, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
@@ -481,6 +487,10 @@ export async function runCodexDistill(prompt, ctx) {
     const env = exec.scrubAgentEnv(ctx.env, { allowPrefixes: exec.getRunnerSpec('codex').envAllow.prefixes });
     const lastMessageFile = join(tmpdir(), `evolver-codex-distill-${randomUUID()}.txt`);
     const args = codexDistillArgs(ctx.cwd, lastMessageFile, ctx.env['EVOLVE_DISTILL_MODEL']);
+    // Review runs in a disposable directory. Do not index each independent
+    // draft and verification as new user sessions or retain their prompts.
+    if (ctx.env['EVOLVER_DESKTOP_REVIEW'] === '1')
+        args.splice(1, 0, '--ephemeral');
     const resolved = exec.resolveSpawnCommand('codex', args, env);
     try {
         const r = await exec.spawnCapture(resolved.cmd, resolved.args, { cwd: ctx.cwd, timeoutMs: ctx.timeoutMs, input: prompt, env });
@@ -498,7 +508,7 @@ export async function runCodexDistill(prompt, ctx) {
             }
         }
         catch { /* file absent (codex failed early) → keep raw stdout for pickGeneObject */ }
-        return { exitCode: r.code, stdout, stderr: r.stderr, stdoutTruncated };
+        return { exitCode: r.code, termination: r.termination, stdout, stderr: r.stderr, stdoutTruncated };
     }
     catch (e) {
         return { exitCode: null, stdout: '', stderr: e instanceof Error ? e.message : String(e) };
@@ -548,7 +558,9 @@ export async function autoDistillLlm(options) {
     const cwd = options.cwd ?? process.cwd();
     const now = options.now?.() ?? Date.now();
     const statePath = options.statePath ?? autoDistillLlmStatePath();
-    const maxCapsules = options.maxCapsules ?? envInt(env, 'EVOLVER_AUTO_DISTILL_LLM_MAX_CAPSULES', DEFAULT_MAX_CAPSULES);
+    const requestedMax = Math.trunc(options.maxCapsules ?? 0);
+    const maxCapsules = Number.isFinite(requestedMax) && requestedMax > 0
+        ? requestedMax : envInt(env, 'EVOLVER_AUTO_DISTILL_LLM_MAX_CAPSULES', DEFAULT_MAX_CAPSULES);
     const minCapsules = options.minCapsules ?? envInt(env, 'EVOLVER_AUTO_DISTILL_LLM_MIN_CAPSULES', DEFAULT_MIN_CAPSULES);
     const minSuccessScore = envFloat(env, 'EVOLVER_AUTO_DISTILL_LLM_MIN_SUCCESS_SCORE', DEFAULT_MIN_SUCCESS_SCORE);
     const input = await collectDistillInput(options.store, maxCapsules, minSuccessScore);

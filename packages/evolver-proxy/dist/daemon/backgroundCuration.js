@@ -1,6 +1,7 @@
 import { tmpdir } from 'node:os';
 import { algo, assetstore, ops, wire } from '@evomap/evolver-core';
 import { PROXY_ADMISSION, recordUncuratedAdmissions } from './curationAdmissions.js';
+import { reconcilePublications } from './curationReceipts.js';
 import { withValidationCopy } from './curationGit.js';
 import { hasVerificationPlan } from './observedEvidence.js';
 import { attemptOf, awaitsQueue, quarantinableGenes } from './curationAttempts.js';
@@ -239,8 +240,9 @@ export async function runCurationTick(deps) {
             },
         });
     }
-    catch {
+    catch (error) {
         markSummaryIncomplete();
+        base.quarantineIncompleteCause = error instanceof Error ? error.message : String(error);
         if (persisted.length > 0)
             base.quarantined = persisted;
     }
@@ -249,6 +251,8 @@ export async function runCurationTick(deps) {
     const currentDeps = { ...deps, hasPendingReuseHold: (assetId) => !mayCurate(assetId) };
     base.promoted = releaseLegacyAdmissionHolds(deps.review, mayCurate);
     await recordUncuratedAdmissions(deps.store, deps.review, deps.contexts, deps.now());
+    if (deps.deliveryStateOf)
+        reconcilePublications(deps.contexts, deps.deliveryStateOf, deps.now());
     if (deps.publishMode?.() === 'manual')
         return base;
     return { ...base, ...await attemptNext(currentDeps, 'publish') };
@@ -270,18 +274,13 @@ async function attemptNext(deps, queue) {
 /**
  * One idle pass of the failed queue: rerun one Gene the publish queue moved aside, on the longer budget. It runs on its
  * own schedule so a slow suite never holds the publish queue. The reuse quarantine stays the publish pass's job; a Gene
- * the latest reuse summary would quarantine, or any Gene when that summary cannot be read, waits for that pass.
+ * the latest reuse summary would quarantine waits for that pass. A summary that cannot be read throws, so the caller
+ * records why the pass ran nothing.
  */
 export async function runFailedQueueTick(deps) {
     if (deps.publishMode?.() === 'manual')
         return {};
-    let quarantinable;
-    try {
-        quarantinable = quarantinableGenes(await deps.readReuseSummary());
-    }
-    catch {
-        return {};
-    }
+    const quarantinable = quarantinableGenes(await deps.readReuseSummary());
     const held = (assetId) => deps.hasPendingReuseHold?.(assetId) === true
         || (quarantinable.has(assetId) && deps.hasSuccessfulReuse?.(assetId) !== true);
     return attemptNext({ ...deps, hasPendingReuseHold: held }, 'failed');

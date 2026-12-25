@@ -61,6 +61,10 @@ export declare function compactQualificationReceipts(receipts: readonly SourceEl
     sourceQualifications?: SourceQualificationReference[];
 };
 export interface SourceSelectionOptions {
+    /** Host checkout for local recall. Unknown scope withholds project-bound Genes. */
+    projectDir?: unknown;
+    /** Automatic SessionStart has no task query. Require a witnessed project-specific method. */
+    projectBoundOnly?: boolean;
     benchmark?: BenchmarkContext;
     onQualification?: (receipts: readonly SourceEligibilityReceipt[]) => void;
     /** Optional read boundary. A cancelled legacy provider may settle later; do

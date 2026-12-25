@@ -103,6 +103,7 @@ export interface BootstrapServiceDeps {
     install?: (target: ServiceTarget, flags: Record<string, string | true>, env: NodeJS.ProcessEnv, argv1: string | undefined, loadUnixRecoveryController?: LoadUnixRecoveryController, options?: InstallServiceOptions) => Promise<LifecycleResult>;
     writeMarker?: (path: string, marker: coreBootstrap.LifecycleBootstrapMarker) => void;
     inspectSelfUpdate?: InspectDurableSelfUpdate;
+    finalizeDetachedMigration?: typeof import('@evomap/evolver-proxy')['finalizeDetachedStandaloneMigration'];
     /** Test seam for the post-activation legacy v1 Windows task sweep (#956). */
     legacyTaskCleanupRun?: LegacyTaskRun;
     /** Test seam for the read-only protected audit service probe. */

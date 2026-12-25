@@ -20,6 +20,7 @@ export interface IngestDeps {
     contextIndexMaxBytes?: number;
 }
 export interface SessionIngestDeps extends IngestDeps {
+    env?: NodeJS.ProcessEnv;
     /** Explicit sink-free context writer for the same logical and canonical event
      * target. Material remains on ingestor's ObserverBus; callbacks cannot own an
      * automatic context observation's durable acknowledgement. */
@@ -62,6 +63,6 @@ export declare function recordSessionMaterial(sourceAgent: materialNs.BuildMater
     materialId?: string;
 }>;
 /** Recursively enumerate recognized runtime-session sources, skipping inaccessible directories. */
-export declare function scanSessionDirs(dirs: readonly string[]): string[];
+export declare function scanSessionDirs(dirs: readonly string[], env?: NodeJS.ProcessEnv): string[];
 /** Record all new or changed runtime sessions as material for the auto-distill loop. */
 export declare function runSessionIngestTick(dirs: readonly string[], deps?: SessionIngestDeps): Promise<SessionIngestTickResult>;

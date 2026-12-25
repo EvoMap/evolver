@@ -1,5 +1,5 @@
 import type { GepCategory } from '../wire/index.js';
-export { isProjectBoundGene, portabilityMarks } from './projectScope.js';
+export { isProjectBoundGene, portabilityMarks } from '../assetstore/projectScope.js';
 export declare const SESSION_GENE_IR_VERSION = "session-gene-ir-v1";
 type GeneKind = 'fix' | 'change' | 'investigate' | 'configure' | 'refactor';
 export type IrRejection = 'ir_invalid' | 'ref_unresolved' | 'contract_not_verbatim' | 'repair_missing';

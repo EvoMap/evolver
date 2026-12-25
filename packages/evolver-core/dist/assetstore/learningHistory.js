@@ -2,14 +2,16 @@ import { isExecutionEligible } from '../reference/guard.js';
 import { normalizeProofOfWork, parseProofOfWork } from '../schema/proofOfWork.js';
 import { proofIndicatesOutput } from '../algo/solidify.js';
 import { isHostObservedCapsule } from '../algo/hostObservedEvidence.js';
+import { provenanceStoreForStore } from './reviewFilter.js';
 /** 扫该 gene 关联的 Capsule, 派生学习视图(只读, 不落库). 支持传 extraGeneIds (如 gene.asset_id) 合并统计. */
-export async function aggregateLearningHistory(provider, geneId, recentN = 10, extraGeneIds = []) {
+export async function aggregateLearningHistory(provider, geneId, recentN = 10, extraGeneIds = [], provenance = provenanceStoreForStore(provider).snapshot()) {
     const queryIds = [...new Set([geneId, ...extraGeneIds].filter((id) => id.length > 0))];
     const seen = new Set();
     const capsules = [];
     for (const id of queryIds) {
         for (const item of await provider.search({ kind: 'Capsule', gene: id, limit: 10_000 })) {
-            if (seen.has(item.asset_id) || !isExecutionEligible(item, provider.referenceScope))
+            if (seen.has(item.asset_id) || provenance.get(item.asset_id)?.trusted === false
+                || !isExecutionEligible(item, provider.referenceScope))
                 continue;
             seen.add(item.asset_id);
             capsules.push(item);

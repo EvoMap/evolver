@@ -18,7 +18,10 @@ export interface DistillationStatus {
 export declare class BoundedJsonl<T> {
     private readonly path;
     private readonly max;
-    constructor(path: string, max: number);
+    private readonly options?;
+    constructor(path: string, max: number, options?: {
+        durable: true;
+    } | undefined);
     read(): T[];
     append(entry: T): void;
 }

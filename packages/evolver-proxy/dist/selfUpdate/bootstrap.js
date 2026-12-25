@@ -514,7 +514,11 @@ function parseBootstrapJournalReceipt(raw) {
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
             return undefined;
         const record = parsed;
-        if (record['schema'] !== BOOTSTRAP_JOURNAL_SCHEMA
+        const staleRemoval = record['schema'] === coreBootstrap.LIFECYCLE_BOOTSTRAP_STALE_REMOVAL_JOURNAL_SCHEMA;
+        const removalReceipt = record['staleRemoval'];
+        if ((!staleRemoval && record['schema'] !== BOOTSTRAP_JOURNAL_SCHEMA)
+            || staleRemoval !== (removalReceipt !== undefined)
+            || (staleRemoval && (record['terminalAction'] !== 'remove_committed' || record['operation'] !== undefined))
             || typeof record['transactionId'] !== 'string' || !BOOTSTRAP_UUID_RE.test(record['transactionId'])
             || typeof record['stage'] !== 'string' || !BOOTSTRAP_JOURNAL_STAGES.has(record['stage'])) {
             return undefined;
@@ -567,7 +571,8 @@ function parseBootstrapJournalReceipt(raw) {
         if (record['terminalAction'] !== 'remove_committed'
             || !['rollback_pending', 'rolled_back'].includes(record['stage'])
             || typeof record['target'] !== 'string'
-            || !['launchd', 'systemd', 'windows'].includes(record['target'])) {
+            || !['launchd', 'systemd', 'windows'].includes(record['target'])
+            || (staleRemoval && !coreBootstrap.validLifecycleBootstrapStaleRemoval(removalReceipt, record['target'], record['transactionId']))) {
             return undefined;
         }
         return {
@@ -700,6 +705,10 @@ function inspectLifecycleBootstrapDurableState(env, options) {
     if (journal?.target && marker && journal.target !== marker.target) {
         return { status: 'invalid', detail: 'bootstrap journal and marker targets differ' };
     }
+    const removal = journal?.terminalAction === 'remove_committed' && journal.target !== undefined
+        ? { target: journal.target }
+        : undefined;
+    const withRemoval = removal ? { manualTransition: removal } : {};
     if (legacyMarker) {
         if (readiness) {
             return {
@@ -720,6 +729,7 @@ function inspectLifecycleBootstrapDurableState(env, options) {
                 status: 'pending',
                 detail: 'legacy bootstrap recovery journal requires CLI recovery',
                 ...withRecoveryLocks,
+                ...withRemoval,
                 ...(manualTransition ? {
                     manualTransition: {
                         transitionId: manualTransition.transitionId,
@@ -824,6 +834,7 @@ function inspectLifecycleBootstrapDurableState(env, options) {
                 status: 'pending',
                 detail: 'legacy bootstrap adoption journal requires CLI recovery',
                 ...withRecoveryLocks,
+                ...withRemoval,
             };
         }
         if (activeRecoveryLock) {
@@ -837,6 +848,18 @@ function inspectLifecycleBootstrapDurableState(env, options) {
             status: 'committed',
             transactionId: marker.transactionId,
             target: marker.target,
+        };
+    }
+    if (removal) {
+        if (marker && marker.transactionId !== journal?.transactionId) {
+            return { status: 'invalid', detail: 'bootstrap removal journal and marker owners differ' };
+        }
+        // The journal still owns recovery after remove-service retires its tombstone.
+        return {
+            status: 'pending',
+            detail: 'committed service removal recovery is pending',
+            ...withRecoveryLocks,
+            manualTransition: removal,
         };
     }
     if (marker && readiness) {
@@ -1193,6 +1216,11 @@ export function looksLikeContainer(exists, readFile) {
         return false;
     }
 }
+// APFS may reassign st_dev on reboot. Only persisted receipts omit the first field.
+// Live writer checks in sameBootstrapAttempt still require the complete generation.
+export function durableBootstrapAttemptGeneration(attempt) {
+    return attempt.generation?.replace(/^\d+:/, '');
+}
 export function sameBootstrapAttempt(expected, actual) {
     if (expected.status === 'absent')
         return actual.status === 'absent';
@@ -1267,7 +1295,7 @@ export function readBootstrapAttempt(env, options) {
         return { status: 'invalid' };
     }
 }
-function bootstrapRegistrationIntentPresent(env) {
+export function bootstrapRegistrationIntentPresent(env) {
     const stateDir = resolveBootstrapStateDir(env);
     return bootstrapStateEntryPresent(join(stateDir, BOOTSTRAP_REGISTRATION_INTENT_FILE))
         || bootstrapStateEntryPresent(join(stateDir, BOOTSTRAP_REGISTRATION_INTENT_PUBLISHING_FILE))
@@ -1304,6 +1332,18 @@ export function recentBootstrapFailure(env, optionsOrReadFile, now) {
     const ageMs = now - attempt.attemptedAt;
     return ageMs >= 0 && ageMs < BOOTSTRAP_FAILURE_COOLDOWN_MS;
 }
+function registrationBlocker(env, options) {
+    const durable = inspectLifecycleBootstrapDurableState(env, options);
+    if (durable.status === 'pending' && durable.manualTransition)
+        return durable.detail;
+    if (durable.status === 'invalid') {
+        // A corrupt journal may own an interrupted removal. Leave marker-only recovery to the CLI.
+        const journal = join(resolveBootstrapStateDir(env), coreBootstrap.LIFECYCLE_BOOTSTRAP_JOURNAL_FILE);
+        if ((options.exists ?? bootstrapStateEntryPresent)(journal))
+            return durable.detail;
+    }
+    return undefined;
+}
 /**
  * Decide whether an unsupervised (degraded) startup should attempt first-run bootstrap.
  * Pure — filesystem access is injectable for tests.
@@ -1318,13 +1358,15 @@ export function shouldBootstrap(env, platform = process.platform, options = {}) 
         }
         return { proceed: false, reason: 'already_supervised' };
     }
-    const exists = options.exists ?? existsSync;
     // The no-replace intent predates child creation and therefore outranks every lifecycle
     // state fragment. Recovery must classify it without creating another child.
     if (bootstrapRegistrationIntentPresent(env)) {
         return { proceed: false, reason: 'bootstrap_intent_pending' };
     }
     if (lifecycleBootstrapStatePresent(env, options.exists ?? bootstrapStateEntryPresent)) {
+        if (registrationBlocker(env, options) !== undefined) {
+            return { proceed: false, reason: 'bootstrap_attempt_pending' };
+        }
         try {
             resolveSelfUpdateTarget({ env, processExecPath: options.execPath });
             return { proceed: true };
@@ -1371,7 +1413,7 @@ export function shouldBootstrap(env, platform = process.platform, options = {}) 
     const ci = env['CI']?.trim();
     if (ci && ci.toLowerCase() !== 'false' && ci !== '0')
         return { proceed: false, reason: 'ci_environment' };
-    if (platform === 'linux' && looksLikeContainer(exists, options.readFile ?? defaultReadTextFile)) {
+    if (platform === 'linux' && looksLikeContainer(options.exists ?? existsSync, options.readFile ?? defaultReadTextFile)) {
         return { proceed: false, reason: 'container_environment' };
     }
     if (recentBootstrapFailure(env, options, options.now ?? Date.now())) {
@@ -3162,6 +3204,10 @@ function recoverBootstrapRegistrationIntent(options) {
     }
 }
 async function runBootstrapWithRegistrationIntent(options, prepareRun) {
+    const blocker = registrationBlocker(options.env, options);
+    if (blocker !== undefined) {
+        return { ok: false, reason: 'bootstrap_attempt_pending', detail: blocker, requiresForegroundExit: true };
+    }
     let lease;
     try {
         lease = publishBootstrapRegistrationIntent(options);
@@ -3584,6 +3630,15 @@ export async function bootstrapDegradedSelfUpdateStartup(env, platform = process
         };
     }
     const outcome = await runBootstrapWithRegistrationIntent({ env: bootstrapEnv, platform, ...options });
+    if (!outcome.ok && outcome.reason === 'bootstrap_attempt_pending') {
+        return {
+            disposition: 'fail_closed',
+            handedOver: false,
+            exitCode: 1,
+            message: '[evolver-proxy] self-update: registration refused before child creation. '
+                + boundedBootstrapDetail(outcome.detail ?? 'lifecycle recovery pending'),
+        };
+    }
     const recoveringPendingOwnership = decision.reason === 'migration_ambiguous'
         || decision.reason === 'bootstrap_attempt_pending';
     if (!recoveringPendingOwnership || outcome.ok) {

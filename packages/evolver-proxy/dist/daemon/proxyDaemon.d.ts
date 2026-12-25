@@ -33,6 +33,12 @@ export interface ProxyDaemonDeps {
     boundReuseFeedback?: PrivateBoundReuseFeedback;
     /** Immutable Hub selection for IPC callers that must fail closed across public/private runtimes. */
     hubMode?: 'public' | 'private';
+    /** Effective Hub base URL reported on GET /proxy/status. */
+    hubUrl?: string;
+    /** Origin of the active Hub selection reported on GET /proxy/status. */
+    hubSource?: 'phub_active' | 'env_file' | 'env' | 'default';
+    /** Graceful restart callback triggered by authenticated POST /proxy/restart. */
+    onRestartRequested?: () => void;
     /** 二选一: 传 storePath 让 ProxyDaemon 建 store, 或传已建 store(供 hub senderId 共享同一 node_id). */
     storePath?: string;
     store?: mailbox.MailboxStore;
@@ -251,6 +257,8 @@ export declare class ProxyDaemon {
     private curationInFlight;
     private lastFailedQueueAt;
     private failedQueueInFlight;
+    /** Why each curation queue's last due pass did not finish, for /proxy/status; see CurationStatus.publish_pass_error. */
+    private readonly curationPassErrors;
     private tickInFlight;
     private feedbackRecovery;
     private lifecycleArmed;
@@ -284,6 +292,13 @@ export declare class ProxyDaemon {
     /** The failed queue runs beside the publish queue, never behind it: one slow rerun cannot hold the next publication. */
     private curateFailedQueueWhenIdle;
     private executeFailedQueuePass;
+    /**
+     * Keep why a due pass of this queue held its Genes or stopped short until that queue's next pass finishes. The tick
+     * error alone is not enough: the next successful Hub sync or lifecycle hello/heartbeat clears sync:last_error, so a
+     * reason written once per curation interval was gone from /proxy/status within about a minute.
+     */
+    private holdCurationPass;
+    private failCurationPass;
     private curationDeps;
     private executeCurationPass;
     private curationReuseOptions;

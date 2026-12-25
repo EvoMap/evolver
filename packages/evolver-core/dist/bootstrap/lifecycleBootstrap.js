@@ -7,6 +7,7 @@ export const LIFECYCLE_BOOTSTRAP_DEADLINE_ENV = 'EVOLVER_INTERNAL_BOOTSTRAP_DEAD
 export const LIFECYCLE_BOOTSTRAP_TRANSACTION_ENV = 'EVOLVER_INTERNAL_BOOTSTRAP_TRANSACTION_ID';
 export const LIFECYCLE_BOOTSTRAP_SUCCESS_FILE = 'bootstrap.json';
 export const LIFECYCLE_BOOTSTRAP_JOURNAL_FILE = 'bootstrap-transaction.json';
+export const LIFECYCLE_BOOTSTRAP_STALE_REMOVAL_JOURNAL_SCHEMA = 'evolver.lifecycle-bootstrap-transaction.v2';
 export const LIFECYCLE_BOOTSTRAP_OWNER_LOCK_FILE = 'bootstrap-owner.lock';
 export const LIFECYCLE_BOOTSTRAP_READINESS_FILE = 'bootstrap-readiness.json';
 export const LIFECYCLE_BOOTSTRAP_READINESS_LOCK_FILE = 'bootstrap-readiness.lock';
@@ -369,6 +370,72 @@ export function parseLifecycleBootstrapMarkerJson(raw) {
         return undefined;
     }
 }
+export function parseLifecycleBootstrapIpcUrl(value) {
+    if (!boundedText(value, 2_048))
+        return undefined;
+    try {
+        const url = new URL(value);
+        const port = Number(url.port);
+        return url.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(url.hostname.toLowerCase())
+            && Number.isSafeInteger(port) && port > 0 && port <= 65_535
+            && url.username === '' && url.password === '' && url.pathname === '/'
+            && url.search === '' && url.hash === '' ? url : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
+function validLifecycleBootstrapRecoveryBinding(binding, target) {
+    if (!binding || typeof binding !== 'object' || Array.isArray(binding))
+        return false;
+    const paths = binding;
+    const pathApi = target === 'windows' ? win32 : posix;
+    const isCanonical = (path) => boundedText(path, 4_096) && pathApi.isAbsolute(path) && pathApi.resolve(path) === path;
+    return exactRecordKeys(paths, ['targetPath', 'stateDir'])
+        && isCanonical(paths['targetPath']) && isCanonical(paths['stateDir']);
+}
+function validDetachedMigrationReceipt(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const receipt = value;
+    if (typeof receipt['snapshot'] !== 'string' || !SHA256_RE.test(receipt['snapshot']))
+        return false;
+    if (receipt['retired'] === undefined)
+        return exactRecordKeys(receipt, ['snapshot']);
+    return exactRecordKeys(receipt, ['snapshot', 'retired'])
+        && typeof receipt['retired'] === 'string' && SHA256_RE.test(receipt['retired']);
+}
+function validServiceCleanup(data, transactionId) {
+    const proof = data['cleanupReceipt'];
+    return exactRecordKeys(data, ['binding', 'readiness', 'cleanupReceipt'])
+        && parseLifecycleBootstrapReadiness(data['readiness'])?.transactionId === transactionId
+        && !!proof && typeof proof === 'object' && !Array.isArray(proof)
+        && exactRecordKeys(proof, ['snapshot', 'afterAttempt'])
+        && typeof proof['snapshot'] === 'string' && SHA256_RE.test(proof['snapshot'])
+        && typeof proof['afterAttempt'] === 'string' && SHA256_RE.test(proof['afterAttempt']);
+}
+export function validLifecycleBootstrapStaleRemoval(value, target, transactionId) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return false;
+    const data = value;
+    const binding = data['binding'];
+    if (binding === undefined)
+        return exactRecordKeys(data, []);
+    if (!validLifecycleBootstrapRecoveryBinding(binding, target))
+        return false;
+    if (data['cleanupReceipt'] !== undefined)
+        return validServiceCleanup(data, transactionId);
+    if (data['retireMigration'] === undefined)
+        return exactRecordKeys(data, ['binding']);
+    const keys = ['binding', 'retireMigration', 'readiness'];
+    if (data['migrationReceipt'] !== undefined) {
+        if (!validDetachedMigrationReceipt(data['migrationReceipt']))
+            return false;
+        keys.push('migrationReceipt');
+    }
+    return data['retireMigration'] === true && exactRecordKeys(data, keys)
+        && parseLifecycleBootstrapReadiness(data['readiness'])?.transactionId === transactionId;
+}
 export function parseLifecycleBootstrapReadiness(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value))
         return undefined;
@@ -399,19 +466,8 @@ export function parseLifecycleBootstrapReadiness(value) {
     if (record['pid'] === record['supervisorPid']
         && !sameFileLockProcessStartIdentity(pidProcessStartIdentity, supervisorProcessStartIdentity))
         return undefined;
-    try {
-        const url = new URL(record['ipcUrl']);
-        const port = Number(url.port);
-        if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(url.hostname.toLowerCase())
-            || !Number.isSafeInteger(port) || port <= 0 || port > 65_535
-            || url.username !== '' || url.password !== '' || url.pathname !== '/'
-            || url.search !== '' || url.hash !== '') {
-            return undefined;
-        }
-    }
-    catch {
+    if (!parseLifecycleBootstrapIpcUrl(record['ipcUrl']))
         return undefined;
-    }
     return {
         schema: LIFECYCLE_BOOTSTRAP_READINESS_SCHEMA,
         transactionId: record['transactionId'],

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { acquireLock, releaseLock } from '../util/fileLock.js';
 import { appendUtf8Durable, assertAssetStoreDirectory, assertNoExperienceTransaction, EXPERIENCE_BUNDLE_SCHEMA, ExperienceRecoveryRequiredError, assertOptionalRegularFile, ensureAssetStoreDirectory, forEachUtf8LineRegular, fsyncDirectoryBestEffort, readUtf8Regular, regularFileFingerprint, replaceUtf8Durable, } from './assetStoreStorage.js';
 import { LOCAL_ASSET_FILES } from './assetStoreLayout.js';
-import { assertRecentLimit, captureRecentAssetResult, MAX_RECENT_ASSETS, recentRecords } from './recentRecords.js';
+import { assertRecentLimit, captureRecentAssetResult, latestMatchingRecords, MAX_RECENT_ASSETS, recentRecords } from './recentRecords.js';
 import { FrozenAssetIdCollisionError, frozenAssetRecordsEqual, getAssetsById, normalizeForPut, } from './provider.js';
 function resultLogicalId(logicalId) {
     return logicalId !== undefined && logicalId.length > 0 && logicalId === logicalId.trim()
@@ -637,6 +637,11 @@ export class LocalJsonlProvider {
                 break;
         }
         return out;
+    }
+    /** Tail of the filtered local history, in the same insertion order as list(). */
+    listLatestMatching(kind, limit, matches) {
+        this.ensureFresh();
+        return latestMatchingRecords(this.index.values(), limit, record => record.type === kind && isExecutionEligible(record, this.referenceScope) && matches(record)).reverse();
     }
     async listRecent(kind, limit = MAX_RECENT_ASSETS) {
         assertRecentLimit(limit);

@@ -1,6 +1,8 @@
 import type { AssetStoreProvider, AssetRecord } from './provider.js';
 import { ReviewLedger, type ReviewRecord } from './reviewLedger.js';
 import { ProvenanceStore } from './provenance.js';
+import { type GeneContextEligibility } from './geneContext.js';
+import type { GeneReadSnapshot } from './boundedSnapshot.js';
 import { type SourceSelectionOptions } from './sourceQualification.js';
 /**
  * The ReviewLedger CO-LOCATED with a store — its quarantine/approve records live in the SAME dir as the genes.
@@ -37,6 +39,11 @@ export declare function pendingReviewRecords(review: ReviewLedger, excludeAssetI
  */
 export declare function pendingGeneReviewRecords(store: AssetStoreProvider, review: ReviewLedger): Promise<ReviewRecord[]>;
 export declare function listApprovedGenes(store: AssetStoreProvider, review: ReviewLedger, maxGenes: number, provenance?: ProvenanceStore, options?: SourceSelectionOptions): Promise<AssetRecord[]>;
+/** Apply project scope before the result limit, ranking, and qualification receipts. */
+export declare function approvedGenesForProject(store: AssetStoreProvider, snapshot: Pick<GeneReadSnapshot, 'genes' | 'recentGenes'> & GeneContextEligibility, maxGenes: number, options?: SourceSelectionOptions & {
+    recent?: boolean;
+    onProjectFingerprint?: (fingerprint: string) => void;
+}): Promise<AssetRecord[]>;
 /** Same trust/review/source gate for the asynchronous read-only snapshot path. */
 export declare function approvedGenesFromSnapshot(snapshot: Pick<import('./boundedSnapshot.js').GeneReadSnapshot, 'genes' | 'recentGenes' | 'provenance' | 'review'>, maxGenes: number, options?: SourceSelectionOptions & {
     recent?: boolean;

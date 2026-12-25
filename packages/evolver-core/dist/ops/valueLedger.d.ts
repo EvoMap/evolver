@@ -1,6 +1,5 @@
 import type { ReferenceScope } from '../reference/guard.js';
-/** USD price per single token, split by token class (Anthropic-style usage breakdown). All optional: an
- *  absent class is treated as 0 so a sparse table still prices what it can. */
+/** USD per token. Routing needs both prices for each consumed class. An explicit zero means free. */
 export interface ModelPrice {
     /** USD per input token. */
     input?: number;
