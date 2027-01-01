@@ -1,12 +1,13 @@
 import { Ingestor } from '../events/ingest.js';
 import { type ReviewRecord } from './reviewLedger.js';
+import { EXPERIENCE_PAUSED, isExperiencePause } from './reviewRecordResolution.js';
 import { type ExperienceSource } from './experienceSources.js';
 import { type AssetRecord } from './provider.js';
 import { type ExperienceKind } from './experienceAuthoring.js';
 import { type ExperienceEvidenceRow } from './experienceEvidence.js';
 export declare const EXPERIENCE_SCHEMA = "evolver.experience.v1";
 export declare const EXPERIENCE_PLAN_TTL = 120000;
-export declare const EXPERIENCE_PAUSED = "experience:paused";
+export { EXPERIENCE_PAUSED, isExperiencePause };
 export declare const EXPERIENCE_REMOVED = "experience:removed";
 export type ExperienceAction = 'capture' | 'approve' | 'pause' | 'resume' | 'remove';
 export interface ExperienceInput {

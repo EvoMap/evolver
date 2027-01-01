@@ -1,4 +1,6 @@
 import type { ReviewRecord } from './reviewLedger.js';
+export declare const EXPERIENCE_PAUSED = "experience:paused";
+export declare function isExperiencePause(record: ReviewRecord): boolean;
 export declare const isReusePruneQuarantine: (rec: ReviewRecord) => boolean;
 export declare const isDraftQuarantine: (rec: ReviewRecord) => boolean;
 /** Return the prior `reuse-prune:` reason forgiven when an asset transitioned from `quarantined` to `approved`. */

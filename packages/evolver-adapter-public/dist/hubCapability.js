@@ -1372,21 +1372,21 @@ const FETCH_ROW_CARRYOVER_KEYS = [
     'status',
     'trust_state',
 ];
+function wrappedFetchPayload(record) {
+    const inner = asRecord(record['payload']);
+    return inner && typeof inner['type'] === 'string' && typeof inner['asset_id'] === 'string' ? inner : undefined;
+}
 /**
  * The live hub's /a2a/fetch results are DELIVERY ROWS, not raw GEP records (#565, observed on
- * evomap.ai 2026-07-22): the record itself nests under `payload`, while the row's own keys are
- * delivery metadata (asset_type, bundle_id, confidence, gdi_score_mean, callable, …). Treating the
- * row as the asset made reuse's integrity check (computeAssetId over the row) fail on every
- * delivered asset. A GEP record always carries a string `type`; delivery rows carry `asset_type`
- * instead — so unwrap exactly when the row has no `type` and nests an object payload that looks
- * like a GEP record. Rows that already ARE raw records (older hubs, tests) pass through unchanged.
+ * evomap.ai 2026-07-22 and PrivateHub): the record itself nests under `payload`, while the row's
+ * own keys are delivery metadata (asset_type, bundle_id, confidence, gdi_score_mean, callable, …;
+ * PrivateHub rows also mirror `type` on the outer wrapper). Unwrap whenever `payload` is a GEP
+ * record carrying string `type` and `asset_id`; raw GEP records (no nested record) pass unchanged.
  */
 function unwrapFetchDeliveryRow(row) {
     const record = row;
-    if (typeof record['type'] === 'string')
-        return row;
-    const inner = asRecord(record['payload']);
-    if (!inner || typeof inner['type'] !== 'string' || typeof inner['asset_id'] !== 'string')
+    const inner = wrappedFetchPayload(record);
+    if (!inner)
         return row;
     const carryover = {};
     for (const key of FETCH_ROW_CARRYOVER_KEYS) {
@@ -1397,7 +1397,10 @@ function unwrapFetchDeliveryRow(row) {
 }
 function fetchDeliveryIdentityConsistent(row, asset) {
     const outer = row;
-    if (typeof outer['type'] === 'string') {
+    const inner = wrappedFetchPayload(outer);
+    if (!inner) {
+        if (typeof outer['type'] !== 'string')
+            return false;
         const transportType = stringField(outer, 'asset_type');
         if (transportType !== undefined && transportType !== outer['type'])
             return false;
@@ -1406,17 +1409,16 @@ function fetchDeliveryIdentityConsistent(row, asset) {
             return false;
         return true;
     }
-    const inner = asRecord(outer['payload']);
-    if (!inner)
-        return false;
     const outerAssetId = stringField(outer, 'asset_id');
     const innerAssetId = stringField(inner, 'asset_id');
     if (!outerAssetId || !innerAssetId || outerAssetId !== innerAssetId)
         return false;
-    const outerType = stringField(outer, 'asset_type');
     const innerType = stringField(inner, 'type');
-    if (outerType !== undefined && outerType !== innerType)
-        return false;
+    for (const key of ['type', 'asset_type']) {
+        const outerType = stringField(outer, key);
+        if (outerType !== undefined && outerType !== innerType)
+            return false;
+    }
     const innerLogicalId = stringField(inner, 'id');
     for (const key of ['id', 'local_id']) {
         const outerLogicalId = stringField(outer, key);

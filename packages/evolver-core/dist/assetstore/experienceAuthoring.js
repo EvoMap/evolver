@@ -1,5 +1,6 @@
 import { computeAssetId, stripGeneHints, validateWireDeep } from '../wire/index.js';
 import { ExperienceError } from './experienceError.js';
+import { isExperiencePause } from './reviewRecordResolution.js';
 export const SUPERSEDED = 'superseded';
 const ASSET_ID = /^sha256:[a-f0-9]{64}$/;
 const SEMVER = /^\d+\.\d+\.\d+$/;
@@ -93,7 +94,7 @@ export function supersededTarget(gene, snapshot) {
     if (!target || target === gene.asset_id || !snapshot.genes.some((candidate) => candidate.asset_id === target))
         return null;
     const review = snapshot.review.get(target);
-    return review?.state === 'rejected' && review.reason !== 'experience:paused' ? null : target;
+    return review?.state === 'rejected' && !isExperiencePause(review) ? null : target;
 }
 export function supersededReview(assetId, at) {
     return { assetId, at, state: 'rejected', by: 'local-experience-user', reason: SUPERSEDED };

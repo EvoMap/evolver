@@ -35,6 +35,8 @@ export interface SandboxOptions {
     readOnlyRoot?: string;
     /** Read-only tier: dependency directories (outside the checkout) the workload may read but never write. */
     extraReadRoots?: readonly string[];
+    /** Windows stages dependencies in a private snapshot instead of linking back to the host. */
+    dependencySourceRoot?: string;
     /** Canonical venv explicitly provided by the dependency mirror. */
     mirroredVenvRoot?: string;
     /** Read-only tier: the checkout is a disposable copy the workload may write; everything else stays read-only. */

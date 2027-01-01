@@ -11,6 +11,7 @@ import { runValidation, validationScriptPath, } from './validation.js';
 import { parseValidationInvocation } from './validationSyntax.js';
 import { sanitizeExecutionCommand, sanitizeExecutionPayload } from './executionRedaction.js';
 import { trustedValidationRuntime } from './trustedValidationRuntime.js';
+import { windowsIsolationAvailable } from './windowsSandbox.js';
 import { seatbeltIsolationAvailable } from './seatbeltSandbox.js';
 import { provideValidationDependencies } from './validationDependencies.js';
 // Keep the public helper available, but never scan an untrusted tree inside validation's daemon path.
@@ -138,6 +139,8 @@ export function availableIsolationTier() {
     return privateRootIsolationAvailable() ? 'no-network' : 'none';
 }
 export function readOnlyIsolationAvailable() {
+    if (process.platform === 'win32')
+        return windowsIsolationAvailable();
     if (process.platform === 'darwin')
         return seatbeltIsolationAvailable();
     if (process.platform !== 'linux')
@@ -228,7 +231,7 @@ function classifyValidationScript(cmd, script, validationCwd, readOnlyRoot) {
 }
 /**
  * Run validation commands in the hardened sandbox. Isolation (no-network + hidden home secrets) is requested only
- * when an OS boundary is available; elsewhere (Windows, or a host whose probe failed) it degrades to the
+ * when an OS boundary is available; where a probe failed and isolation is optional it degrades to the
  * non-namespace hardening rather than denying every command. The allowlist is derived from the declared commands' own executables, so this
  * runs exactly the commands the caller asked for — just hardened. An EMPTY command set passes (nothing to verify),
  * preserving prior behavior; note this differs from runValidation's own "no commands = not verified" stance.
@@ -326,6 +329,7 @@ export async function runSandboxedChecks(checks, cwd, opts = {}) {
     }
     if (runnable.length === 0)
         return { passed: false, cancelled: opts.signal?.aborted === true, score: 0.2, results: [], skipped, ...boundary };
+    const windows = process.platform === 'win32' && tier === 'read-only';
     let scratch;
     let dependencies;
     try {
@@ -333,8 +337,8 @@ export async function runSandboxedChecks(checks, cwd, opts = {}) {
             throw new Error('copy options need the read-only tier');
         if (!sandboxResourceBudget(opts.resourceBudget))
             throw new Error('resource budget is outside the allowed bounds');
-        scratch = isolated ? mkdtempSync('/var/tmp/evolver-validation-') : undefined;
-        dependencies = opts.dependencySourceRoot !== undefined ? provideValidationDependencies(opts.dependencySourceRoot, readOnlyRoot) : undefined;
+        scratch = isolated && !windows ? mkdtempSync('/var/tmp/evolver-validation-') : undefined;
+        dependencies = !windows && opts.dependencySourceRoot !== undefined ? provideValidationDependencies(opts.dependencySourceRoot, readOnlyRoot) : undefined;
     }
     catch {
         if (scratch)
@@ -350,6 +354,8 @@ export async function runSandboxedChecks(checks, cwd, opts = {}) {
         resourceLimits: tier === 'read-only',
         writableTmpDir: scratch,
         readOnlyRoot,
+        // Windows copies the original project's node_modules into the per-command container.
+        dependencySourceRoot: windows ? opts.dependencySourceRoot : undefined,
         ...(dependencies ? { extraReadRoots: dependencies.readRoots } : {}),
         ...(dependencies?.venvRoot ? { mirroredVenvRoot: dependencies.venvRoot } : {}),
         ...(opts.writableCheckout ? { writableReadOnlyRoot: true } : {}),

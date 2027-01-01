@@ -1,3 +1,9 @@
+export const EXPERIENCE_PAUSED = 'experience:paused';
+const EXPERIENCE_OPERATION_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+export function isExperiencePause(record) {
+    return record.state === 'rejected' && record.reason === EXPERIENCE_PAUSED
+        && record.by === 'local-experience-user' && EXPERIENCE_OPERATION_ID.test(record.operationId ?? '');
+}
 const isHumanDecision = (state) => state === 'approved' || state === 'rejected';
 export const isReusePruneQuarantine = (rec) => rec.state === 'quarantined' && typeof rec.reason === 'string' && rec.reason.startsWith('reuse-prune:');
 export const isDraftQuarantine = (rec) => rec.state === 'quarantined' && rec.by === undefined && !isReusePruneQuarantine(rec);

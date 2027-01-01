@@ -36,6 +36,11 @@ export interface AutoExecDirs {
 /** Create the queue layout under <home>/autoexec/{tasks,inflight,done,refused}. */
 export declare function ensureAutoExecDirs(base: string): AutoExecDirs;
 export declare function summarizeSandboxedValidation(result: verify.SandboxedValidationResult): string | null;
+interface AutoExecClaim {
+    name: string;
+    originalName: string;
+    phase: 'claimed' | 'started' | 'legacy';
+}
 interface AutoExecPassOptions {
     executePendingTasks?: boolean;
     captureFeedbackDestination?: (task: exec.AutoExecTask) => string | null | undefined;
@@ -43,6 +48,7 @@ interface AutoExecPassOptions {
     prepareFeedback?: (claimRoot: string, task: exec.AutoExecTask, verdict: exec.AutoExecVerdict, executionDestinationId?: string | null, taskOutcomeEnabled?: boolean) => void;
     afterCommit?: (task: exec.AutoExecTask, verdict: exec.AutoExecVerdict) => void;
 }
+export declare function parseAutoExecClaim(name: string): AutoExecClaim | null;
 /**
  * Whether a claim for this queue id is already checked out to the exec pass. The name has
  * to match on both ends — `--hub-1` is a prefix of `--hub-10`, and treating one task as

@@ -28,7 +28,7 @@ function probeState(gene, snapshot) {
     if (review?.state === 'quarantined')
         return 'pending';
     if (review?.state === 'rejected')
-        return review.reason === 'experience:paused' ? 'paused' : null;
+        return assetstore.isExperiencePause(review) ? 'paused' : null;
     return 'active';
 }
 async function localCandidates(locale) {

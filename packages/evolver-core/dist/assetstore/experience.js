@@ -8,6 +8,7 @@ import { computeAssetId } from '../wire/index.js';
 import { readLocalGeneSnapshot, readLocalExperienceSnapshot } from './boundedSnapshot.js';
 import { approvedGenesFromSnapshot } from './reviewFilter.js';
 import {} from './reviewLedger.js';
+import { EXPERIENCE_PAUSED, isExperiencePause } from './reviewRecordResolution.js';
 import { ExperienceSources } from './experienceSources.js';
 import {} from './provider.js';
 import {} from './boundedSnapshot.js';
@@ -23,7 +24,7 @@ import { EVIDENCE_FILE, ExperienceEvidence, captureEvidenceRow, evidenceInputOf 
 export const EXPERIENCE_SCHEMA = 'evolver.experience.v1';
 export const EXPERIENCE_PLAN_TTL = 120_000;
 const ROOT_ADMISSION_RETRY_PAUSE_MS = 25;
-export const EXPERIENCE_PAUSED = 'experience:paused';
+export { EXPERIENCE_PAUSED, isExperiencePause };
 export const EXPERIENCE_REMOVED = 'experience:removed';
 export { ExperienceError } from './experienceError.js';
 const activeExperienceProjections = new Map();
@@ -121,7 +122,7 @@ function item(asset, snapshot) {
     const reviewed = snapshot.review.get(asset.asset_id);
     const trusted = snapshot.provenance.get(asset.asset_id)?.trusted !== false;
     const state = reviewed?.state === 'rejected'
-        ? reviewed.reason === EXPERIENCE_PAUSED ? 'paused' : 'removed'
+        ? isExperiencePause(reviewed) ? 'paused' : 'removed'
         : !trusted ? 'untrusted' : reviewed?.state === 'quarantined' ? 'pending' : 'active';
     const source = sourceTask(asset);
     return { assetId: asset.asset_id, ...experienceFields(asset),

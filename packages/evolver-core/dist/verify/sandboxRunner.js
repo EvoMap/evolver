@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { watchProcessGroup } from './processGroupWatchdog.js';
 import { accountHome, seatbeltCommand, seatbeltIsolationAvailable } from './seatbeltSandbox.js';
+import { runWindowsSandbox } from './windowsSandbox.js';
 import { validationCommandRejection } from './validationCommandPolicy.js';
 import { resolveValidationToolchain, safeValidationReadRoots } from './validationToolchain.js';
 import { PRIVATE_ROOT_GUARDIAN, privateRootFilesystemSetup, privateRootPathsAllowed, sourceHasNestedMounts } from './privateRootFilesystem.js';
@@ -491,6 +492,16 @@ export function makeSandboxRunner(opts = {}) {
                     ? deny(`rejected: unsupported node option ${invocation.option}`)
                     : deny('rejected: node script is required');
             }
+        }
+        if (process.platform === 'win32' && opts.readOnlyFilesystem) {
+            const budget = sandboxResourceBudget(opts.resourceBudget);
+            if (!opts.cwd || !opts.readOnlyRoot || !budget || validationCommandRejection(cmd) !== null
+                || opts.unshareCheck?.() === false)
+                return deny('rejected: Windows isolation requirements not met');
+            void runWindowsSandbox(parsed, {
+                root: opts.readOnlyRoot, cwd: opts.cwd, writable: opts.writableReadOnlyRoot, dependencies: opts.dependencySourceRoot,
+            }, budget, timeout, activeSignal).then(finish, () => deny('Windows isolation failed'));
+            return;
         }
         // macOS has no namespaces; its read-only tier is a Seatbelt profile plus a polling resource watchdog.
         const seatbelt = process.platform === 'darwin' && opts.readOnlyFilesystem === true;

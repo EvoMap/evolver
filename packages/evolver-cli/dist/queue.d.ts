@@ -1,0 +1,1 @@
+export declare function runQueue(argv: string[]): Promise<number>;

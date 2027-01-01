@@ -5,6 +5,7 @@
 // config for a verb the CLI never actually dispatches — a green build hides it, the user hits a usage error.
 import { runCli, runMigrate, runAssetLog, runDistill, runIngest, runInject, runReview, runDaily, } from './index.js';
 import { runAutoExec } from './autoexec.js';
+import { runQueue } from './queue.js';
 import { runAutoExecFeedbackCommand } from './feedbackOutboxCli.js';
 import { runAtpCommand, runBuyCommand, runOrdersCommand, runVerifyCommand } from './atp.js';
 import { runLogin, runLogout } from './login.js';
@@ -69,6 +70,7 @@ const ASYNC_COMMAND_TABLE = {
     'skill-md-update': runSkillMdUpdate,
     thesis: runThesisCommand,
     autoexec: runAutoExec,
+    queue: runQueue,
     'autoexec-feedback': runAutoExecFeedbackCommand,
     login: runLogin,
     logout: runLogout,

@@ -198,7 +198,7 @@ function hasRecoverableClaimReceipt(dirs, claimName) {
         return error.code !== 'ENOENT';
     }
 }
-function parseAutoExecClaim(name) {
+export function parseAutoExecClaim(name) {
     const separator = name.indexOf('--');
     if (separator < 0 || separator + 2 >= name.length)
         return null;

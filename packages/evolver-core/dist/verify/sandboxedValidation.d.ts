@@ -22,8 +22,8 @@ export interface SandboxedValidationResult {
     /** Validation commands not executed because their script was missing or failed the path safety gate. */
     skipped: SandboxedValidationSkippedCommand[];
     /**
-     * Whether an OS isolation boundary was requested: Linux namespaces, or the macOS Seatbelt profile. FALSE on
-     * Windows, where commands still get the non-namespace hardening but CAN reach the network and read home
+     * Whether an OS isolation boundary was requested: Linux namespaces, macOS Seatbelt, or Windows AppContainer.
+     * Without a boundary commands get syntax and environment checks but CAN reach the network and read home
      * files — the caller should surface this so the weaker guarantee is not silent.
      */
     isolated: boolean;
@@ -37,7 +37,7 @@ export interface SandboxedValidationResult {
      */
     isolationTier: ValidationIsolationTier;
     /**
-     * How the read-only tier's aggregate memory/process budget was enforced: 'kernel' (Linux cgroup v2) or
+     * How the read-only tier's aggregate memory/process budget was enforced: 'kernel' (Linux cgroup v2 or Windows Job Object) or
      * 'watchdog' (macOS, sampled every 100 ms, so a burst between samples can overshoot before the tree is killed).
      * Present only with `isolationTier: 'read-only'`.
      */
@@ -96,7 +96,7 @@ export interface SandboxedValidationOptions {
 }
 /**
  * Run validation commands in the hardened sandbox. Isolation (no-network + hidden home secrets) is requested only
- * when an OS boundary is available; elsewhere (Windows, or a host whose probe failed) it degrades to the
+ * when an OS boundary is available; where a probe failed and isolation is optional it degrades to the
  * non-namespace hardening rather than denying every command. The allowlist is derived from the declared commands' own executables, so this
  * runs exactly the commands the caller asked for — just hardened. An EMPTY command set passes (nothing to verify),
  * preserving prior behavior; note this differs from runValidation's own "no commands = not verified" stance.

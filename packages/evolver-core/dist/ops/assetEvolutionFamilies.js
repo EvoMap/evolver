@@ -1,4 +1,4 @@
-import { EXPERIENCE_PAUSED, EXPERIENCE_REMOVED } from '../assetstore/experience.js';
+import { EXPERIENCE_REMOVED, isExperiencePause } from '../assetstore/experience.js';
 import { redactString } from '../hub/sanitize.js';
 import { normalizeProofOfWork, toolCallTraceOf } from '../schema/proofOfWork.js';
 import { isHostObservedCapsule } from '../algo/hostObservedEvidence.js';
@@ -60,7 +60,7 @@ export function familiesOf(genes, provenance) {
 }
 /** Only reachable for rejected records: a pause or removal from the experience library keeps its own name. */
 function rejectedState(record) {
-    if (record.reason === EXPERIENCE_PAUSED)
+    if (isExperiencePause(record))
         return 'paused';
     return record.reason === EXPERIENCE_REMOVED ? 'removed' : 'rejected';
 }
